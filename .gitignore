@@ -8,3 +8,4 @@
 *.obj
 /bwebp
 dist/
+node_modules
