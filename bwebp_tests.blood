@@ -79,19 +79,21 @@ priv fn test_picture(w: u64, h: u64, seed: u64) -> Vec<u8> {
 }
 
 test "decoding gives the pixels back, on any number of threads" {
-    let how = Options { quality: LOSSLESS, effort: 0, exact: true }
     // The last one is large enough for a second thread.
     for size in [[1u64, 1u64], [5u64, 3u64], [40u64, 70u64], [401u64, 303u64]] {
         let rgba = test_picture(size[0], size[1], 7)
-        let made = still(rgba.view_of(), size[0], size[1], how)
-        let film = try decode(made.view_of())
-        match film { .Ok(f) => assert f.pixels == rgba, .Err(_) => assert false }
-        let wide = provide { std.tasks.PoolTasks } { try decode_wide(made.view_of()) }
-        match wide { .Ok(f) => assert f.pixels == rgba, .Err(_) => assert false }
-        // Half a file is refused either way.
-        let half = made.view_of()[0..made.len() / 2]
-        assert (try decode(half)).is_err()
-        assert (provide { std.tasks.PoolTasks } { try decode_wide(half) }).is_err()
+        for effort in [0u32, HALF] {
+            let how = Options { quality: LOSSLESS, effort, exact: true }
+            let made = still(rgba.view_of(), size[0], size[1], how)
+            let film = try decode(made.view_of())
+            match film { .Ok(f) => assert f.pixels == rgba, .Err(_) => assert false }
+            let wide = provide { std.tasks.PoolTasks } { try decode_wide(made.view_of()) }
+            match wide { .Ok(f) => assert f.pixels == rgba, .Err(_) => assert false }
+            // Half a file is refused either way.
+            let half = made.view_of()[0..made.len() / 2]
+            assert (try decode(half)).is_err()
+            assert (provide { std.tasks.PoolTasks } { try decode_wide(half) }).is_err()
+        }
     }
 }
 

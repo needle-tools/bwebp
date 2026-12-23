@@ -41,7 +41,7 @@ priv struct Effort {
     small: u64, square: u64
 }
 
-/// 0 is the quickest, 1 the everyday setting and 2 makes the smallest files.
+/// 0 stands for `HALF` here, 1 is the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
     if level == 0 { return Effort { first: 1, depth: 2, good: 32, hard: false, again: 0, brisk: false, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
     if level == 1 { return Effort { first: 3, depth: 8, good: 32, hard: false, again: 1, brisk: true, calm: 4, rows: 2, groups: 20, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
@@ -1318,7 +1318,7 @@ priv fn flat(px: [u8], w: u64, h: u64) -> bool {
 }
 
 /// Encode RGBA pixels as a VP8L bitstream, the payload of a `VP8L` chunk. `exact` keeps the colour
-/// of fully transparent pixels.
+/// of fully transparent pixels. `level` is an effort as in `Options`.
 @overflow(wrap)
 pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     requires w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && rgba.len() == w * h * 4 {
@@ -1342,7 +1342,7 @@ priv fn encode_on(rgba: [u8], w: u64, h: u64, exact: bool, level: u32, most: u64
     let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
     held.push_bytes(rgba)
     for _ in 0..PAD { held.push(0u8) }
-    if level < 2 { return provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level, true) } }
+    if level < 2 || level == HALF { return provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level, true) } }
     // As in `encode_over`, but both at once.
     let (quick, thorough) = scope {
         let task = fork { careful(rgba, w, h, exact) }
@@ -1355,7 +1355,12 @@ priv fn encode_on(rgba: [u8], w: u64, h: u64, exact: bool, level: u32, most: u64
 /// `encode` for pixels that aren't needed afterwards: it works in `held`, which has `PAD` spare bytes.
 @overflow(wrap)
 priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> needs { Hands } {
-    if level < 2 { return encode_at(mut held, w, h, exact, level, true) }
+    if level == 0 {
+        let file = rapid(held[0..w * h * 4], w, h, exact)
+        let size = std.bytes.load_u32_le(file.view_of(), 16).to_u64()
+        return file.view_of()[FRONT..FRONT + size].to_vec()
+    }
+    if level < 2 || level == HALF { return encode_at(mut held, w, h, exact, level, true) }
     // Searching harder doesn't always find more. What effort 1 finds is cheap to compare with.
     let again = held.to_vec()
     let quick = encode_at(mut again.view_of_mut(), w, h, exact, 1, false)
@@ -1364,8 +1369,9 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
 }
 
 @overflow(wrap)
-priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32, brisk: bool) -> Vec<u8> needs { Hands } {
+priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, given: u32, brisk: bool) -> Vec<u8> needs { Hands } {
     let n = w * h
+    let level: u32 = if given == HALF { 0 } else { given }
     let effort = effort_of(level)
     effort.brisk = brisk && effort.brisk
     let opaque = to_bgra(mut held[0..n * 4], exact)

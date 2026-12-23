@@ -28,7 +28,8 @@ export async function load(source = new URL('bwebp.wasm', import.meta.url)) {
 
   function settings({ quality, effort = 1, exact = true } = {}) {
     if (quality !== undefined && !(quality >= 0 && quality <= 100)) throw new RangeError('bwebp: quality goes from 0 to 100');
-    return [quality === undefined ? 101 : Math.round(quality), effort, exact ? 1 : 0];
+    // The module knows the effort between 0 and 1 as 50.
+    return [quality === undefined ? 101 : Math.round(quality), effort === 0.5 ? 50 : effort, exact ? 1 : 0];
   }
 
   function check(rgba, width, height, quality) {
@@ -37,7 +38,8 @@ export async function load(source = new URL('bwebp.wasm', import.meta.url)) {
     if (rgba.length !== width * height * 4) throw new RangeError('bwebp: the pixels do not fit the size');
   }
 
-  /** Encode a picture as a WebP file. Without a `quality` from 0 to 100 it is lossless. */
+  /** Encode a picture as a WebP file. Without a `quality` from 0 to 100 it is lossless. An `effort` of 0
+   *  is by far the quickest for that, 0.5 and 1 (the default) make smaller files and 2 the smallest. */
   function encode(rgba, width, height, options) {
     const [quality, effort, exact] = settings(options);
     check(rgba, width, height, quality);
