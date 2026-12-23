@@ -1292,8 +1292,9 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     }
     bits_put(mut b, 0, 1)
     if !way.last && effort.groups == 1 { return Made { file: [], size: b.at + guess_size(logs, tokens[0..made]) } }
-    // A fitted cache doesn't depend on whether the search had one.
-    if !fitted && (slots == 0 || drop_cache(logs, mut tokens[0..made])) { bits = 0 }
+    // A fitted cache doesn't depend on whether the search had one. In larger pictures the sample that
+    // asked for a cache is hardly ever wrong.
+    if !fitted && (slots == 0 || (n <= 16384 || given.again > 1) && drop_cache(logs, mut tokens[0..made])) { bits = 0 }
     if way.small && way.last && given.again > 1 {
         // See which tile size suits the Huffman groups.
         let best: Vec<u8> = []
