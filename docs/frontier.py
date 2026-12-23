@@ -94,7 +94,7 @@ def label(t, x, y, all):
     out = []
     for (_, a, _), (_, b, _), who, name in all:
         ours = who == 'bwebp'
-        right, down, side = (0, 22, 'middle') if ours else {'-m 6': (-8, -10, 'end'), '-m 0': (-9, -8, 'end')}.get(name, (8, -10, 'start'))
+        right, down, side = (0, 22, 'middle') if ours else {'-m 6': (-8, -10, 'end'), '-m 0': (-9, -8, 'end'), 'default': (-7, -10, 'end'), '-m 6 -q 100': (0, 20, 'middle')}.get(name, (8, -10, 'start'))
         out.append(text(x(a) + right, y(b) + down, name or 'Blood’s', t['ink' if who != 'libwebp' else 'soft'], 12 if who != 'libwebp' else 11, side, 600 if who != 'libwebp' else 400))
     return out
 
@@ -169,7 +169,7 @@ def spread(t, title, below, measure, ticks, low, high, value):
 
 
 def sizes(t): return spread(t, 'Lossless: how much file size varies from picture to picture', 'each against libwebp’s default for the same picture, further left is smaller', ratios,
-                            ((75, '75%'), (100, '100%'), (150, '150%'), (200, '2×'), (300, '3×'), (500, '5×'), (1000, '10×'), (3000, '30×')), 60, 4000, lambda v: f'{v / 100:.1f}×' if v < 1000 else f'{v / 100:.0f}×')
+                            ((50, '50%'), (75, '75%'), (100, '100%'), (150, '150%'), (200, '2×'), (300, '3×'), (500, '5×'), (1000, '10×'), (3000, '30×')), 40, 4000, lambda v: f'{v / 100:.1f}×' if v < 1000 else f'{v / 100:.0f}×')
 
 
 def times(t): return spread(t, 'Lossless: how much speed varies from picture to picture', 'megapixels a second, further right is quicker', speeds,
