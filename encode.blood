@@ -40,7 +40,7 @@ priv struct Effort {
 /// 0 is the quickest, 1 the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
     if level == 0 { return Effort { first: 1, depth: 4, long: 32, hard: false, patient: false, again: 0, calm: 2, rows: 8, groups: 8, tile: 6, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 32768 } }
-    if level == 1 { return Effort { first: 3, depth: 24, long: 64, hard: false, patient: false, again: 0, calm: 4, rows: 4, groups: 16, tile: 6, rounds: 5, quick: 2, photo_tile: 6, photo_again: 0, small: 1048576 } }
+    if level == 1 { return Effort { first: 3, depth: 24, long: 128, hard: false, patient: false, again: 1, calm: 4, rows: 2, groups: 20, tile: 5, rounds: 3, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576 } }
     Effort { first: 3, depth: 32, long: 250, hard: false, patient: true, again: 2, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2, small: 524288 }
 }
 
