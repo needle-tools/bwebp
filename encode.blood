@@ -1145,15 +1145,21 @@ priv fn guess_way(logs: [u32], px: [u8], w: u64, h: u64) -> Way {
 /// green, as predicted colours, and those without green.
 const GUESSED: u64 = 5
 
+/// Pictures up to this many pixels are encoded in the best two of these ways, if they look about as good,
+/// only one of them predicts, and most pixels differ from their neighbours.
+const TINY: u64 = 1024
+
 /// How to encode a picture with a palette of more than 16 colours, `places`, judged like in `guess_way`.
-priv fn guess_palette(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: [u32]) -> Way {
-    let way = guess_places(logs, px, places, w, h, colours, false)
+/// Also returns a second way, and whether that may be the better one: when so much repeats that predicting
+/// may be worse after all, and in tiny pictures, which show too little to tell.
+priv fn guess_palette(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: [u32]) -> (Way, Way, bool) {
+    let (way, other, close) = guess_places(logs, px, places, w, h, colours, false)
     // Predicting spoils copies from further away, which take longer to see.
-    if way.predict == 0 || w * h > 1 << 20 { way } else { guess_places(logs, px, places, w, h, colours, true) }
+    if way.predict == 0 || w * h <= TINY || w * h > 1 << 20 { (way, other, close) } else { guess_places(logs, px, places, w, h, colours, true) }
 }
 
 @overflow(wrap)
-priv fn guess_places(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: [u32], far: bool) -> Way {
+priv fn guess_places(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: [u32], far: bool) -> (Way, Way, bool) {
     let plain = [0u32; 2112]
     let moved = [0u32; 2112]
     let greenless = [0u32; 2112]
@@ -1169,6 +1175,9 @@ priv fn guess_places(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colour
     let mask = seen.len() - 1
     let y: u64 = if h > 1 { 1 } else { 0 }
     let from: u64 = 0
+    // How many pixels are new, and how many of them start a repeat.
+    let new: u64 = 0
+    let repeats: u64 = 0
     while y < h {
         while far && from < y * w {
             if from + 4 <= n { seen[hash4(px, from) & mask] = (from + 1).to_u32() }
@@ -1185,10 +1194,15 @@ priv fn guess_places(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colour
             beside = if p == a { beside + 1 } else { 0 }
             under = if p == b { under + 1 } else { 0 }
             let fresh = again == 0
+            let alone = p != a && p != b
+            if alone { new += 1 }
             if !fresh { again -= 1 }
             if far && i + 8 <= n && again < 3 {
                 let at = seen[hash4(px, i) & mask].to_u64()
-                if at > 0 && equal4(px, at - 1, i, 2) && equal4(px, at + 3, i + 4, 2) { again = 7 }
+                if at > 0 && equal4(px, at - 1, i, 2) {
+                    if alone { repeats += 1 }
+                    if equal4(px, at + 3, i + 4, 2) { again = 7 }
+                }
             }
             if p == a && p == b { continue }
             let q = pixel(places, i)
@@ -1218,7 +1232,15 @@ priv fn guess_places(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colour
     let best: u64 = 0
     for k in 1..GUESSED { if sizes[k] < sizes[best] { best = k } }
     if best > 0 && sizes[best] * 20 > sizes[0] * 19 { best = 0 }
-    Way { tile: 4, green: if best == 2 || best == 4 { BEFORE } else { NEVER }, predict: if best == 0 || best == 2 { 0 } else { 1 }, mode: 0, indexed: best < 2, small: true, last: true }
+    if n > TINY { return (way_like(best), way_like(0), n > 8192 && repeats * 8 > new) }
+    let next: u64 = if best == 0 { 1 } else { 0 }
+    for k in 0..GUESSED { if k != best && sizes[k] < sizes[next] { next = k } }
+    (way_like(best), way_like(next), sizes[next] * 8 < sizes[best] * 9 && (best == 1 || best > 2) != (next == 1 || next > 2) && new * 2 > n)
+}
+
+/// The way that `guess_places` numbers `k`.
+priv fn way_like(k: u64) -> Way {
+    Way { tile: 4, green: if k == 2 || k == 4 { BEFORE } else { NEVER }, predict: if k == 0 || k == 2 { 0 } else { 1 }, mode: 0, indexed: k < 2, small: true, last: true }
 }
 
 /// The size of what `counts` describes if it is `times` as much. The codes stay the same.
@@ -1353,9 +1375,13 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
     // Larger pictures that aren't flat are tried in every way below, which is surer than a guess.
     if colours.len() > 0 && (!small || level == 0 || level == 1 && (n <= 65536 || flat(held, w, h))) {
         // Many colours that change little, as in grey photos, are better predicted.
-        let way = if level == 0 || colours.len() <= 16 { Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true } }
-            else { guess_palette(logs, held, places.view_of(), w, h, colours) }
+        let first = Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }
+        let (way, other, unsure) = if level == 0 || colours.len() <= 16 { (first, first, false) } else { guess_palette(logs, held, places.view_of(), w, h, colours) }
         way.small = small
+        if unsure {
+            other.small = small
+            return smaller_of([way, other], Trial { w, h, across, rows: h, bands: 1 }, start.view_of(), held, places.view_of(), colours, logs, effort)
+        }
         if way.indexed && way.predict == 0 && colours.len() > 16 && n <= ORDERED {
             // Places in any order do. The list takes less with similar colours next to each other.
             let order = [0u8; 256]
@@ -1449,9 +1475,16 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
         way.last = true
         chosen.push(way)
     }
+    // Bands have fewer copies to offer than the whole picture, which only counts without predicting.
+    if !thorough && colours.len() > 16 && chosen[0].predict > 0 && guess_places(logs, held, places.view_of(), w, h, colours, true).2 { chosen.push(Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }) }
     if chosen.len() == 1 { return try_way(chosen[0], true, t, start.view_of(), held, places.view_of(), colours, logs, effort).file }
+    smaller_of(chosen.view_of(), t, start.view_of(), held, places.view_of(), colours, logs, effort)
+}
+
+/// The smallest file that some ways lead to.
+priv fn smaller_of(ways: [Way], t: Trial, start: [u8], held: [u8], places: [u8], colours: [u32], logs: [u32], effort: Effort) -> Vec<u8> needs { Hands } {
     let best: Vec<u8> = []
-    for made in Hands.tries_of(chosen.view_of(), true, t, start.view_of(), held, places.view_of(), colours, logs, effort) {
+    for made in Hands.tries_of(ways, true, t, start, held, places, colours, logs, effort) {
         if best.len() == 0 || made.size < best.len() { best = made.file.clone() }
     }
     best
