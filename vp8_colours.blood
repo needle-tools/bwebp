@@ -2,51 +2,57 @@ namespace bwebp
 
 // From luma, U and V to RGBA. Chroma is interpolated the way libwebp does it by default, so the pixels are the same.
 
-/// `v` times a factor of `high` and `low` / 256, plus `to`.
+/// A factor in two parts, the whole and 1/256, which keeps everything within 16 bits.
+@derive(Copy)
+priv struct Factor { whole: simd<u16, 16>, part: simd<u16, 16> }
+
+@inline(always)
+priv fn factor(whole: u16, part: u16) -> Factor {
+    // If the compiler knew these numbers, it would choose a multiplication that needs more steps after it.
+    Factor { whole: std.simd.u16x16.splat(whole.black_box()), part: std.simd.u16x16.splat(part.black_box()) }
+}
+
+@derive(Copy)
+priv struct Factors { luma: Factor, red: Factor, green_u: Factor, green_v: Factor, blue: Factor }
+
+@inline(always)
+priv fn colour_factors() -> Factors {
+    Factors { luma: factor(74u16, 133u16), red: factor(102u16, 37u16), green_u: factor(25u16, 19u16), green_v: factor(52u16, 8u16), blue: factor(129u16, 26u16) }
+}
+
+/// `v` times a factor, plus `to`.
 @inline(always)
 @overflow(wrap)
-priv fn add_times(to: simd<u16, 16>, v: simd<u8, 16>, high: u16, low: u16) -> simd<u16, 16> {
+priv fn add_times(to: simd<u16, 16>, v: simd<u16, 16>, by: Factor) -> simd<u16, 16> { (to + v * by.whole) + ((v * by.part) >> std.simd.u16x16.splat(8u16)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn wide16(v: simd<u8, 16>) -> simd<u16, 16> {
     let a = std.simd.u8x16.to_array(v)
     let b = [0u16; 16]
     for i in 0..16u64 { b[i] = a[i].to_u16() }
-    let wide = std.simd.u16x16.from_array(b)
-    to + wide * std.simd.u16x16.splat(high) + ((wide * std.simd.u16x16.splat(low)) >> std.simd.u16x16.splat(8u16))
+    std.simd.u16x16.from_array(b)
 }
 
 /// `v` / 64, at most 255, in the low bytes. The high ones hold 3, the price of doing without a comparison.
 @inline(always)
 priv fn least_byte(v: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.sat_add(v, std.simd.u16x16.splat(49152u16)) >> std.simd.u16x16.splat(6u16) }
 
-/// The low bytes of all lanes.
-@inline(always)
-@overflow(wrap)
-priv fn low_bytes(v: simd<u16, 16>) -> simd<u8, 16> {
-    let a = std.simd.u16x16.to_array(v)
-    let b = [0u8; 16]
-    for i in 0..16u64 { b[i] = a[i].to_u8() }
-    std.simd.u8x16.from_array(b)
-}
-
 /// 16 pixels from luma, U and V to RGBA, written to `to` from byte `at` on.
 @inline(always)
 @overflow(wrap)
-priv fn convert16(y: simd<u8, 16>, u: simd<u8, 16>, v: simd<u8, 16>, mut to: [u8], at: u64) {
-    // Each factor is split into two bytes, which keeps everything within 16 bits.
+priv fn convert16(f: Factors, y: simd<u8, 16>, u: simd<u8, 16>, v: simd<u8, 16>, mut to: [u8], at: u64) {
     let none = std.simd.u16x16.splat(0u16)
-    let l = add_times(none, y, 74u16, 133u16)
-    let red = low_bytes(least_byte(std.simd.u16x16.sat_sub(add_times(l, v, 102u16, 37u16), std.simd.u16x16.splat(14234u16))))
-    let green = low_bytes(least_byte(std.simd.u16x16.sat_sub(l + std.simd.u16x16.splat(8708u16), add_times(add_times(none, u, 25u16, 19u16), v, 52u16, 8u16))))
-    let blue = least_byte(std.simd.u16x16.sat_sub(add_times(l, u, 129u16, 26u16), std.simd.u16x16.splat(17685u16)))
-    let a = zip_low(red, green)
-    let b = zip_high(red, green)
-    let c = [0u8; 32]
-    std.simd.u16x16.store(blue | std.simd.u16x16.splat(0xff00u16), mut c, 0)
-    let e = load(c, 0)
-    let f = load(c, 16)
-    std.simd.u8x16.store(zip_low2(a, e), mut to, at)
-    std.simd.u8x16.store(zip_high2(a, e), mut to, at + 16)
-    std.simd.u8x16.store(zip_low2(b, f), mut to, at + 32)
-    std.simd.u8x16.store(zip_high2(b, f), mut to, at + 48)
+    let l = add_times(none, wide16(y), f.luma)
+    let uu = wide16(u)
+    let vv = wide16(v)
+    let red = least_byte(std.simd.u16x16.sat_sub(add_times(l, vv, f.red), std.simd.u16x16.splat(14234u16)))
+    let green = least_byte(std.simd.u16x16.sat_sub(l + std.simd.u16x16.splat(8708u16), add_times(add_times(none, uu, f.green_u), vv, f.green_v)))
+    let blue = least_byte(std.simd.u16x16.sat_sub(add_times(l, uu, f.blue), std.simd.u16x16.splat(17685u16)))
+    let a = std.simd.u16x16.to_array((red & std.simd.u16x16.splat(255u16)) | (green << std.simd.u16x16.splat(8u16)))
+    let b = std.simd.u16x16.to_array(blue | std.simd.u16x16.splat(0xff00u16))
+    std.simd.u16x16.store(std.simd.u16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]]), mut to, at)
+    std.simd.u16x16.store(std.simd.u16x16.from_array([a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]]), mut to, at + 32)
 }
 
 /// The average of `a` and `b`, rounded up.
@@ -84,15 +90,16 @@ priv fn between(px: [u8], one: u64, two: u64) -> [simd<u8, 16>; 4] {
 @overflow(wrap)
 priv fn convert_rows(px: [u8], first: u64, second: u64, one: u64, two: u64, apart: u64, w: u64, mut top: [u8], mut low: [u8]) {
     // Between two chroma pixels lie an odd pixel and the even one after it, so all of this starts at pixel -1.
+    let f = colour_factors()
     let k: u64 = 0
     while k <= w {
         let c = k / 2
         let u = between(px, one - 1 + c, two - 1 + c)
         let v = between(px, one + apart - 1 + c, two + apart - 1 + c)
-        convert16(load(px, first - 1 + k), u[0], v[0], mut top, k * 4)
-        convert16(load(px, first + 15 + k), u[1], v[1], mut top, k * 4 + 64)
-        convert16(load(px, second - 1 + k), u[2], v[2], mut low, k * 4)
-        convert16(load(px, second + 15 + k), u[3], v[3], mut low, k * 4 + 64)
+        convert16(f, load(px, first - 1 + k), u[0], v[0], mut top, k * 4)
+        convert16(f, load(px, first + 15 + k), u[1], v[1], mut top, k * 4 + 64)
+        convert16(f, load(px, second - 1 + k), u[2], v[2], mut low, k * 4)
+        convert16(f, load(px, second + 15 + k), u[3], v[3], mut low, k * 4 + 64)
         k += 32
     }
 }
