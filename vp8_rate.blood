@@ -106,6 +106,85 @@ priv fn rate_of(r: Rates, kind: u64, levels: [i16; 16], first: u64, end: u64, ne
     sum
 }
 
+/// Quantize `c` like `quantize`, but choose each level by what it costs to send against the error it
+/// leaves: the cheapest path through the levels just below and above every coefficient. `weight` is
+/// what a squared error counts, `worth` a bit.
+@overflow(wrap)
+priv fn refine(mut c: [i32; 16], s: Steps, r: Rates, kind: u64, first: u64, near: u64, weight: i64, worth: i64, mut levels: [i16; 16]) -> u64 {
+    let level = r.level.view_of()
+    let fixed = r.fixed.view_of()
+    let stop: u64 = 0
+    for n in first..16u64 {
+        let v = c[ZIGZAG[n].to_u64()]
+        let step = if n == 0 { s.dc } else { s.ac }
+        if (if v < 0 { 0 - v } else { v }) * 2 > step { stop = n + 1 }
+    }
+    // For the lower and the upper level of every place: the best score, the context it leads to and
+    // which of the two levels before it came from.
+    let from = [0u8; 32]
+    let value = [0i32; 32]
+    let score = [0i64; 2]
+    let at = [0u64; 2]
+    let begin = (kind * 8 + first) * 3 + near
+    let ready: u64 = 1
+    at[0] = begin
+    score[0] = if near == 0 { r.more[begin].to_i64() * worth } else { 0i64 }
+    // Scores are relative to sending nothing, whose only cost is saying so.
+    let best = r.end[begin].to_i64() * worth
+    let best_n: u64 = 16
+    let best_k: u64 = 0
+    for n in first..stop {
+        let v = c[ZIGZAG[n].to_u64()]
+        let size = if v < 0 { 0 - v } else { v }
+        let step = if n == 0 { s.dc } else { s.ac }
+        let low = size * (if n == 0 { s.dc_by } else { s.ac_by }) >> 17
+        let next = [0i64; 2]
+        let place = [0u64; 2]
+        let count: u64 = if size - low * step > step / 4 { 2 } else { 1 }
+        for k in 0..count {
+            let l = low + k.to_i32()
+            if l > 2047 { l = 2047 }
+            let q = l.to_u64()
+            let row = if q > TOP_LEVEL { TOP_LEVEL } else { q }
+            let a = score[0] + level[at[0] * PER_CONTEXT + row].to_i64() * worth
+            let pick = 0u8
+            if ready > 1 {
+                let b = score[1] + level[at[1] * PER_CONTEXT + row].to_i64() * worth
+                if b < a { a = b; pick = 1u8 }
+            }
+            let miss = (size - l * step).to_i64()
+            a += (miss * miss - size.to_i64() * size.to_i64()) * weight + fixed[q].to_i64() * worth
+            next[k] = a
+            place[k] = (kind * 8 + BANDS[n + 1].to_u64()) * 3 + (if q > 2 { 2u64 } else { q })
+            from[n * 2 + k] = pick
+            value[n * 2 + k] = l
+            if l > 0 {
+                let whole = a + (if n < 15 { r.end[place[k]].to_i64() * worth } else { 0i64 })
+                if whole < best { best = whole; best_n = n; best_k = k }
+            }
+        }
+        score = next
+        at = place
+        ready = count
+    }
+    for n in 0..16u64 { levels[n] = 0 }
+    let kept = c
+    for n in 0..16u64 { c[n] = 0 }
+    if best_n == 16 { return 0 }
+    let n = best_n
+    let k = best_k
+    loop {
+        let z = ZIGZAG[n].to_u64()
+        let l = if kept[z] < 0 { 0 - value[n * 2 + k] } else { value[n * 2 + k] }
+        levels[n] = l.to_i16()
+        c[z] = l * (if n == 0 { s.dc } else { s.ac })
+        if n == first { break }
+        k = from[n * 2 + k].to_u64()
+        n -= 1
+    }
+    best_n + 1
+}
+
 /// The tokens of a picture in the order they are sent: the bit in the top, then either a place in
 /// the probability table or, with `GIVEN`, the probability itself. `seen` counts how often each
 /// place was used and how often with a 1.

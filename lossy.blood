@@ -14,6 +14,8 @@ priv struct Tuning {
     worth: u32
     /// 4x4 predictors tried in full, and whether every predictor of whole blocks is.
     tries: u64, thorough: bool
+    /// Whether to weigh every level's cost, for the blocks that are kept or for all that are tried.
+    refined: bool, refined_tries: bool
 }
 
 /// RGBA pixels as VP8's planes. Chroma is the average of four pixels.
@@ -64,6 +66,8 @@ priv fn planes_of(rgba: [u8], w: u64, h: u64) -> Planes {
     Planes { y: move y, u: move u, v: move v, across, down }
 }
 
+const COLOUR_FINER: u64 = 4
+
 /// The step index for a quality from 0 to 100, on the same scale as libwebp's.
 @overflow(wrap)
 priv fn index_of(quality: f32) -> u64 {
@@ -81,14 +85,19 @@ priv fn tuning_of(index: u64, effort: u32) -> Tuning {
     let dc = STEP_DC[index].to_i32()
     let ac = STEP_AC[index].to_i32()
     let means = ac * 155 / 100
-    let colour = if dc > 132 { 132i32 } else { dc }
+    // Colour errors show more than their size suggests, so chroma gets finer steps.
+    let finer = if index > COLOUR_FINER { index - COLOUR_FINER } else { 0u64 }
+    let colour_dc = STEP_DC[finer].to_i32()
+    let colour = if colour_dc > 132 { 132i32 } else { colour_dc }
     Tuning {
-        luma: steps_of(dc, ac, 96, 110)
+        luma: steps_of(dc, ac, 90, 90)
         means: steps_of(dc * 2, if means < 8 { 8 } else { means }, 96, 108)
-        colour: steps_of(colour, ac, 110, 115)
-        worth: (3 * ac * ac / 128 + 1).to_u32()
+        colour: steps_of(colour, STEP_AC[finer].to_i32(), 110, 115)
+        worth: (2 * ac * ac / 128 + 1).to_u32()
         tries: if effort == 0 { 1 } else if effort == 1 { 3 } else { 10 }
         thorough: effort > 1
+        refined: effort > 0
+        refined_tries: effort > 1
     }
 }
 
@@ -179,10 +188,10 @@ priv fn try_whole(mode: u32, src: [u8], pred: [u8], t: Tuning, r: Rates, above: 
         means[b] = c[0]
         let was = c
         let levels = [0i16; 16]
-        let end = quantize(mut c, t.luma, 1, mut levels)
+        let near = (a.flags[b & 3] + l.flags[b >> 2]).to_u64()
+        let end = if t.refined { refine(mut c, t.luma, r, AFTER_MEAN, 1, near, 64, t.worth.to_i64(), mut levels) } else { quantize(mut c, t.luma, 1, mut levels) }
         was[0] = 0
         error += squared(was, c).to_u64() * 64
-        let near = (a.flags[b & 3] + l.flags[b >> 2]).to_u64()
         rate += rate_of(r, AFTER_MEAN, levels, 1, end, near)
         let some = if end > 1 { 1u8 } else { 0u8 }
         a.flags[b & 3] = some
@@ -194,9 +203,10 @@ priv fn try_whole(mode: u32, src: [u8], pred: [u8], t: Tuning, r: Rates, above: 
     transform_means(means, mut m)
     let was = m
     let levels = [0i16; 16]
-    let end = quantize(mut m, t.means, 0, mut levels)
+    let near = (a.flags[8] + l.flags[8]).to_u64()
+    let end = if t.refined { refine(mut m, t.means, r, MEANS, 0, near, 16, t.worth.to_i64(), mut levels) } else { quantize(mut m, t.means, 0, mut levels) }
     error += squared(was, m).to_u64() * 16
-    rate += rate_of(r, MEANS, levels, 0, end, (a.flags[8] + l.flags[8]).to_u64())
+    rate += rate_of(r, MEANS, levels, 0, end, near)
     keep(mut choice, 16, levels, end)
     let back = [0i32; 16]
     restore_means(m, mut back)
@@ -259,7 +269,7 @@ priv fn try_small(src: [u8], mut px: [u8], t: Tuning, r: Rates, above: Near, bes
             transform(difference(src, at, preds, m * 16, 4), mut c)
             let was = c
             let levels = [0i16; 16]
-            let end = quantize(mut c, t.luma, 0, mut levels)
+            let end = if t.refined_tries { refine(mut c, t.luma, r, WHOLE, 0, near, 64, worth.to_i64(), mut levels) } else { quantize(mut c, t.luma, 0, mut levels) }
             let score = squared(was, c).to_u64() * 64 + (rates[m] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth
             if score < best {
                 best = score
@@ -267,6 +277,14 @@ priv fn try_small(src: [u8], mut px: [u8], t: Tuning, r: Rates, above: Near, bes
                 mode = m
                 keep(mut choice, b, levels, end)
             }
+        }
+        if t.refined && !t.refined_tries {
+            transform(difference(src, at, preds, mode * 16, 4), mut kept)
+            let was = kept
+            let levels = [0i16; 16]
+            let end = refine(mut kept, t.luma, r, WHOLE, 0, near, 64, worth.to_i64(), mut levels)
+            keep(mut choice, b, levels, end)
+            best = squared(was, kept).to_u64() * 64 + (rates[mode] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth
         }
         total += best
         choice.small[b] = mode.to_u8()
@@ -296,10 +314,11 @@ priv fn try_colour(mode: u32, src: [u8], pred: [u8], t: Tuning, r: Rates, above:
         transform(difference(src, at, pred, at, SPAN8), mut c)
         let was = c
         let levels = [0i16; 16]
+        let i = 4 + side * 2
+        let near = (a.flags[i + x] + l.flags[i + y]).to_u64()
         let end = quantize(mut c, t.colour, 0, mut levels)
         error += squared(was, c).to_u64() * 64
-        let i = 4 + side * 2
-        rate += rate_of(r, COLOUR, levels, 0, end, (a.flags[i + x] + l.flags[i + y]).to_u64())
+        rate += rate_of(r, COLOUR, levels, 0, end, near)
         let some = if end > 0 { 1u8 } else { 0u8 }
         a.flags[i + x] = some
         l.flags[i + y] = some
@@ -517,7 +536,7 @@ priv fn encode_frame(planes: Planes, w: u64, h: u64, quality: f32, effort: u32) 
     // No segments.
     code_bits(mut c, 0, 1)
     // The loop filter: normal, as strong as the steps are coarse, no sharpness, no adjustments.
-    let strength = STEP_AC[index].to_u32() / 4 * 300 / 256
+    let strength = STEP_AC[index].to_u32() / 4 * 200 / 256
     code_bits(mut c, 0, 1)
     code_bits(mut c, if strength < 2 { 0 } else if strength > 63 { 63 } else { strength }, 6)
     code_bits(mut c, 0, 3)
@@ -525,7 +544,12 @@ priv fn encode_frame(planes: Planes, w: u64, h: u64, quality: f32, effort: u32) 
     // One partition of tokens, one step index, no differences from it.
     code_bits(mut c, 0, 2)
     code_bits(mut c, index.to_u32(), 7)
-    code_bits(mut c, 0, 5)
+    code_bits(mut c, 0, 3)
+    for _ in 0..2u32 {
+        // Chroma's difference: whether there is one, its size and its sign.
+        code_bits(mut c, if COLOUR_FINER > 0 { 1 } else { 0 }, 1)
+        if COLOUR_FINER > 0 { code_bits(mut c, COLOUR_FINER.to_u32(), 4); code_bits(mut c, 1, 1) }
+    }
     code_bits(mut c, 0, 1)
     for i in 0..PROBS {
         code(mut c, changed[i] != 0u8, UPDATE_PROB[i].to_u32())
