@@ -20,7 +20,6 @@ priv fn strengths(sharp: i32) -> [Strength; 64] {
         }
         if inner < 1 { inner = 1 }
         let own = 2 * l + inner
-        // Halved, because the step is only doubled below.
         out[k] = Strength { outer: (own + 4).to_u8(), own: own.to_u8(), inner: inner.to_u8(), busy: (if l >= 40 { 2i32 } else if l >= 15 { 1i32 } else { 0i32 }).to_u8() }
     }
     out

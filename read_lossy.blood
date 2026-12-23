@@ -198,11 +198,11 @@ priv fn next_slot(mut c: Canvas) {
 }
 
 /// What the header says.
-priv struct Head { rules: Rules, look: Look, guesses: Guesses, amounts: Amounts }
+priv struct Opening { rules: Rules, look: Look, guesses: Guesses, amounts: Amounts }
 
 /// Read the header of the payload of a `VP8 ` chunk, and prepare `probs` and `links`.
 @overflow(wrap)
-priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: [u64; 4096]) -> Head fails { Broken } {
+priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: [u64; 4096]) -> Opening fails { Broken } {
     if data.len() < 10 { fail Broken { at: data.len() } }
     let tag = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16)
     if tag & 1 != 0 || (tag >> 4) & 1 == 0 || data[3] != 0x9du8 || data[4] != 1u8 || data[5] != 0x2au8 { fail Broken { at: 0 } }
@@ -280,7 +280,7 @@ priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: 
         let l = levels[k] + by_ref[0]
         smooth[k] = [pinned(l, 63).to_u8(), pinned(l + by_mode[0], 63).to_u8()]
     }
-    Head {
+    Opening {
         look: Look { across, steps, smooth, simple, filtered: strength != 0, sharp },
         rules: Rules { mapped, tree, skips, skip_prob, dense },
         guesses: Guesses { from: r, above: Vec.filled(across * 4, 0u8) }, amounts: Amounts { from: move readers, above: Vec.filled(across, 0u32) } }
@@ -307,8 +307,8 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
 }
 
 /// What `read_planes` found.
-priv struct Shown { rgba: Vec<u8> }
+priv struct Sheet { rgba: Vec<u8> }
 
-priv fn read_planes(data: [u8], w: u64, h: u64) -> Shown fails { Broken } { Shown { rgba: read_lossy(data, w, h)? } }
+priv fn read_planes(data: [u8], w: u64, h: u64) -> Sheet fails { Broken } { Sheet { rgba: read_lossy(data, w, h)? } }
 
-priv fn colours_of(shown: Shown, w: u64, h: u64) -> Vec<u8> { shown.rgba.clone() }
+priv fn colours_of(shown: Sheet, w: u64, h: u64) -> Vec<u8> { shown.rgba.clone() }
