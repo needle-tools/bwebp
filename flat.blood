@@ -329,11 +329,7 @@ priv fn put_bytes(mut b: Bits, px: [u8], n: u64, c: Cuts) {
 /// Make room for all that `counts` describes.
 @overflow(wrap)
 priv fn begin_pen(mut b: Bits, counts: Kit, kit: Kit, copies: u64) -> Pen {
-    let size: u64 = 0
-    for k in 0..256u64 {
-        size += counts.green[k].to_u64() * (kit.green[k] & 255).to_u64() + counts.red[k].to_u64() * (kit.red[k] & 255).to_u64()
-        size += counts.blue[k].to_u64() * (kit.blue[k] & 255).to_u64() + counts.alpha[k].to_u64() * (kit.alpha[k] & 255).to_u64()
-    }
+    let size = weight_of(counts, kit)
     // A copy takes 58 bits at most.
     bits_reserve(mut b, size / 8 + size / 32 + copies * 8 + 4096)
     Pen { at: b.at, acc: b.acc, used: b.used }
@@ -345,17 +341,18 @@ priv fn end_pen(mut b: Bits, pen: Pen) {
     b.used = pen.used
 }
 
-/// The same with four bytes for every pixel.
+/// The same with four bytes for every pixel. If not `sure`, the codes may come from a part of them, and
+/// then this tells whether they suit the rest.
 @inline(never)
 @overflow(wrap)
-priv fn put_pixels4(mut b: Bits, px: [u8], n: u64, c: Cuts, opaque: bool, solid: u64) {
+priv fn put_pixels4(mut b: Bits, px: [u8], n: u64, c: Cuts, opaque: bool, solid: u64, sure: bool) -> bool {
     let counts = kit_new()
     counts.far = c.far
     let i: u64 = 0
     let all = n
     for v in c.list { all -= (v >> 21) & 0x1fff }
     // Of many literals only some stretches are counted.
-    let skip: u64 = if all < 50000 { 0 } else if all < 150000 { 3 } else { 7 }
+    let skip: u64 = if sure || all < 50000 { 0 } else if all < 150000 { 3 } else { 7 }
     let half = kit_new()
     for v in c.list {
         let end = i + (v >> 34)
@@ -376,6 +373,8 @@ priv fn put_pixels4(mut b: Bits, px: [u8], n: u64, c: Cuts, opaque: bool, solid:
     let kit = kit_new()
     put_kit(mut b, counts, mut kit)
     let pen = begin_pen(mut b, counts, kit, c.list.len())
+    let size = weight_of(counts, kit) / 8
+    let limit = pen.at + size + size / 8 + c.list.len() * 8 + 4096
     i = 0
     for k in 0..c.list.len() + 1 {
         let v = if k < c.list.len() { c.list[k] } else { (n - i) << 34 }
@@ -393,6 +392,7 @@ priv fn put_pixels4(mut b: Bits, px: [u8], n: u64, c: Cuts, opaque: bool, solid:
         i = end + ((v >> 21) & 0x1fff)
     }
     end_pen(mut b, pen)
+    skip == 0 || pen.at <= limit
 }
 
 /// Count the literals `from..to`, or only those in every `skip + 1`th stretch of 1024 pixels.
@@ -587,12 +587,14 @@ priv fn rapid_flat(rgba: [u8], w: u64, h: u64, opaque: bool, way: Means) -> Vec<
     let n = w * h
     let held: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
     let e = surface(rgba, w, h, way, mut held.view_of_mut())
-    let b = begin_file(n / 2 + 8192, w, h, opaque)
-    put_guess(mut b, way.mode, way.green)
-    bits_put(mut b, 0, 3)
     let c = cuts_of(held.view_of(), e, n, w, 4, way.each, 3)
-    put_pixels4(mut b, held.view_of(), n, c, opaque, if way.mode == 0 { 255 } else { 0 })
-    finish_file(move b)
+    for sure in [false, true] {
+        let b = begin_file(n / 2 + 8192, w, h, opaque)
+        put_guess(mut b, way.mode, way.green)
+        bits_put(mut b, 0, 3)
+        if put_pixels4(mut b, held.view_of(), n, c, opaque, if way.mode == 0 { 255 } else { 0 }, sure) { return finish_file(move b) }
+    }
+    []
 }
 @inline(always)
 @overflow(wrap)
