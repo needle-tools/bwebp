@@ -260,9 +260,12 @@ priv fn smooth(mut e: Edge, limit: i32, inner: i32, busy: i32, kind: u32) -> boo
     let q0 = edge_row(e, 4)
     let q1 = edge_row(e, 5)
     let step = far_apart(p0, q0)
+    let ends = far_apart(p1, q1)
+    // Nothing changes without a step.
+    if within(step | ends, 0).reduce_add() == 0i8 - 16i8 { return false }
     let one = splat(1u8)
     // 255 in every lane that is filtered. Four times the step fits after halving both sides.
-    let on = within(std.simd.u8x16.sat_add(std.simd.u8x16.sat_add(step, step), far_apart(p1, q1) >> one), limit)
+    let on = within(std.simd.u8x16.sat_add(std.simd.u8x16.sat_add(step, step), ends >> one), limit)
     let rough = larger8(far_apart(p1, p0), far_apart(q1, q0))
     if kind > 0 {
         let p3 = edge_row(e, 0)

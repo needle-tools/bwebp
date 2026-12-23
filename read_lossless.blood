@@ -192,16 +192,33 @@ priv fn whole_pixels(tables: [u32], starts: [u64], mut out: Vec<u64>) {
     if many < 64 { for i in start..out.len() { out[i] = 0 } }
 }
 
+/// What `fixed_part` gives if red, blue or alpha vary.
+const MIXED: u64 = 0xffffffffffffffff
+
+/// Red, blue and alpha of a group's pixels if they are all the same, as with palettes.
+@inline(always)
+@overflow(wrap)
+priv fn fixed_part(tables: [u32], starts: [u64; 5]) -> u64 {
+    let r = tables[starts[1]].to_u64()
+    let b = tables[starts[2]].to_u64()
+    let a = tables[starts[3]].to_u64()
+    if (r | b | a) >> 24 != 0 { return MIXED }
+    (a << 24) | (r << 16) | b
+}
+
 /// Repeat the pixels `far` back for `length` pixels.
 @inline(always)
 @overflow(wrap)
 priv fn repeat(mut out: [u32], i: u64, far: u64, length: u64) {
     let k = i
     let end = i + length
+    if far >= 8 { while k + 8 <= end { std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(out, k - far), mut out, k); k += 8 } }
     if far >= 4 {
         while k + 4 <= end { std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(out, k - far), mut out, k); k += 4 }
     } else if far == 1 {
         let p = out[i - 1]
+        let all = std.simd.u32x8.splat(p)
+        while k + 8 <= end { std.simd.u32x8.store_slice(all, mut out, k); k += 8 }
         while k < end { out[k] = p; k += 1 }
         return
     }
@@ -255,11 +272,13 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool) ->
     let g: u64 = 0
     // Where the tables of the group in use start.
     let now = [starts[0], starts[1], starts[2], starts[3], starts[4]]
+    let fixed = fixed_part(t, now)
     let mask: u64 = if tile > 0 { (1 << tile) - 1 } else { 0xffffffffffffffff }
     while i < n {
         if (x & mask) == 0 && which.len() > 0 {
             g = which[(y >> tile) * across + (x >> tile)].to_u64()
             for k in 0..5u64 { now[k] = starts[g * 5 + k] }
+            fixed = fixed_part(t, now)
         }
         fill(mut s, data)
         let quick = pixels[(g << 8) + (s.held & 255)]
@@ -275,11 +294,14 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool) ->
         }
         let v = symbol(mut s, t, now[0])
         if v < 256 {
-            let r = symbol(mut s, t, now[1])
-            fill(mut s, data)
-            let b = symbol(mut s, t, now[2])
-            let a = symbol(mut s, t, now[3])
-            out[i] = ((a << 24) | (r << 16) | (v << 8) | b).to_u32()
+            if fixed != MIXED { out[i] = (fixed | (v << 8)).to_u32() }
+            else {
+                let r = symbol(mut s, t, now[1])
+                fill(mut s, data)
+                let b = symbol(mut s, t, now[2])
+                let a = symbol(mut s, t, now[3])
+                out[i] = ((a << 24) | (r << 16) | (v << 8) | b).to_u32()
+            }
             i += 1
             x += 1
             if x == w { x = 0; y += 1; if ran_out(s) { fail Broken { at: s.at } } }
@@ -287,7 +309,15 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool) ->
         }
         if v >= 280 || cache_bits > 0 {
             // The cache only has to be up to date when it is read.
-            while cached < i { let p = out[cached]; cache[((p * 0x1e35a7bd) >> (32 - cache_bits.to_u32())).to_u64()] = p; cached += 1 }
+            let last = if cached > 0 { out[cached - 1] } else { 0u32 }
+            let shift = 32 - cache_bits.to_u32()
+            if cached == 0 && i > 0 { last = out[0]; cache[((last * 0x1e35a7bd) >> shift).to_u64()] = last; cached = 1 }
+            while cached < i {
+                let p = out[cached]
+                // Runs of one colour are common, and storing it once is enough.
+                if p != last { cache[((p * 0x1e35a7bd) >> shift).to_u64()] = p; last = p }
+                cached += 1
+            }
         }
         if v >= 280 {
             out[i] = cache[v - 280]
@@ -313,6 +343,7 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool) ->
         if i < n && which.len() > 0 {
             g = which[(y >> tile) * across + (x >> tile)].to_u64()
             for k in 0..5u64 { now[k] = starts[g * 5 + k] }
+            fixed = fixed_part(t, now)
         }
     }
     if ran_out(s) { fail Broken { at: s.at } }
@@ -354,9 +385,9 @@ priv fn steps4(a: u64, b: u64) -> u64 {
 }
 
 /// Undo a predictor for the pixels from `i` to `end`, which are in one row and none of them in the
-/// first row or column of the picture.
+/// first row or column of the picture. `flat` remembers whether neighbours were mostly the same.
 @overflow(wrap)
-priv fn unguess(mode: u32, mut out: [u32], i: u64, end: u64, w: u64) {
+priv fn unguess(mode: u32, mut out: [u32], i: u64, end: u64, w: u64, mut flat: bool) {
     let k = i
     if mode == 2 || mode == 3 || mode == 4 || mode == 8 || mode == 9 {
         // These only look at the row above, so four pixels go at once.
@@ -383,12 +414,13 @@ priv fn unguess(mode: u32, mut out: [u32], i: u64, end: u64, w: u64) {
     if mode == 6 { while k < end { l = plus(out[k], mean(l, out[k - w - 1])); out[k] = l; k += 1 }; return }
     if mode == 7 { while k < end { l = plus(out[k], mean(l, out[k - w])); out[k] = l; k += 1 }; return }
     if mode == 10 { while k < end { l = plus(out[k], mean(mean(l, out[k - w - 1]), mean(out[k - w], out[k - w + 1]))); out[k] = l; k += 1 }; return }
-    if mode == 11 {
+    if mode == 11 && flat {
         let tl = out[k - w - 1]
+        let hits: u64 = 0
         while k < end {
             let t = out[k - w]
             // The pixel above left tells which way the colours change less. Often it is the same as one of them.
-            let g = if t == tl { l } else if l == tl { t } else {
+            let g = if t == tl { hits += 1; l } else if l == tl { hits += 1; t } else {
                 let c = apart4(tl)
                 if steps4(apart4(t), c) < steps4(apart4(l), c) { l } else { t }
             }
@@ -397,6 +429,27 @@ priv fn unguess(mode: u32, mut out: [u32], i: u64, end: u64, w: u64) {
             tl = t
             k += 1
         }
+        flat = hits * 4 >= (end - i) * 3
+        return
+    }
+    if mode == 11 {
+        // Without guessing which one it will be.
+        let tl = out[k - w - 1]
+        let c = apart4(tl)
+        let own = apart4(l)
+        let hits: u64 = 0
+        while k < end {
+            let t = out[k - w]
+            let d = apart4(t)
+            let left = 0 - (steps4(d, c) - steps4(own, c) >> 63)
+            let g = own & left | d & (left ^ 0xffffffffffffffff)
+            own = (apart4(out[k]) + g) & (ONES * 255)
+            out[k] = together4(own)
+            if d == c { hits += 1 }
+            c = d
+            k += 1
+        }
+        flat = hits * 4 >= (end - i) * 3
         return
     }
     if mode == 12 || mode == 13 {
@@ -504,6 +557,7 @@ priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64) -> Vec<u32> fails
             let out = px.view_of_mut()
             out[0] = plus(out[0], 0xff000000)
             for x in 1..cw { out[x] = plus(out[x], out[x - 1]) }
+            let flat = true
             for y in 1..h {
                 let row = y * cw
                 out[row] = plus(out[row], out[row - cw])
@@ -514,19 +568,31 @@ priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64) -> Vec<u32> fails
                     let end = ((x >> bits) + 1) << bits
                     while end < cw && (c[(y >> bits) * across + (end >> bits)] >> 8) & 15 == mode { end += 1 << bits }
                     if end > cw { end = cw }
-                    unguess(mode, mut out, row + x, row + end, cw)
+                    unguess(mode, mut out, row + x, row + end, cw, mut flat)
                     x = end
                 }
             }
+        } else if bits == 0 {
+            let table = c[0..256]
+            let out = px.view_of_mut()
+            for i in 0..out.len() { out[i] = table[((out[i] >> 8) & 255).to_u64()] }
         } else {
             let from = (cw + (1 << bits) - 1) >> bits
-            let each: u64 = 8 >> bits
+            let each: u32 = 8 >> bits.to_u32()
+            let mask: u32 = (1u32 << each) - 1
+            let many: u64 = 1 << bits
+            let table = c[0..256]
             let wide: Vec<u32> = Vec.filled(cw * h, 0u32)
             let to = wide.view_of_mut()
-            for y in 0..h { for x in 0..cw {
-                let v = (px[y * from + (x >> bits)] >> 8) & 255
-                to[y * cw + x] = c[((v.to_u64() >> ((x & ((1 << bits) - 1)) * each)) & ((1 << each) - 1))]
-            } }
+            for y in 0..h {
+                let x = y * cw
+                let end = x + cw
+                for k in y * from..(y + 1) * from {
+                    let v = (px[k] >> 8) & 255
+                    let stop = if x + many > end { end } else { x + many }
+                    while x < stop { to[x] = table[(v & mask).to_u64()]; v = v >> each; x += 1 }
+                }
+            }
             px = move wide
         }
     }
@@ -545,12 +611,21 @@ priv fn read_lossless(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
     let px = read_stream(mut s, data, w, h)?
     let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
     let to = out.view_of_mut()
-    for i in 0..w * h {
-        let p = px[i]
-        to[i * 4] = ((p >> 16) & 255).to_u8()
-        to[i * 4 + 1] = ((p >> 8) & 255).to_u8()
-        to[i * 4 + 2] = (p & 255).to_u8()
-        to[i * 4 + 3] = (p >> 24).to_u8()
+    let from = px.view_of()
+    let n = w * h
+    let i: u64 = 0
+    let keep = std.simd.u32x4.splat(0xff00ff00)
+    let low = std.simd.u32x4.splat(255)
+    let by = std.simd.u32x4.splat(16)
+    while i + 4 <= n {
+        let p = std.simd.u32x4.load_slice(from, i)
+        std.simd.u32x4.store((p & keep) | ((p >> by) & low) | ((p & low) << by), mut to, i * 4)
+        i += 4
+    }
+    while i < n {
+        let p = from[i]
+        std.bytes.store_u32_le_slice(mut to, i * 4, (p & 0xff00ff00) | ((p >> 16) & 255) | ((p & 255) << 16))
+        i += 1
     }
     out
 }

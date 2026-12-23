@@ -23,14 +23,31 @@ priv fn read_alpha(data: [u8], w: u64, h: u64, mut rgba: [u8]) fails { Broken } 
     } else { fail Broken { at: 0 } }
     let filter = (how >> 2) & 3
     if filter == 0 { return }
-    for y in 0..h { for x in 0..w {
-        let i = (y * w + x) * 4 + 3
-        let l = if x > 0 { rgba[i - 4] } else { 0u8 }
-        let t = if y > 0 { rgba[i - w * 4] } else { 0u8 }
-        let g = if x == 0 && y == 0 { 0u8 } else if y == 0 { l } else if x == 0 { t }
-            else if filter == 1 { l } else if filter == 2 { t } else { clip(l.to_i32() + t.to_i32() - rgba[i - w * 4 - 4].to_i32()) }
-        rgba[i] = rgba[i] + g
-    } }
+    // The first row goes by the pixel to the left, the first column by the one above.
+    let left = rgba[3]
+    for x in 1..w { left = left + rgba[x * 4 + 3]; rgba[x * 4 + 3] = left }
+    let row = w * 4
+    for y in 1..h {
+        let i = y * row + 3
+        let end = i + row
+        let v = rgba[i] + rgba[i - row]
+        rgba[i] = v
+        i += 4
+        if filter == 1 { while i < end { v = v + rgba[i]; rgba[i] = v; i += 4 } }
+        else if filter == 2 { while i < end { rgba[i] = rgba[i] + rgba[i - row]; i += 4 } }
+        else {
+            let corner = rgba[i - row - 4].to_i32()
+            while i < end {
+                let t = rgba[i - row].to_i32()
+                // Flat alpha is common.
+                if t == corner { v = v + rgba[i]; rgba[i] = v; i += 4; continue }
+                v = rgba[i] + clip(v.to_i32() + t - corner)
+                rgba[i] = v
+                corner = t
+                i += 4
+            }
+        }
+    }
 }
 
 /// Decode the picture chunks in `data`.
