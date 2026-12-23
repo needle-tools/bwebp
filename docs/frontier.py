@@ -38,34 +38,42 @@ def ratios(these, k):
 def speeds(these, k): return sorted(float(r[2]) / float(r[3 + 2 * k]) for r in these)
 
 
+def typical(values):
+    """The geometric mean, and one geometric standard deviation below and above it: these are ratios, where twice and half are equally far."""
+    logs = [math.log(v) for v in values]
+    middle, off = statistics.mean(logs), statistics.stdev(logs)
+    return math.exp(middle - off), math.exp(middle), math.exp(middle + off)
+
+
 def at(ordered, share): return ordered[round(share * (len(ordered) - 1))]
 
 
 def chart(t, these, box, small):
-    """A dot is the median picture's speed and size. The bars through it hold the middle half of the pictures, both ways."""
+    """A dot is the typical picture's speed and size, the bars through it are one standard deviation, both ways."""
     left, top, width, height = box
     colours = {'bwebp': t['ours'], 'image': t['theirs'], 'libwebp': t['soft']}
-    all = [(speeds(these, k), ratios(these, k), *s) for k, s in enumerate(SETTINGS) if s[1] not in MINOR]
-    low, high = 0.8 * min(at(a, 0.25) for a, *_ in all), 1.2 * max(at(a, 0.75) for a, *_ in all)
-    best, worst = min(at(b, 0.25) for _, b, *_ in all) - 3, max(at(b, 0.75) for _, b, *_ in all) + 5
+    all = [(typical(speeds(these, k)), typical(ratios(these, k)), *s) for k, s in enumerate(SETTINGS) if s[1] not in MINOR]
+    low, high = 0.8 * min(a[0] for a, *_ in all), 1.25 * max(a[2] for a, *_ in all)
+    best, worst = min(b[0] for _, b, *_ in all) / 1.03, max(b[2] for _, b, *_ in all) * 1.03
     x = lambda v: left + width * math.log(v / low) / math.log(high / low)
-    y = lambda v: top + height * (v - best) / (worst - best)
+    y = lambda v: top + height * math.log(v / best) / math.log(worst / best)
     out = []
     for v in (0.01, 0.1, 1, 10, 100, 1000):
         if low <= v <= high: out += [line(x(v), top, x(v), top + height, t['grid']), text(x(v), top + height + 16, f'{v:g}', t['soft'], 11, 'middle')]
-    step = 10 if worst - best < 70 else 25
-    for v in range(math.ceil(best / step) * step, int(worst) + 1, step): out += [line(left, y(v), left + width, y(v), t['grid']), text(left - 8, y(v) + 4, f'{v}%', t['soft'], 11, 'end')]
-    for a, b, who, _ in all:
-        wide = f' stroke-width="{3 if small else 5}" stroke-linecap="round" opacity="0.35"'
-        out += [line(x(at(a, 0.25)), y(statistics.median(b)), x(at(a, 0.75)), y(statistics.median(b)), colours[who], wide), line(x(statistics.median(a)), y(at(b, 0.25)), x(statistics.median(a)), y(at(b, 0.75)), colours[who], wide)]
+    for v in (60, 80, 100, 125, 150, 200, 250, 300):
+        if best <= v <= worst: out += [line(left, y(v), left + width, y(v), t['grid']), text(left - 8, y(v) + 4, f'{v}%', t['soft'], 11, 'end')]
+    cap = 3 if small else 5
+    for (a0, a, a1), (b0, b, b1), who, _ in all:
+        for one in ((x(a0), y(b), x(a1), y(b)), (x(a), y(b0), x(a), y(b1)), *((x(v), y(b) - cap, x(v), y(b) + cap) for v in (a0, a1)), *((x(a) - cap, y(v), x(a) + cap, y(v)) for v in (b0, b1))):
+            out.append(line(*one, colours[who], ' stroke-width="1"'))
     for who in ('libwebp', 'image', 'bwebp'):
-        mine = sorted((statistics.median(a), statistics.median(b), name) for a, b, w, name in all if w == who)
-        if len(mine) > 1: out.append('<polyline points="' + ' '.join(f'{x(a):.1f},{y(b):.1f}' for a, b, _ in mine) + f'" fill="none" stroke="{colours[who]}" stroke-width="1.5" stroke-linejoin="round"/>')
+        mine = sorted((a[1], b[1], name) for a, b, w, name in all if w == who)
+        if len(mine) > 1: out.append('<polyline points="' + ' '.join(f'{x(a):.1f},{y(b):.1f}' for a, b, _ in mine) + f'" fill="none" stroke="{colours[who]}" stroke-width="2.5" stroke-linejoin="round"/>')
         for a, b, name in mine:
             out.append(f'<circle cx="{x(a):.1f}" cy="{y(b):.1f}" r="{4 if small else 6}" fill="{colours[who]}" stroke="{t["back"]}" stroke-width="2"/>')
             if small: continue
-            if who == 'libwebp': out.append(text(x(a) - 9, y(b) + (-12 if name == '-m 0' else 19), name, t['soft'], 11, 'end'))
-            else: out.append(text(x(a) + 9, y(b) - 10, name or 'Blood’s', t['ink'], 12, weight=600))
+            right, down = {'-m 6': (-9, -10), '-m 0 -q 0': (9, 19)}.get(name, (-9, 19)) if who == 'libwebp' else (-9, -10) if who == 'image' else (9, -10)
+            out.append(text(x(a) + right, y(b) + down, name or 'Blood’s', t['soft' if who == 'libwebp' else 'ink'], 11 if who == 'libwebp' else 12, 'end' if right < 0 else 'start', 400 if who == 'libwebp' else 600))
     return out
 
 
@@ -80,7 +88,7 @@ def legend(t, x, y):
 def whole(t):
     return [text(16, 26, 'Lossless: speed against file size', t['ink'], 14, weight=600), text(16, 46, f'{len(rows)} pictures, one thread, top right is best', t['soft']), *legend(t, W - 305, 26),
             *chart(t, rows, (64, 66, W - 64 - 96, 340), False), text(64 + (W - 160) / 2, 444, 'megapixels a second, each line is 10× the one before', t['soft'], 11, 'middle'),
-            text(64, 466, 'File size against libwebp’s default, smaller is higher up. Dots are the median picture, bars the middle half of all pictures.', t['soft'], 11)]
+            text(64, 466, 'File size against libwebp’s default, smaller is higher up. Dots are the average picture, thin lines one standard deviation (both geometric).', t['soft'], 11)]
 
 
 def spread(t, title, below, measure, ticks, low, high, value):
