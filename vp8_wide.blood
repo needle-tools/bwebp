@@ -73,7 +73,7 @@ priv fn move_across(from: [u8], at: u64, mut to: [u8], start: u64, count: u64) {
 @overflow(wrap)
 priv fn read_lossy_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Broken } {
     // The four wait for each other, so all of them have to run.
-    if w * h < 40000 || std.tasks.Tasks.width() < 2 || std.tasks.Tasks.carrier_limit() < 4 { return read_lossy(data, w, h)? }
+    if w * h < 60000 || data.len() < 2500 || std.tasks.Tasks.width() < 2 || std.tasks.Tasks.carrier_limit() < 4 { return read_lossy(data, w, h)? }
     let probs = [0u8; 4096]
     let links = [0u64; 4096]
     let head = read_head(data, w, h, mut probs, mut links)?
