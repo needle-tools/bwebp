@@ -232,7 +232,7 @@ def one(job):
     out = context.Queue()
     p = context.Process(target=case, args=(name, library, out))
     p.start()
-    p.join(60)
+    p.join(240)  # libwebp's slowest effort needs a while for a single row, more so on a busy machine
     hung = p.is_alive()
     if hung: p.kill(); p.join()
     rows = []

@@ -109,15 +109,24 @@ priv fn scribble(w: u64, h: u64) -> Vec<u8> {
     move out
 }
 
-test "threads don't change a lossy file" {
+test "threads don't change a wide lossy file" {
     provide { std.tasks.PoolTasks } {
-        for (w, h) in [(600u64, 460u64), (90u64, 3000u64)] {
-            let rgba = scribble(w, h)
-            for effort in 0..3u32 {
-                let how = Options { quality: 70, effort, exact: true }
-                let one = still(rgba.view_of(), w, h, how)
-                for n in [2u64, 4u64] { assert still_on(rgba.view_of(), w, h, how, n).view_of() == one.view_of() }
-            }
+        let rgba = scribble(600, 460)
+        for effort in 0..3u32 {
+            let how = Options { quality: 70, effort, exact: true }
+            let one = still(rgba.view_of(), 600, 460, how)
+            for n in [2u64, 4u64] { assert still_on(rgba.view_of(), 600, 460, how, n).view_of() == one.view_of() }
+        }
+    }
+}
+
+test "threads don't change a tall lossy file" {
+    provide { std.tasks.PoolTasks } {
+        let rgba = scribble(90, 3000)
+        for effort in 0..3u32 {
+            let how = Options { quality: 70, effort, exact: true }
+            let one = still(rgba.view_of(), 90, 3000, how)
+            for n in [2u64, 4u64] { assert still_on(rgba.view_of(), 90, 3000, how, n).view_of() == one.view_of() }
         }
     }
 }
