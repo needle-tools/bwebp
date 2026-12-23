@@ -621,9 +621,11 @@ const AFTER: u32 = 2
 const EITHER: u32 = 3
 
 /// One way to encode a picture: when to take out green, whether to predict no tile (0), every tile
-/// (1) or those that look worth it (2), and whether to spend the time small pictures allow.
+/// (1) or those that look worth it (2), the predictor all tiles share or 0, whether the picture holds
+/// places in the palette, whether to spend the time small pictures allow, and whether this is the
+/// result and not a trial.
 @derive(Copy)
-priv struct Way { green: u32, predict: u32, small: bool }
+priv struct Way { green: u32, predict: u32, mode: u32, indexed: bool, small: bool, last: bool }
 
 /// Encode RGBA pixels as a VP8L bitstream, the payload of a `VP8L` chunk. `exact` keeps the colour
 /// of fully transparent pixels.
@@ -648,28 +650,56 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     let palette = palette_of(held.view_of(), n)
     let colours = palette.colours.view_of()
     let none: Vec<u32> = []
-    let best: Vec<u8> = []
+    let pack = packing(colours.len())
+    let across = (w + (1 << pack) - 1) >> pack
+    let places: Vec<u8> = if colours.len() > 0 { indexed(held.view_of(), w, h, colours, palette.slots.view_of()) } else { [] }
+    if !small {
+        if colours.len() > 0 { return attempt(start.view_of(), move places, across, h, colours, logs, effort, Way { green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }) }
+        return attempt(start.view_of(), move held, w, h, none.view_of(), logs, effort, Way { green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true })
+    }
+
+    // Estimates are poor for small pictures, so try everything quickly and then do the best one well.
+    let ways: Vec<Way> = []
     if colours.len() > 0 {
-        let places = indexed(held.view_of(), w, h, colours, palette.slots.view_of())
-        let across = (w + (1 << packing(colours.len())) - 1) >> packing(colours.len())
-        if !small { return attempt(start.view_of(), move places, across, h, colours, logs, effort, Way { green: NEVER, predict: 0, small }) }
-        best = attempt(start.view_of(), places.clone(), across, h, colours, logs, effort, Way { green: NEVER, predict: 0, small })
-        let other = attempt(start.view_of(), move places, across, h, colours, logs, effort, Way { green: NEVER, predict: 1, small })
-        if other.len() < best.len() { best = move other }
+        for predict in 0..2u32 { ways.push(Way { green: NEVER, predict, mode: 0, indexed: true, small, last: false }) }
     }
-    if small {
-        // Estimates are poor for small pictures, but trying everything takes no time.
-        let ways = [
-            Way { green: NEVER, predict: 0, small }, Way { green: BEFORE, predict: 0, small },
-            Way { green: NEVER, predict: 1, small }, Way { green: BEFORE, predict: 1, small }, Way { green: AFTER, predict: 1, small },
-        ]
-        for way in ways {
-            let other = attempt(start.view_of(), held.clone(), w, h, none.view_of(), logs, effort, way)
-            if best.len() == 0 || other.len() < best.len() { best = move other }
-        }
+    for green in 0..3u32 {
+        if green != AFTER { ways.push(Way { green, predict: 0, mode: 0, indexed: false, small, last: false }) }
+        ways.push(Way { green, predict: 1, mode: 0, indexed: false, small, last: false })
+        ways.push(Way { green, predict: 1, mode: one_mode(logs, held.view_of(), w, h, green), indexed: false, small, last: false })
     }
-    let other = attempt(start.view_of(), move held, w, h, none.view_of(), logs, effort, Way { green: EITHER, predict: 2, small: false })
-    if best.len() == 0 || other.len() < best.len() { best = move other }
+    ways.push(Way { green: BEFORE, predict: 2, mode: 0, indexed: false, small, last: false })
+    let best = ways[0]
+    let least: u64 = 1 << 62
+    let quick = effort_of(0)
+    for way in ways {
+        let size = if way.indexed { attempt(start.view_of(), places.clone(), across, h, colours, logs, quick, way).len() }
+            else { attempt(start.view_of(), held.clone(), w, h, none.view_of(), logs, quick, way).len() }
+        if size < least { least = size; best = way }
+    }
+    best.last = true
+    if best.indexed { attempt(start.view_of(), move places, across, h, colours, logs, effort, best) }
+    else { attempt(start.view_of(), move held, w, h, none.view_of(), logs, effort, best) }
+}
+
+/// The predictor that suits the whole picture best, judged by the residuals it leaves.
+@overflow(wrap)
+priv fn one_mode(logs: [u32], given: [u8], w: u64, h: u64, green: u32) -> u32 {
+    let n = w * h
+    let px = given.to_vec()
+    if green == BEFORE { subtract_green(mut px.view_of_mut(), n) }
+    let tiles = ((w + (1 << TILE_BITS) - 1) >> TILE_BITS) * ((h + (1 << TILE_BITS) - 1) >> TILE_BITS)
+    let rest: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
+    let best: u32 = 1
+    let least: u64 = 1 << 62
+    for m in 1..14u32 {
+        let modes: Vec<u8> = Vec.filled(tiles, m.to_u8())
+        residuals(px.view_of(), w, h, modes.view_of(), green == AFTER, mut rest.view_of_mut())
+        let counts = [0u32; 2112]
+        for i in 0..n { count_token(pixel(rest.view_of(), i).to_u64(), mut counts) }
+        let size = size_of(logs, counts)
+        if size < least { least = size; best = m }
+    }
     best
 }
 
@@ -710,7 +740,9 @@ priv fn attempt(start: [u8], move held: Vec<u8>, w: u64, h: u64, colours: [u32],
         bits_put(mut b, 1, 1)
         bits_put(mut b, 2, 2)
     }
-    if choose_modes(px, w, h, raw.view_of(), effort.rows, late, mut modes.view_of_mut()) == 0 {
+    let predicted = if way.mode > 0 { for t in 0..tiles { modes[t] = way.mode.to_u8() }; tiles }
+        else { choose_modes(px, w, h, raw.view_of(), effort.rows, late, mut modes.view_of_mut()) }
+    if predicted == 0 {
         if copied {
             sample_prices(logs, px, w, h, 4, 96, true, effort.hard, modes.view_of(), mut price, mut cache, mut tokens)
             split(logs, px, w, h, price, effort, mut cache, mut tokens)
@@ -753,6 +785,18 @@ priv fn attempt(start: [u8], move held: Vec<u8>, w: u64, h: u64, colours: [u32],
     }
     bits_put(mut b, 0, 1)
     if !way.small && drop_cache(logs, mut tokens.view_of_mut()) { bits = 0 }
+    if way.small && way.last && given.again > 0 {
+        // See which tile size suits the Huffman groups.
+        let best: Vec<u8> = []
+        for tile in 3..7u64 {
+            let c = Bits { out: b.out.clone(), at: b.at, acc: b.acc, used: b.used }
+            effort.tile = tile
+            write_picture(mut c, logs, tokens.view_of(), w, h, bits, effort)
+            let made = bits_finish(move c)
+            if best.len() == 0 || made.len() < best.len() { best = move made }
+        }
+        return best
+    }
     write_picture(mut b, logs, tokens.view_of(), w, h, bits, effort)
     bits_finish(move b)
 }
