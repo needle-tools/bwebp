@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 526" width="860" height="526" role="img" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
 <title>Speed and file size of lossless WebP encoders in Blood, C, Rust, Go and C#</title>
 <rect width="860" height="526" fill="#0d1117"/>
-<text x="16.0" y="26.0" fill="#efefef" font-size="14" text-anchor="start" font-weight="600">Lossless: every encoder we found</text>
+<text x="16.0" y="26.0" fill="#efefef" font-size="14" text-anchor="start" font-weight="600">Lossless: speed and file size, all encoders</text>
 <text x="16.0" y="46.0" fill="#9c9c9c" font-size="12" text-anchor="start" font-weight="400">File size against libwebp’s default. Every dot is one setting’s average picture. 693 pictures, one thread.</text>
 <circle cx="64" cy="68" r="5" fill="#338ced"/>
 <text x="74.0" y="72.0" fill="#9c9c9c" font-size="12" text-anchor="start" font-weight="400">bwebp (Blood)</text>

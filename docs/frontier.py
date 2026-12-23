@@ -121,7 +121,7 @@ def whole(ranges):
 def everyone(t):
     who = tuple(dict.fromkeys(s[0] for s in SETTINGS))
     parts, x, y, all = chart(t, rows, (64, 92, W - 104, 380), who)
-    out = [text(16, 26, 'Lossless: every encoder we found', t['ink'], 14, weight=600), text(16, 46, f'File size against libwebp’s default. Every dot is one setting’s average picture. {len(rows):,} pictures, one thread.', t['soft'])]
+    out = [text(16, 26, 'Lossless: speed and file size, all encoders', t['ink'], 14, weight=600), text(16, 46, f'File size against libwebp’s default. Every dot is one setting’s average picture. {len(rows):,} pictures, one thread.', t['soft'])]
     a = 64
     for k, name in LANGUAGES.items():
         c = colour(t, k) if k in MAIN else MORE['light' if t is THEMES['light'] else 'dark'][k]
