@@ -382,6 +382,21 @@ priv fn guess_prices(logs: [u32], px: [u8], w: u64, h: u64, mut price: [u32]) {
     for i in DIST..TABLE { price[i] = 1152 }
 }
 
+/// Improve guessed prices by splitting a few bands of the picture and counting what comes out.
+@overflow(wrap)
+priv fn sample_prices(logs: [u32], px: [u8], w: u64, h: u64, mut price: [u32], mut cache: [u32], mut tokens: Vec<u64>) {
+    let bands: u64 = 6
+    let rows: u64 = 16
+    if h < bands * rows * 4 { return }
+    let counts = [0u32; 2112]
+    for b in 0..bands {
+        let from = (h - rows) * (b * 2 + 1) / (bands * 2) * w * 4
+        matches(px[from..px.len()], rows * w, w, price, 4, mut cache, mut tokens)
+        for t in tokens { count_token(t, mut counts) }
+    }
+    prices(logs, counts, mut price)
+}
+
 /// Encode RGBA pixels as a VP8L bitstream, the payload of a `VP8L` chunk. `exact` keeps the colour
 /// of fully transparent pixels.
 @overflow(wrap)
@@ -417,6 +432,7 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8>
             best_matches(rest.view_of(), n, w, price, DEPTH, mut cache, mut tokens)
         } else {
             guess_prices(logs, rest.view_of(), w, h, mut price)
+            sample_prices(logs, rest.view_of(), w, h, mut price, mut cache, mut tokens)
             matches(rest.view_of(), n, w, price, DEPTH, mut cache, mut tokens)
         }
         let side: u64 = 1 << TILE_BITS
