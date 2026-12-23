@@ -1,0 +1,131 @@
+namespace bwebp
+
+// From luma, U and V to RGBA. Chroma is interpolated the way libwebp does it by default, so the pixels are the same.
+
+/// A factor in two parts, the whole and 1/256, which keeps everything within 16 bits.
+@derive(Copy)
+priv struct Factor { whole: simd<u16, 16>, part: simd<u16, 16> }
+
+@inline(always)
+priv fn factor(whole: u16, part: u16) -> Factor {
+    // If the compiler knew these numbers, it would choose a multiplication that needs more steps after it.
+    Factor { whole: std.simd.u16x16.splat(whole.black_box()), part: std.simd.u16x16.splat(part.black_box()) }
+}
+
+@derive(Copy)
+priv struct Factors { luma: Factor, red: Factor, green_u: Factor, green_v: Factor, blue: Factor }
+
+@inline(always)
+priv fn colour_factors() -> Factors {
+    Factors { luma: factor(74u16, 133u16), red: factor(102u16, 37u16), green_u: factor(25u16, 19u16), green_v: factor(52u16, 8u16), blue: factor(129u16, 26u16) }
+}
+
+/// `v` times a factor, plus `to`.
+@inline(always)
+@overflow(wrap)
+priv fn add_times(to: simd<u16, 16>, v: simd<u16, 16>, by: Factor) -> simd<u16, 16> { (to + v * by.whole) + ((v * by.part) >> std.simd.u16x16.splat(8u16)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn wide16(v: simd<u8, 16>) -> simd<u16, 16> {
+    let a = std.simd.u8x16.to_array(v)
+    let b = [0u16; 16]
+    for i in 0..16u64 { b[i] = a[i].to_u16() }
+    std.simd.u16x16.from_array(b)
+}
+
+/// `v` / 64, at most 255, in the low bytes. The high ones hold 3, the price of doing without a comparison.
+@inline(always)
+priv fn least_byte(v: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.sat_add(v, std.simd.u16x16.splat(49152u16)) >> std.simd.u16x16.splat(6u16) }
+
+/// 16 pixels from luma, U and V to RGBA, written to `to` from byte `at` on.
+@inline(always)
+@overflow(wrap)
+priv fn convert16(f: Factors, y: simd<u8, 16>, u: simd<u8, 16>, v: simd<u8, 16>, mut to: [u8], at: u64) {
+    let none = std.simd.u16x16.splat(0u16)
+    let l = add_times(none, wide16(y), f.luma)
+    let uu = wide16(u)
+    let vv = wide16(v)
+    let red = least_byte(std.simd.u16x16.sat_sub(add_times(l, vv, f.red), std.simd.u16x16.splat(14234u16)))
+    let green = least_byte(std.simd.u16x16.sat_sub(l + std.simd.u16x16.splat(8708u16), add_times(add_times(none, uu, f.green_u), vv, f.green_v)))
+    let blue = least_byte(std.simd.u16x16.sat_sub(add_times(l, uu, f.blue), std.simd.u16x16.splat(17685u16)))
+    let a = std.simd.u16x16.to_array((red & std.simd.u16x16.splat(255u16)) | (green << std.simd.u16x16.splat(8u16)))
+    let b = std.simd.u16x16.to_array(blue | std.simd.u16x16.splat(0xff00u16))
+    std.simd.u16x16.store(std.simd.u16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]]), mut to, at)
+    std.simd.u16x16.store(std.simd.u16x16.from_array([a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]]), mut to, at + 32)
+}
+
+/// The average of `a` and `b`, rounded up.
+@inline(always)
+@overflow(wrap)
+priv fn middle(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { (a | b) - ((a ^ b) >> splat(1u8)) }
+
+/// Chroma for two rows of 32 pixels that lie between the chroma rows at `one` and `two`, from 16 of each
+/// and the ones to their right: 9 parts of the closest pixel, 3 each of the two beside it and 1 of the last.
+@inline(always)
+@overflow(wrap)
+priv fn between(px: [u8], one: u64, two: u64) -> [simd<u8, 16>; 4] {
+    let a = load(px, one)
+    let b = load(px, one + 1)
+    let c = load(px, two)
+    let d = load(px, two + 1)
+    let ad = middle(a, d)
+    let bc = middle(b, c)
+    let bits = splat(1u8)
+    let skew = (ad ^ bc) & bits
+    // A quarter of all four, rounded down, then an eighth with more of one diagonal.
+    let all = middle(ad, bc) - ((((a ^ d) | (b ^ c)) & bits) | skew)
+    let more_bc = middle(all, bc) - ((((b ^ c) & skew) | (all ^ bc)) & bits)
+    let more_ad = middle(all, ad) - ((((a ^ d) & skew) | (all ^ ad)) & bits)
+    let p = middle(a, more_bc)
+    let q = middle(b, more_ad)
+    let r = middle(c, more_ad)
+    let s = middle(d, more_bc)
+    [zip_low(p, q), zip_high(p, q), zip_low(r, s), zip_high(r, s)]
+}
+
+/// Convert the row of luma at `first`, and the next one too if `pair`, to RGBA at `at`. They lie between
+/// the rows of chroma at `one` and `two`, and V lies `apart` further than U. `spare` has room for 256 bytes.
+@overflow(wrap)
+priv fn convert_rows(px: [u8], first: u64, one: u64, two: u64, apart: u64, stride: u64, w: u64, pair: bool, mut to: [u8], at: u64, mut spare: [u8]) {
+    // Between two chroma pixels lie an odd pixel and the even one after it, so all of this starts at pixel -1.
+    let f = colour_factors()
+    let row = w * 4
+    let k: u64 = 0
+    while k <= w {
+        let c = k / 2
+        let u = between(px, one - 1 + c, two - 1 + c)
+        let v = between(px, one + apart - 1 + c, two + apart - 1 + c)
+        if k > 0 && k + 31 <= w {
+            let i = at + k * 4 - 4
+            convert16(f, load(px, first - 1 + k), u[0], v[0], mut to, i)
+            convert16(f, load(px, first + 15 + k), u[1], v[1], mut to, i + 64)
+            if pair {
+                convert16(f, load(px, first + stride - 1 + k), u[2], v[2], mut to, i + row)
+                convert16(f, load(px, first + stride + 15 + k), u[3], v[3], mut to, i + row + 64)
+            }
+        } else {
+            // What lies outside the row must not end up in others.
+            let from: u64 = if k == 0 { 4 } else { 0 }
+            let count = (if row + 4 - k * 4 < 128 { row + 4 - k * 4 } else { 128 }) - from
+            let i = at + k * 4 + from - 4
+            convert16(f, load(px, first - 1 + k), u[0], v[0], mut spare, 0)
+            convert16(f, load(px, first + 15 + k), u[1], v[1], mut spare, 64)
+            copy_pixels(spare, from, mut to, i, count)
+            if pair {
+                convert16(f, load(px, first + stride - 1 + k), u[2], v[2], mut spare, 128)
+                convert16(f, load(px, first + stride + 15 + k), u[3], v[3], mut spare, 192)
+                copy_pixels(spare, from + 128, mut to, i + row, count)
+            }
+        }
+        k += 32
+    }
+}
+
+/// Copy `count` bytes, which make up whole pixels.
+@inline(always)
+@overflow(wrap)
+priv fn copy_pixels(px: [u8], from: u64, mut to: [u8], at: u64, count: u64) {
+    let i: u64 = 0
+    while i < count { std.bytes.store_u32_le_slice(mut to, at + i, std.bytes.load_u32_le(px, from + i)); i += 4 }
+}

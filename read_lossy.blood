@@ -1,431 +1,215 @@
 namespace bwebp
 
-/// Reads what `Coder` writes. `value` holds `bits` + 8 bits that count.
-@derive(Copy)
-priv struct Reader { at: u64, end: u64, value: u64, range: u32, bits: i64, missing: u64 }
-
-@overflow(wrap)
-priv fn reader_new(from: u64, end: u64) -> Reader { Reader { at: from, end, value: 0, range: 255, bits: 0 - 8, missing: 0 } }
-
-@inline(always)
-@overflow(wrap)
-priv fn refill(mut r: Reader, data: [u8]) {
-    if r.at + 8 <= r.end {
-        // Six bytes at once, except near the end.
-        r.value = (r.value << 48) | (std.bytes.load_u64_be(data, r.at) >> 16)
-        r.at += 6
-        r.bits += 48
-        return
-    }
-    if r.at < r.end { r.value = (r.value << 8) | data[r.at].to_u64(); r.at += 1 } else { r.value <<= 8; r.missing += 1 }
-    r.bits += 8
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn bit(mut r: Reader, data: [u8], prob: u32) -> bool {
-    if r.bits < 0 { refill(mut r, data) }
-    let split = 1 + (((r.range - 1) * prob) >> 8)
-    let top = split.to_u64() << r.bits.to_u64()
-    let one = r.value >= top
-    if one { r.value -= top; r.range -= split } else { r.range = split }
-    let shift = r.range.leading_zeros() - 24
-    r.range <<= shift
-    r.bits -= shift.to_i64()
-    one
-}
-
-/// `v` with the sign that comes next. It is as likely as not, so nothing here depends on guessing it.
-@inline(always)
-@overflow(wrap)
-priv fn signed(mut r: Reader, data: [u8], v: i32) -> i32 {
-    if r.bits < 0 { refill(mut r, data) }
-    let split = (r.range + 1) >> 1
-    let top = split.to_u64() << r.bits.to_u64()
-    let all = 0 - (if r.value >= top { 1u64 } else { 0 })
-    let low = (all & 0xffffffff).to_u32()
-    r.value -= top & all
-    r.range = split - ((split + split - r.range) & low)
-    let shift = r.range.leading_zeros() - 24
-    r.range <<= shift
-    r.bits -= shift.to_i64()
-    (v ^ low.to_i32()) - low.to_i32()
-}
-
-@overflow(wrap)
-priv fn number_of(mut r: Reader, data: [u8], count: u64) -> u32 {
-    let v: u32 = 0
-    for _ in 0..count { v = (v << 1) | (if bit(mut r, data, 128) { 1u32 } else { 0 }) }
-    v
-}
-
-@overflow(wrap)
-priv fn signed_of(mut r: Reader, data: [u8], count: u64) -> i32 {
-    let v = number_of(mut r, data, count).to_i32()
-    if bit(mut r, data, 128) { 0 - v } else { v }
-}
-
-/// A number that is only there if a bit says so.
-priv fn maybe(mut r: Reader, data: [u8], count: u64) -> i32 { if bit(mut r, data, 128) { signed_of(mut r, data, count) } else { 0 } }
-
 priv fn pinned(v: i32, top: i32) -> u64 { (if v < 0 { 0i32 } else if v > top { top } else { v }).to_u64() }
 
-/// Read the levels of a block into `c`, already multiplied by their steps. Returns the place after the last,
-/// or 0 if there are none.
-@inline(always)
+/// How many rows of macroblocks are kept while decoding.
+const KEPT: u64 = 4
+
+/// From how many bytes on a picture counts as full of levels.
+const DENSE: u64 = 3000
+
+/// Copy `count` bytes from `from` to `to`, further up. The count is a multiple of 32.
 @overflow(wrap)
-priv fn read_levels(mut r: Reader, data: [u8], probs: [u8], kind: u64, first: u64, near: u64, dc: i32, ac: i32, mut c: [i32]) -> u64 {
-    let n = first
-    let mine = probs[kind * 264..kind * 264 + 264]
-    let at = (first * 3 + near) * 11
-    let p = mine[at..at + 11]
-    if !bit(mut r, data, p[0].to_u32()) { return 0 }
-    loop {
-        while !bit(mut r, data, p[1].to_u32()) {
-            n += 1
-            if n == 16 { return 16 }
-            let at = BANDS[n].to_u64() * 33
-            p = mine[at..at + 11]
+priv fn move_up(mut px: [u8], to: u64, from: u64, count: u64) {
+    let i: u64 = 0
+    while i < count { std.simd.u8x32.store(std.simd.u8x32.load(px, from + i), mut px, to + i); i += 32 }
+}
+
+/// What the header says about all macroblocks, by segment where there are four of something. `steps` has
+/// those for the first and other levels of luma, of means and of chroma. `smooth` has the filter's
+/// strength, for macroblocks predicted as a whole and in parts.
+@derive(Copy)
+priv struct Look { across: u64, steps: [[i32; 6]; 4], smooth: [[u8; 2]; 4], simple: bool, filtered: bool, sharp: i32 }
+
+/// What it takes to read the macroblocks, beside the probabilities of levels.
+@derive(Copy)
+priv struct Rules { mapped: bool, tree: [u64; 3], skips: bool, skip_prob: u64, dense: bool }
+
+/// A macroblock as read. An `empty` one has no levels. `small` has the predictors of its 16 blocks unless it is predicted as a `whole`.
+/// `has` and `further` tell which blocks have levels, and which more than the first.
+@derive(Copy)
+priv struct Block { part: u8, empty: bool, whole: bool, mode: u8, colour: u8, has: u32, further: u32, small: [u8; 16] }
+
+/// A row of macroblocks, with the levels of those that have any, one after the other.
+priv struct Row { blocks: Vec<Block>, levels: Vec<[i16; 512]> }
+
+priv fn row_of(across: u64) -> Row {
+    Row { blocks: Vec.filled(across, Block { part: 0u8, empty: true, whole: true, mode: 0u8, colour: 0u8, has: 0, further: 0, small: [0u8; 16] }), levels: Vec.filled(across, [0i16; 512]) }
+}
+
+/// Where reading the predictors stands, and those of the blocks above.
+priv struct Guesses { from: Reader, above: Vec<u8> }
+
+/// Where reading the levels stands, and which blocks above have any.
+priv struct Amounts { from: Vec<Reader>, above: Vec<u32> }
+
+/// Read the predictors of a row.
+@overflow(wrap)
+priv fn read_guesses(data: [u8], rules: Rules, mut now: Guesses, mut row: Row) fails { Broken } {
+    let r = now.from
+    let left = [0u8; 4]
+    for mx in 0..row.blocks.len() {
+        let part = if !rules.mapped { 0u64 } else if bit(mut r, data, rules.tree[0]) { if bit(mut r, data, rules.tree[2]) { 3 } else { 2 } } else if bit(mut r, data, rules.tree[1]) { 1 } else { 0 }
+        let empty = rules.skips && bit(mut r, data, rules.skip_prob)
+        let whole = bit(mut r, data, 145)
+        let mode: u32 = 0
+        if whole {
+            mode = if bit(mut r, data, 156) { if bit(mut r, data, 128) { BY_SLOPE } else { BY_LEFT } } else if bit(mut r, data, 163) { BY_TOP } else { BY_DC }
+            for x in 0..4u64 { now.above[mx * 4 + x] = mode.to_u8(); left[x] = mode.to_u8() }
+        } else {
+            let alone = r
+            for b in 0..16u64 {
+                let v = read_small(mut alone, data, now.above[mx * 4 + (b & 3)], left[b >> 2])
+                row.blocks[mx].small[b] = v
+                now.above[mx * 4 + (b & 3)] = v
+                left[b >> 2] = v
+            }
+            r = alone
         }
-        let next = BANDS[n + 1].to_u64() * 33
-        let v: u32 = 1
-        if !bit(mut r, data, p[2].to_u32()) { next += 11 }
+        let colour = if !bit(mut r, data, 142) { BY_DC } else if !bit(mut r, data, 114) { BY_TOP } else if bit(mut r, data, 183) { BY_SLOPE } else { BY_LEFT }
+        if r.missing > 9 { fail Broken { at: r.at } }
+        row.blocks[mx].part = part.to_u8()
+        row.blocks[mx].empty = empty
+        row.blocks[mx].whole = whole
+        row.blocks[mx].mode = mode.to_u8()
+        row.blocks[mx].colour = colour.to_u8()
+    }
+    now.from = r
+}
+
+/// Read the levels of row `my`, whose predictors are known.
+@overflow(wrap)
+priv fn read_amounts(data: [u8], dense: bool, look: Look, probs: [u8; 4096], links: [u64; 4096], my: u64, mut now: Amounts, mut row: Row) fails { Broken } {
+    let own = my & (now.from.len() - 1)
+    let beside: u32 = 0
+    let used: u64 = 0
+    for mx in 0..look.across {
+        let whole = row.blocks[mx].whole
+        let has: u32 = 0
+        let further: u32 = 0
+        if row.blocks[mx].empty {
+            // Blocks without means don't say anything about them.
+            let keep = if whole { 0u32 } else { 256 }
+            now.above[mx] = now.above[mx] & keep
+            beside = beside & keep
+        } else {
+            let steps = look.steps[row.blocks[mx].part.to_u64()]
+            let (a, b) = if dense { read_many(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
+                else { read_few(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
+            has = a
+            further = b
+            if has != 0 { used += 1 }
+            if now.from[own].missing > 9 { fail Broken { at: now.from[own].at } }
+        }
+        row.blocks[mx].has = has
+        row.blocks[mx].further = further
+    }
+}
+
+/// The pixels while they are worked on. Only the last few rows of macroblocks are kept in `px`, first the
+/// luma of all of them, then from `chroma` on U and V side by side, V `apart` bytes after U. There is room
+/// for a row more above, and for pixels to the left and right. `slot` is where the current row is.
+priv struct Canvas { w: u64, h: u64, down: u64, stride: u64, apart: u64, chroma: u64, slot: u64, done: u64, px: Vec<u8>, smooth: Vec<u8>, before: Vec<u8>, spare: Vec<u8>, by: [Strength; 64], ways: Ways }
+
+@overflow(wrap)
+priv fn canvas_of(w: u64, h: u64, look: Look) -> Canvas {
+    let stride = look.across * 16 + 128
+    Canvas {
+        w, h, down: (h + 15) >> 4, stride, apart: look.across * 8 + 32, chroma: (KEPT + 1) * 16 * stride + 32, slot: 1, done: 0,
+        px: Vec.filled((KEPT + 1) * 24 * stride, 127u8),
+        // For each macroblock the strength of its filter, plus 64 if its inside is filtered too.
+        smooth: Vec.filled(look.across, 0u8), before: Vec.filled(look.across, 0u8),
+        spare: Vec.filled(256, 0u8), by: strengths(look.sharp), ways: ways_of() }
+}
+
+/// Predict row `my` and add what its levels say, which are 0 afterwards.
+@overflow(wrap)
+priv fn paint_row(mut c: Canvas, look: Look, my: u64, mut row: Row) {
+    let stride = c.stride
+    let apart = c.apart
+    let luma = c.slot * 16 * stride + 32
+    let small_at = c.chroma + c.slot * 8 * stride
+    let ways = c.ways
+    let px = c.px.view_of_mut()
+    for y in 0..16u64 { px[luma + y * stride - 1] = 129u8 }
+    for y in 0..8u64 { px[small_at + y * stride - 1] = 129u8; px[small_at + apart + y * stride - 1] = 129u8 }
+    let used: u64 = 0
+    for mx in 0..look.across {
+        let b = row.blocks[mx]
+        let s = look.steps[b.part.to_u64()]
+        let ac = s[1].to_i16()
+        let at = luma + mx * 16
+        if b.whole { paint_whole(b.mode.to_u32(), mut px, at, stride, my > 0, mx > 0, mut row.levels[used], 1i16, ac, b.has, b.further) }
         else {
-            next += 22
-            if !bit(mut r, data, p[3].to_u32()) {
-                v = 2
-                if bit(mut r, data, p[4].to_u32()) { v = if bit(mut r, data, p[5].to_u32()) { 4 } else { 3 } }
-            } else if !bit(mut r, data, p[6].to_u32()) {
-                if !bit(mut r, data, p[7].to_u32()) { v = if bit(mut r, data, 159) { 6 } else { 5 } }
-                else {
-                    v = if bit(mut r, data, 165) { 9 } else { 7 }
-                    if bit(mut r, data, 145) { v += 1 }
-                }
-            } else {
-                let high = bit(mut r, data, p[8].to_u32())
-                let low = bit(mut r, data, p[if high { 10u64 } else { 9 }].to_u32())
-                let k: u64 = (if high { 2u64 } else { 0 }) + (if low { 1u64 } else { 0 })
-                let rest: u32 = 0
-                for i in 0..EXTRA_BITS[k].to_u64() { rest = rest * 2 + (if bit(mut r, data, EXTRA_PROB[k * 11 + i].to_u32()) { 1u32 } else { 0 }) }
-                v = EXTRA_AT[k] + rest
-            }
+            let right = if my == 0 { 0x7f7f7f7fu32 } else if mx + 1 < look.across { std.bytes.load_u32_le(px, at - stride + 16) } else { px[at - stride + 15].to_u32() * 0x01010101 }
+            paint_small(b.small, ways, mut px, at, stride, right, mut row.levels[used], s[0].to_i16(), ac, b.has, b.further)
         }
-        let l = v.to_i32() * (if n == 0 { dc } else { ac })
-        c[ZIGZAG[n].to_u64()] = signed(mut r, data, l)
-        n += 1
-        if n == 16 { return 16 }
-        p = mine[next..next + 11]
-        if !bit(mut r, data, p[0].to_u32()) { return n }
+        paint_colour(b.colour.to_u32(), mut px, small_at + mx * 8, apart, stride, my > 0, mx > 0, mut row.levels[used], s[4].to_i16(), s[5].to_i16(), b.has, b.further)
+        if b.has != 0 && used + 1 < look.across { used += 1 }
+        c.smooth[mx] = look.smooth[b.part.to_u64()][if b.whole { 0u64 } else { 1u64 }] | (if b.has != 0 || !b.whole { 64u8 } else { 0u8 })
     }
 }
 
-/// Which flags of the macroblocks above and beside belong to each block.
-const NEAR_ABOVE: [u8; 24] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7]
-const NEAR_BESIDE: [u8; 24] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]
-
-/// Read the 24 blocks of a macroblock after its means. Returns a bit for each that has levels,
-/// and one for each that has more than the first.
+/// Smooth what can be after painting row `my`, and put it out.
 @overflow(wrap)
-priv fn read_blocks(mut from: Reader, data: [u8], probs: [u8; 1056], whole: bool, s: [i32; 6], mut a: Near, mut beside: Near, mut coefs: [i32; 400]) -> (u32, u32) {
-    // A copy stays in registers.
-    let r = from
-    let has: u32 = 0
-    let further: u32 = 0
-    let first: u64 = if whole { 1 } else { 0 }
-    let kind = if whole { AFTER_MEAN } else { WHOLE }
-    for part_ in 0..2u64 {
-        for b in part_ * 16..16 + part_ * 8 {
-            let i = NEAR_ABOVE[b].to_u64()
-            let j = NEAR_BESIDE[b].to_u64()
-            let near = (a.flags[i] + beside.flags[j]).to_u64()
-            let n = if part_ == 0 { read_levels(mut r, data, probs, kind, first, near, s[0], s[1], mut coefs[b * 16..b * 16 + 16]) }
-                else { read_levels(mut r, data, probs, COLOUR, 0, near, s[4], s[5], mut coefs[b * 16..b * 16 + 16]) }
-            let f = if n > 0 { 1u8 } else { 0u8 }
-            a.flags[i] = f
-            beside.flags[j] = f
-            has |= f.to_u32() << b.to_u32()
-            further |= (if n > 1 { 1u32 } else { 0 }) << b.to_u32()
+priv fn finish_rows(mut c: Canvas, look: Look, my: u64, mut out: Vec<u8>) {
+    let stride = c.stride
+    let apart = c.apart
+    let luma = c.slot * 16 * stride + 32
+    let small_at = c.chroma + c.slot * 8 * stride
+    // Predictions use unfiltered pixels, so the filter stays a row behind.
+    let end = my + 1 == c.down
+    if look.filtered {
+        if my > 0 { smooth_row(mut c.px.view_of_mut(), luma - 16 * stride, small_at - 8 * stride, apart, stride, c.before.view_of(), c.by, look.simple, my > 1) }
+        if end { smooth_row(mut c.px.view_of_mut(), luma, small_at, apart, stride, c.smooth.view_of(), c.by, look.simple, my > 0) }
+        else { std.mem.swap(mut c.smooth, mut c.before) }
+    }
+    // The filter may still change the last three rows. Rows of pixels go in pairs that lie between two
+    // rows of chroma, after the first one, which has only one.
+    let ready = if end { c.h } else if my == 0 { 0 } else { my * 16 - 7 }
+    let last = (c.w + 1) / 2 - 1
+    while c.done < ready {
+        let done = c.done
+        let first = luma + (done - my * 16) * stride
+        let one = small_at + ((if done == 0 { 0u64 } else { done - 1 }) / 2 - my * 8) * stride
+        let pair = done > 0 && done + 1 < c.h
+        let two = if pair { one + stride } else { one }
+        for k in 0..2u64 {
+            let i = two + k * apart
+            c.px[i - 1] = c.px[i]
+            c.px[i + last + 1] = c.px[i + last]
         }
-    }
-    from = r
-    (has, further)
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn read_small(mut r: Reader, data: [u8], above: u8, beside: u8) -> u8 {
-    let at = above.to_u64() * 90 + beside.to_u64() * 9
-    let p = SUBMODE_PROB[at..at + 9]
-    if !bit(mut r, data, p[0].to_u32()) { return 0u8 }
-    if !bit(mut r, data, p[1].to_u32()) { return 1u8 }
-    if !bit(mut r, data, p[2].to_u32()) { return 2u8 }
-    if !bit(mut r, data, p[3].to_u32()) {
-        if !bit(mut r, data, p[4].to_u32()) { return 3u8 }
-        return if bit(mut r, data, p[5].to_u32()) { 5u8 } else { 4u8 }
-    }
-    if !bit(mut r, data, p[6].to_u32()) { return 6u8 }
-    if !bit(mut r, data, p[7].to_u32()) { return 7u8 }
-    if bit(mut r, data, p[8].to_u32()) { 9u8 } else { 8u8 }
-}
-
-/// How far `a` and `b` are apart.
-@inline(always)
-priv fn far_apart(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.sat_sub(a, b) | std.simd.u8x16.sat_sub(b, a) }
-
-@inline(always)
-priv fn larger8(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.max(a, b) }
-
-@inline(always)
-priv fn all8(v: i8) -> simd<i8, 16> { std.simd.i8x16.splat(v) }
-
-/// 255 where `v` is at most `most`, else 0.
-@inline(always)
-priv fn within(v: simd<u8, 16>, most: i32) -> simd<i8, 16> { std.simd.i8x16.select(v > splat(most.to_u8()), all8(0i8), all8(0i8 - 1i8)) }
-
-/// 16 places along an edge: the 4 pixels on each side of it, those furthest before it first.
-priv struct Edge { px: [u8; 128] }
-
-@inline(always)
-priv fn edge_row(e: Edge, k: u64) -> simd<u8, 16> { std.simd.u8x16.load(e.px, k * 16) }
-
-/// A row with its values around zero instead of 128.
-@inline(always)
-priv fn centred(e: Edge, k: u64) -> simd<i8, 16> { std.simd.i8x16.load(e.px, k * 16) ^ all8(0i8 - 127i8 - 1i8) }
-
-@inline(always)
-priv fn edge_put(mut e: Edge, k: u64, v: simd<i8, 16>) { std.simd.i8x16.store(v ^ all8(0i8 - 127i8 - 1i8), mut e.px, k * 16) }
-
-/// `v` times `n` / 128, rounded, for small `n`.
-@inline(always)
-@overflow(wrap)
-priv fn part_of(v: simd<i16, 16>, n: i16) -> simd<i8, 16> {
-    let a = std.simd.i16x16.to_array((v * std.simd.i16x16.splat(n) + std.simd.i16x16.splat(63i16)) >> std.simd.i16x16.splat(7i16))
-    let b = [0i8; 16]
-    for i in 0..16u64 { b[i] = a[i].to_i8() }
-    std.simd.i8x16.from_array(b)
-}
-
-/// Turn 8 rows of 8 bytes into 8 columns.
-@inline(always)
-@overflow(wrap)
-priv fn turn(mut m: [u64; 8]) {
-    for k in 0..4u64 {
-        let t = ((m[k] >> 32) ^ m[k + 4]) & 0xffffffff
-        m[k] ^= t << 32
-        m[k + 4] ^= t
-    }
-    for k in 0..4u64 {
-        let a = (k & 1) + (k & 2) * 2
-        let t = ((m[a] >> 16) ^ m[a + 2]) & 0x0000ffff0000ffff
-        m[a] ^= t << 16
-        m[a + 2] ^= t
-    }
-    for k in 0..4u64 {
-        let a = k * 2
-        let t = ((m[a] >> 8) ^ m[a + 1]) & 0x00ff00ff00ff00ff
-        m[a] ^= t << 8
-        m[a + 1] ^= t
+        convert_rows(c.px, first, one, two, apart, stride, c.w, pair, mut out.view_of_mut(), done * c.w * 4, mut c.spare.view_of_mut())
+        c.done += if pair { 2 } else { 1 }
     }
 }
 
-/// Copy 8 places of an edge at `at` in `px` to `e`, from lane `lane` on. An upright edge has its
-/// places in different rows.
-@inline(always)
+/// Make room for the next row.
 @overflow(wrap)
-priv fn edge_load(px: [u8], at: u64, stride: u64, upright: bool, lane: u64, mut e: Edge) {
-    let m = [0u64; 8]
-    let from = if upright { at - 4 } else { at - 4 * stride }
-    for k in 0..8u64 { m[k] = std.bytes.load_u64_le(px, from + k * stride) }
-    if upright { turn(mut m) }
-    for k in 0..8u64 { std.bytes.store_u64_le_slice(mut e.px, k * 16 + lane, m[k]) }
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn edge_store(e: Edge, mut px: [u8], at: u64, stride: u64, upright: bool, lane: u64) {
-    let m = [0u64; 8]
-    let from = if upright { at - 4 } else { at - 4 * stride }
-    for k in 0..8u64 { m[k] = std.bytes.load_u64_le(e.px, k * 16 + lane) }
-    if upright { turn(mut m) }
-    for k in 0..8u64 { std.bytes.store_u64_le_slice(mut px, from + k * stride, m[k]) }
-}
-
-/// Smooth an edge. `kind` is 0 for the simple filter, 1 for edges inside a macroblock and 2 for those
-/// between two. Returns whether anything changed.
-@inline(always)
-@overflow(wrap)
-priv fn smooth(mut e: Edge, limit: i32, inner: i32, busy: i32, kind: u32) -> bool {
-    let p1 = edge_row(e, 2)
-    let p0 = edge_row(e, 3)
-    let q0 = edge_row(e, 4)
-    let q1 = edge_row(e, 5)
-    let step = far_apart(p0, q0)
-    let ends = far_apart(p1, q1)
-    // Nothing changes without a step.
-    if within(step | ends, 0).reduce_add() == 0i8 - 16i8 { return false }
-    let one = splat(1u8)
-    // 255 in every lane that is filtered. Four times the step fits after halving both sides.
-    let on = within(std.simd.u8x16.sat_add(std.simd.u8x16.sat_add(step, step), ends >> one), limit)
-    let rough = larger8(far_apart(p1, p0), far_apart(q1, q0))
-    if kind > 0 {
-        let p3 = edge_row(e, 0)
-        let p2 = edge_row(e, 1)
-        let q2 = edge_row(e, 6)
-        let q3 = edge_row(e, 7)
-        let most = larger8(larger8(far_apart(p3, p2), far_apart(p2, p1)), larger8(far_apart(q3, q2), far_apart(q2, q1)))
-        on = on & within(larger8(most, rough), inner)
-    }
-    if on.reduce_add() == 0i8 { return false }
-    let a1 = centred(e, 2)
-    let a0 = centred(e, 3)
-    let b0 = centred(e, 4)
-    let b1 = centred(e, 5)
-    let calm = if kind == 0 { all8(0i8) } else { within(rough, busy) }
-    let lively = calm ^ all8(0i8 - 1i8)
-    let across = std.simd.i8x16.sat_sub(b0, a0)
-    let sharp = std.simd.i8x16.sat_sub(a1, b1)
-    // Edges inside a macroblock only look further out where much is going on.
-    if kind == 1 { sharp = sharp & lively }
-    let a = std.simd.i8x16.sat_add(std.simd.i8x16.sat_add(std.simd.i8x16.sat_add(sharp, across), across), across) & on
-    let three = all8(3i8)
-    let small = if kind == 2 { a & lively } else { a }
-    let near = std.simd.i8x16.sat_add(small, three) >> three
-    let next = std.simd.i8x16.sat_add(small, all8(4i8)) >> three
-    let p = std.simd.i8x16.sat_add(a0, near)
-    let q = std.simd.i8x16.sat_sub(b0, next)
-    if kind == 1 {
-        let half = ((next + all8(1i8)) >> all8(1i8)) & calm
-        edge_put(mut e, 2, std.simd.i8x16.sat_add(a1, half))
-        edge_put(mut e, 5, std.simd.i8x16.sat_sub(b1, half))
-    } else if kind == 2 {
-        let w = std.simd.i16x16.widen_i8(a & calm)
-        let c1 = part_of(w, 27i16)
-        let c2 = part_of(w, 18i16)
-        let c3 = part_of(w, 9i16)
-        p = std.simd.i8x16.sat_add(p, c1)
-        q = std.simd.i8x16.sat_sub(q, c1)
-        edge_put(mut e, 1, std.simd.i8x16.sat_add(centred(e, 1), c3))
-        edge_put(mut e, 2, std.simd.i8x16.sat_add(a1, c2))
-        edge_put(mut e, 5, std.simd.i8x16.sat_sub(b1, c2))
-        edge_put(mut e, 6, std.simd.i8x16.sat_sub(centred(e, 6), c3))
-    }
-    edge_put(mut e, 3, p)
-    edge_put(mut e, 4, q)
-    true
-}
-
-/// Smooth 16 places of an edge in luma.
-@overflow(wrap)
-priv fn smooth_luma(mut px: [u8], at: u64, stride: u64, upright: bool, limit: i32, inner: i32, busy: i32, kind: u32) {
-    let e = Edge { px: [0u8; 128] }
-    let half = at + (if upright { 8 * stride } else { 8 })
-    edge_load(px, at, stride, upright, 0, mut e)
-    edge_load(px, half, stride, upright, 8, mut e)
-    if smooth(mut e, limit, inner, busy, kind) {
-        edge_store(e, mut px, at, stride, upright, 0)
-        edge_store(e, mut px, half, stride, upright, 8)
+priv fn next_slot(mut c: Canvas) {
+    let stride = c.stride
+    c.slot += 1
+    if c.slot > KEPT {
+        // Back to the start with the last two rows.
+        c.slot = 2
+        move_up(mut c.px.view_of_mut(), 0, (KEPT - 1) * 16 * stride, 32 * stride)
+        move_up(mut c.px.view_of_mut(), c.chroma - 32, c.chroma - 32 + (KEPT - 1) * 8 * stride, 16 * stride)
     }
 }
 
-/// Smooth 8 places of an edge in U and in V.
-@overflow(wrap)
-priv fn smooth_colour(mut blue: [u8], mut red: [u8], at: u64, stride: u64, upright: bool, limit: i32, inner: i32, busy: i32, kind: u32) {
-    let e = Edge { px: [0u8; 128] }
-    edge_load(blue, at, stride, upright, 0, mut e)
-    edge_load(red, at, stride, upright, 8, mut e)
-    if smooth(mut e, limit, inner, busy, kind) {
-        edge_store(e, mut blue, at, stride, upright, 0)
-        edge_store(e, mut red, at, stride, upright, 8)
-    }
-}
+/// What the header says.
+priv struct Opening { rules: Rules, look: Look, guesses: Guesses, amounts: Amounts }
 
-/// Add the same to all pixels of the block at `p`.
-@inline(always)
+/// Read the header of the payload of a `VP8 ` chunk, and prepare `probs` and `links`.
 @overflow(wrap)
-priv fn add_flat(dc: i32, mut px: [u8], p: u64) {
-    let v = (dc + 4) >> 3
-    let up = std.simd.u8x16.splat(clip(v))
-    let down = std.simd.u8x16.splat(clip(0 - v))
-    let guess = [0u8; 16]
-    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut guess, y * 4, std.bytes.load_u32_le(px, p + y * SPAN8)) }
-    std.simd.u8x16.store(std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(std.simd.u8x16.load(guess, 0), up), down), mut guess, 0)
-    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut px, p + y * SPAN8, std.bytes.load_u32_le(guess, y * 4)) }
-}
-
-/// Add the block that levels `c` stand for to the prediction at `p`.
-@inline(always)
-@overflow(wrap)
-priv fn add_block(c: [i32; 16], mut px: [u8], p: u64) {
-    let guess = [0u8; 16]
-    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut guess, y * 4, std.bytes.load_u32_le(px, p + y * SPAN8)) }
-    restore(c, guess, 0, 4, mut px, p)
-}
-
-/// The same as `predict_square`, but in place.
-@inline(always)
-@overflow(wrap)
-priv fn predict_here(mode: u32, mut px: [u8], at: u64, size: u64, above: bool, beside: bool) {
-    let top = [0u8; 16]
-    for x in 0..size { top[x] = px[at - SPAN8 + x] }
-    if mode == BY_DC {
-        let sum: u32 = 0
-        if above { for x in 0..size { sum += top[x].to_u32() } }
-        if beside { for y in 0..size { sum += px[at - 1 + y * SPAN8].to_u32() } }
-        let n = size.to_u32()
-        let v = if above && beside { (sum + n) / (2 * n) } else if above || beside { (sum + n / 2) / n } else { 128u32 }
-        for x in 0..size { top[x] = v.to_u8() }
-    }
-    let line = [0u8; 16]
-    let corner = px[at - SPAN8 - 1].to_i32()
-    for y in 0..size {
-        let from = at + y * SPAN8
-        if mode == BY_SLOPE {
-            let d = (px[from - 1].to_i32() - corner).to_i16()
-            for x in 0..size {
-                let v = top[x].to_i16() + d
-                line[x] = (if v < 0i16 { 0i16 } else if v > 255i16 { 255i16 } else { v }).to_u8()
-            }
-        } else if mode == BY_LEFT { let v = px[from - 1]; for x in 0..size { line[x] = v } }
-        else { line = top }
-        if size == 16 { std.simd.u8x16.store(std.simd.u8x16.load(line, 0), mut px, from) }
-        else { std.bytes.store_u64_le_slice(mut px, from, std.bytes.load_u64_le(line, 0)) }
-    }
-}
-
-/// Predict the 4x4 block at `at` by `mode` alone.
-@inline(always)
-@overflow(wrap)
-priv fn predict_one(px: [u8], at: u64, mode: u64, ways: [u8; 256], mut to: [u8; 16]) {
-    let up = at - SPAN8
-    if mode == 0 {
-        let sum: u32 = 4
-        for i in 0..4u64 { sum += px[up + i].to_u32() + px[at + i * SPAN8 - 1].to_u32() }
-        let mean = (sum >> 3).to_u8()
-        for i in 0..16u64 { to[i] = mean }
-        return
-    }
-    if mode == 1 {
-        let corner = px[up - 1].to_i32()
-        for y in 0..4u64 {
-            let d = px[at + y * SPAN8 - 1].to_i32() - corner
-            for x in 0..4u64 { to[y * 4 + x] = clip(px[up + x].to_i32() + d) }
-        }
-        return
-    }
-    let (three, two) = averages(px, at)
-    std.simd.u8x16.store(pick(three, two, ways, mode * 16), mut to, 0)
-}
-
-/// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels.
-@overflow(wrap)
-priv fn read_planes(data: [u8], w: u64, h: u64) -> Planes fails { Broken } {
+priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: [u64; 4096]) -> Opening fails { Broken } {
     if data.len() < 10 { fail Broken { at: data.len() } }
     let tag = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16)
     if tag & 1 != 0 || (tag >> 4) & 1 == 0 || data[3] != 0x9du8 || data[4] != 1u8 || data[5] != 0x2au8 { fail Broken { at: 0 } }
     if (data[6].to_u64() | (data[7].to_u64() << 8)) & 0x3fff != w || (data[8].to_u64() | (data[9].to_u64() << 8)) & 0x3fff != h { fail Broken { at: 6 } }
     let head = 10 + (tag >> 5).to_u64()
     if head > data.len() { fail Broken { at: data.len() } }
-    let r = reader_new(10, head)
+    let r = reader_new(10, head, data)
     number_of(mut r, data, 2)
     // Segments.
     let parts = bit(mut r, data, 128)
@@ -433,7 +217,7 @@ priv fn read_planes(data: [u8], w: u64, h: u64) -> Planes fails { Broken } {
     let absolute = true
     let index = [0i32; 4]
     let level = [0i32; 4]
-    let tree = [255u32; 3]
+    let tree = [255u64; 3]
     if parts {
         mapped = bit(mut r, data, 128)
         if bit(mut r, data, 128) {
@@ -441,7 +225,7 @@ priv fn read_planes(data: [u8], w: u64, h: u64) -> Planes fails { Broken } {
             for k in 0..4u64 { index[k] = maybe(mut r, data, 7) }
             for k in 0..4u64 { level[k] = maybe(mut r, data, 6) }
         }
-        if mapped { for k in 0..3u64 { if bit(mut r, data, 128) { tree[k] = number_of(mut r, data, 8) } } }
+        if mapped { for k in 0..3u64 { if bit(mut r, data, 128) { tree[k] = prob_of(mut r, data) } } }
     }
     // The loop filter.
     let simple = bit(mut r, data, 128)
@@ -464,7 +248,7 @@ priv fn read_planes(data: [u8], w: u64, h: u64) -> Planes fails { Broken } {
             end = from + (data[i].to_u64() | (data[i + 1].to_u64() << 8) | (data[i + 2].to_u64() << 16))
             if end > data.len() { end = data.len() }
         }
-        readers.push(reader_new(from, end))
+        readers.push(reader_new(from, end, data))
         from = end
     }
     // Steps.
@@ -481,317 +265,43 @@ priv fn read_planes(data: [u8], w: u64, h: u64) -> Planes fails { Broken } {
         levels[k] = if !parts { strength } else if absolute { level[k] } else { strength + level[k] }
     }
     number_of(mut r, data, 1)
-    let probs = TOKEN_PROB
-    for i in 0..PROBS { if bit(mut r, data, UPDATE_PROB[i].to_u32()) { probs[i] = number_of(mut r, data, 8).to_u8() } }
+    let given = TOKEN_PROB
+    for i in 0..PROBS { if bit(mut r, data, UPDATE_PROB[i].to_u64()) { given[i] = prob_of(mut r, data).to_u8() } }
+    spread_probs(given, mut probs)
+    // Worth preparing if there are enough levels.
+    let dense = data.len() > DENSE
+    if dense { links_of(mut probs, mut links) }
     let skips = bit(mut r, data, 128)
-    let skip_prob = if skips { number_of(mut r, data, 8) } else { 0u32 }
+    let skip_prob = if skips { prob_of(mut r, data) } else { 1u64 }
 
     let across = (w + 15) >> 4
-    let down = (h + 15) >> 4
-    let stride = across * 16
-    let half = across * 8
-    let y_: Vec<u8> = Vec.filled(stride * down * 16, 0u8)
-    let u_: Vec<u8> = Vec.filled(half * down * 8, 0u8)
-    let v_: Vec<u8> = Vec.filled(half * down * 8, 0u8)
-    let luma = y_.view_of_mut()
-    let blue = u_.view_of_mut()
-    let red = v_.view_of_mut()
-    let up_near: Vec<Near> = Vec.filled(across, Near { flags: [0u8; 9] })
-    let up_small: Vec<u8> = Vec.filled(across * 4, 0u8)
-    // For each macroblock the strength of its filter and whether its inside is filtered too.
-    let filters: Vec<u8> = Vec.with_capacity(across * down)
-    let insides: Vec<u8> = Vec.with_capacity(across * down)
-    let px = [0u8; 864]
-    let coefs = [0i32; 400]
-    let dirty = false
-    // `PICK` turned, so that the pixels of one predictor are side by side.
-    let ways = [255u8; 256]
-    for i in 0..256u64 { ways[(i & 15) * 16 + (i >> 4)] = PICK[i] }
-    for my in 0..down {
-        let beside = Near { flags: [0u8; 9] }
-        let left = [0u8; 4]
-        for mx in 0..across {
-            // The predictors.
-            let part_ = if !mapped { 0u64 } else if bit(mut r, data, tree[0]) { if bit(mut r, data, tree[2]) { 3 } else { 2 } } else if bit(mut r, data, tree[1]) { 1 } else { 0 }
-            let empty = skips && bit(mut r, data, skip_prob)
-            let whole = bit(mut r, data, 145)
-            let mode: u32 = 0
-            let small = [0u8; 16]
-            if whole {
-                mode = if bit(mut r, data, 156) { if bit(mut r, data, 128) { BY_SLOPE } else { BY_LEFT } } else if bit(mut r, data, 163) { BY_TOP } else { BY_DC }
-                for x in 0..4u64 { up_small[mx * 4 + x] = mode.to_u8(); left[x] = mode.to_u8() }
-            } else {
-                let own = r
-                for b in 0..16u64 {
-                    let v = read_small(mut own, data, up_small[mx * 4 + (b & 3)], left[b >> 2])
-                    small[b] = v
-                    up_small[mx * 4 + (b & 3)] = v
-                    left[b >> 2] = v
-                }
-                r = own
-            }
-            let colour = if !bit(mut r, data, 142) { BY_DC } else if !bit(mut r, data, 114) { BY_TOP } else if bit(mut r, data, 183) { BY_SLOPE } else { BY_LEFT }
-            if r.missing > 8 { fail Broken { at: r.at } }
-
-            // The levels.
-            let s = steps[part_]
-            let a = up_near[mx]
-            let some = false
-            // A bit for each block that has any.
-            let has: u32 = 0
-            let further: u32 = 0
-            if dirty { for i in 0..400u64 { coefs[i] = 0 } }
-            if empty {
-                for i in 0..8u64 { a.flags[i] = 0u8; beside.flags[i] = 0u8 }
-                if whole { a.flags[8] = 0u8; beside.flags[8] = 0u8 }
-            } else {
-                let k = my & (count - 1)
-                if whole {
-                    let means = [0i32; 16]
-                    let v = read_levels(mut readers[k], data, probs, MEANS, 0, (a.flags[8] + beside.flags[8]).to_u64(), s[2], s[3], mut means) > 0
-                    a.flags[8] = if v { 1u8 } else { 0u8 }
-                    beside.flags[8] = a.flags[8]
-                    if v {
-                        let back = [0i32; 16]
-                        restore_means(means, mut back)
-                        for b in 0..16u64 { coefs[b * 16] = back[b]; if back[b] != 0 { has |= 1u32 << b.to_u32() } }
-                        some = true
-                    }
-                }
-                let (more, beyond) = read_blocks(mut readers[k], data, probs, whole, s, mut a, mut beside, mut coefs)
-                if more != 0 { has |= more; some = true }
-                further = beyond
-                if readers[k].missing > 8 { fail Broken { at: readers[k].at } }
-            }
-            dirty = some
-            up_near[mx] = a
-
-            // The pixels around, then those inside.
-            let at = my * 16 * stride + mx * 16
-            let small_at = my * 8 * half + mx * 8
-            for y in 0..16u64 { px[LUMA + y * SPAN8 - 1] = if mx > 0 { luma[at + y * stride - 1] } else { 129u8 } }
-            for y in 0..8u64 {
-                px[CHROMA_U + y * SPAN8 - 1] = if mx > 0 { blue[small_at + y * half - 1] } else { 129u8 }
-                px[CHROMA_V + y * SPAN8 - 1] = if mx > 0 { red[small_at + y * half - 1] } else { 129u8 }
-            }
-            for x in 0..16u64 { px[LUMA - SPAN8 + x] = if my > 0 { luma[at - stride + x] } else { 127u8 } }
-            for x in 0..8u64 {
-                px[CHROMA_U - SPAN8 + x] = if my > 0 { blue[small_at - half + x] } else { 127u8 }
-                px[CHROMA_V - SPAN8 + x] = if my > 0 { red[small_at - half + x] } else { 127u8 }
-            }
-            let inside = my > 0 && mx > 0
-            px[LUMA - SPAN8 - 1] = if inside { luma[at - stride - 1] } else if my > 0 { 129u8 } else { 127u8 }
-            px[CHROMA_U - SPAN8 - 1] = if inside { blue[small_at - half - 1] } else if my > 0 { 129u8 } else { 127u8 }
-            px[CHROMA_V - SPAN8 - 1] = if inside { red[small_at - half - 1] } else if my > 0 { 129u8 } else { 127u8 }
-            let c = [0i32; 16]
-            if whole {
-                predict_here(mode, mut px, LUMA, 16, my > 0, mx > 0)
-                for b in 0..16u64 {
-                    if (has >> b.to_u32()) & 1 == 0 { continue }
-                    let p = LUMA + (b >> 2) * 4 * SPAN8 + (b & 3) * 4
-                    if (further >> b.to_u32()) & 1 == 0 { add_flat(coefs[b * 16], mut px, p); continue }
-                    for i in 0..16u64 { c[i] = coefs[b * 16 + i] }
-                    add_block(c, mut px, p)
-                }
-            } else {
-                for x in 0..4u64 {
-                    let v = if my == 0 { 127u8 } else if mx + 1 < across { luma[at - stride + 16 + x] } else { luma[at - stride + 15] }
-                    for y in 0..4u64 { px[LUMA - SPAN8 + 16 + x + y * 4 * SPAN8] = v }
-                }
-                let used = [0u8; 16]
-                for b in 0..16u64 {
-                    let p = LUMA + (b >> 2) * 4 * SPAN8 + (b & 3) * 4
-                    predict_one(px, p, small[b].to_u64(), ways, mut used)
-                    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut px, p + y * SPAN8, std.bytes.load_u32_le(used, y * 4)) }
-                    if (has >> b.to_u32()) & 1 == 0 { continue }
-                    if (further >> b.to_u32()) & 1 == 0 { add_flat(coefs[b * 16], mut px, p); continue }
-                    for i in 0..16u64 { c[i] = coefs[b * 16 + i] }
-                    restore(c, used, 0, 4, mut px, p)
-                }
-            }
-            predict_here(colour, mut px, CHROMA_U, 8, my > 0, mx > 0)
-            predict_here(colour, mut px, CHROMA_V, 8, my > 0, mx > 0)
-            for b in 0..8u64 {
-                if (has >> (16 + b.to_u32())) & 1 == 0 { continue }
-                let p = (if b < 4 { CHROMA_U } else { CHROMA_V }) + ((b >> 1) & 1) * 4 * SPAN8 + (b & 1) * 4
-                if (further >> (16 + b.to_u32())) & 1 == 0 { add_flat(coefs[(16 + b) * 16], mut px, p); continue }
-                for i in 0..16u64 { c[i] = coefs[(16 + b) * 16 + i] }
-                add_block(c, mut px, p)
-            }
-            for y in 0..16u64 { std.simd.u8x16.store(std.simd.u8x16.load(px, LUMA + y * SPAN8), mut luma, at + y * stride) }
-            for y in 0..8u64 {
-                std.bytes.store_u64_le_slice(mut blue, small_at + y * half, std.bytes.load_u64_le(px, CHROMA_U + y * SPAN8))
-                std.bytes.store_u64_le_slice(mut red, small_at + y * half, std.bytes.load_u64_le(px, CHROMA_V + y * SPAN8))
-            }
-            let f = levels[part_] + by_ref[0] + (if whole { 0i32 } else { by_mode[0] })
-            filters.push(pinned(f, 63).to_u8())
-            insides.push(if some || !whole { 1u8 } else { 0u8 })
-        }
+    let smooth = [[0u8; 2]; 4]
+    for k in 0..4u64 {
+        let l = levels[k] + by_ref[0]
+        smooth[k] = [pinned(l, 63).to_u8(), pinned(l + by_mode[0], 63).to_u8()]
     }
-
-    // Predictions use unfiltered pixels, so the filter comes last.
-    for my in 0..down { for mx in 0..across {
-        let l = filters[my * across + mx].to_i32()
-        if l == 0 || strength == 0 { continue }
-        let inner = l
-        if sharp > 0 {
-            inner = inner >> (if sharp > 4 { 2 } else { 1 })
-            if inner > 9 - sharp { inner = 9 - sharp }
-        }
-        if inner < 1 { inner = 1 }
-        let limit = 2 * l + inner
-        let busy: i32 = if l >= 40 { 2 } else if l >= 15 { 1 } else { 0 }
-        let inside = insides[my * across + mx] != 0u8
-        let at = my * 16 * stride + mx * 16
-        let small_at = my * 8 * half + mx * 8
-        let outer = if simple { 0u32 } else { 2 }
-        let own = if simple { 0u32 } else { 1 }
-        if mx > 0 {
-            smooth_luma(mut luma, at, stride, true, limit + 4, inner, busy, outer)
-            if !simple { smooth_colour(mut blue, mut red, small_at, half, true, limit + 4, inner, busy, 2) }
-        }
-        if inside {
-            for k in 1..4u64 { smooth_luma(mut luma, at + k * 4, stride, true, limit, inner, busy, own) }
-            if !simple { smooth_colour(mut blue, mut red, small_at + 4, half, true, limit, inner, busy, 1) }
-        }
-        if my > 0 {
-            smooth_luma(mut luma, at, stride, false, limit + 4, inner, busy, outer)
-            if !simple { smooth_colour(mut blue, mut red, small_at, half, false, limit + 4, inner, busy, 2) }
-        }
-        if inside {
-            for k in 1..4u64 { smooth_luma(mut luma, at + k * 4 * stride, stride, false, limit, inner, busy, own) }
-            if !simple { smooth_colour(mut blue, mut red, small_at + 4 * half, half, false, limit, inner, busy, 1) }
-        }
-    } }
-    Planes { y: move y_, u: move u_, v: move v_, across, down }
+    Opening {
+        look: Look { across, steps, smooth, simple, filtered: strength != 0, sharp },
+        rules: Rules { mapped, tree, skips, skip_prob, dense },
+        guesses: Guesses { from: r, above: Vec.filled(across * 4, 0u8) }, amounts: Amounts { from: move readers, above: Vec.filled(across, 0u32) } }
 }
 
-@inline(always)
+/// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels to RGBA.
 @overflow(wrap)
-priv fn to_byte(v: i32) -> u8 { if v < 0 { 0u8 } else if v > 16383 { 255u8 } else { (v >> 6).to_u8() } }
-
-/// U and V for pixel `x` of a row, between the chroma rows starting at `base` and `other`.
-@overflow(wrap)
-priv fn half_pixel(blue: [u8], red: [u8], base: u64, other: u64, last: u64, x: u64, mut us: Vec<u8>, mut vs: Vec<u8>) {
-    let a = x / 2
-    let b = if x & 1 == 0 { if a > 0 { a - 1 } else { 0 } } else if a < last { a + 1 } else { a }
-    for k in 0..2u64 {
-        let c = if k == 0 { blue } else { red }
-        let nn = c[base + a].to_u32()
-        let across = c[other + a].to_u32()
-        let nb = c[base + b].to_u32()
-        let v = if a == b { (3 * nn + across + 2) >> 2 }
-            else { (((nn + across + nb + c[other + b].to_u32() + 8 + 2 * (across + nb)) >> 3) + nn) >> 1 }
-        if k == 0 { us[x] = v.to_u8() } else { vs[x] = v.to_u8() }
-    }
-}
-
-@inline(always)
-priv fn row16(c: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(c, at)) }
-
-/// The same for the 32 pixels of 16 chroma pixels, none of them at the end of a row.
-@inline(always)
-@overflow(wrap)
-priv fn upsample(c: [u8], near: u64, far: u64, mut out: Vec<u8>, x: u64) {
-    let nn = row16(c, near)
-    let across = row16(c, far)
-    let own = nn + across + across + across + std.simd.i16x16.splat(8i16)
-    let three = std.simd.i16x16.splat(3i16)
-    let one = std.simd.i16x16.splat(1i16)
-    let nb = row16(c, near - 1)
-    let even = (((own + nb + nb + nb + row16(c, far - 1)) >> three) + nn) >> one
-    let nb = row16(c, near + 1)
-    let odd = (((own + nb + nb + nb + row16(c, far + 1)) >> three) + nn) >> one
-    let to = out.view_of_mut()
-    // Side by side, the two halves of a lane are two pixels.
-    std.simd.i16x16.store(even | (odd << std.simd.i16x16.splat(8i16)), mut to, x)
-}
-
-@inline(always)
-priv fn wide16(c: [u8], at: u64) -> simd<u16, 16> {
-    let a = std.simd.u8x16.to_array(std.simd.u8x16.load(c, at))
-    let b = [0u16; 16]
-    for i in 0..16u64 { b[i] = a[i].to_u16() }
-    std.simd.u16x16.from_array(b)
-}
-
-/// The smaller of `v` and 255.
-@inline(always)
-@overflow(wrap)
-priv fn least255(v: simd<u16, 16>) -> simd<u16, 16> { v - std.simd.u16x16.sat_sub(v, std.simd.u16x16.splat(255u16)) }
-
-/// `v` times a factor, given by its two bytes, divided by 256.
-@inline(always)
-@overflow(wrap)
-priv fn times(v: simd<u16, 16>, high: u16, low: u16) -> simd<u16, 16> {
-    v * std.simd.u16x16.splat(high) + ((v * std.simd.u16x16.splat(low)) >> std.simd.u16x16.splat(8u16))
-}
-
-/// 16 pixels from luma, U and V to RGBA.
-@inline(always)
-@overflow(wrap)
-priv fn convert16(luma: [u8], us: [u8], vs: [u8], x: u64, mut to: [u8]) {
-    // The factors are split into two bytes, which keeps everything within 16 bits.
-    let l = times(wide16(luma, x), 74, 133)
-    let u = wide16(us, x)
-    let v = wide16(vs, x)
-    let six = std.simd.u16x16.splat(6u16)
-    let red = std.simd.u16x16.sat_sub(l + times(v, 102, 37), std.simd.u16x16.splat(14234u16)) >> six
-    let green = std.simd.u16x16.sat_sub(l + std.simd.u16x16.splat(8708u16), times(u, 25, 19) + times(v, 52, 8)) >> six
-    let blue = std.simd.u16x16.sat_sub(l + times(u, 129, 26), std.simd.u16x16.splat(17685u16)) >> six
-    let eight = std.simd.u16x16.splat(8u16)
-    let a = std.simd.u16x16.to_array(least255(red) | (least255(green) << eight))
-    let b = std.simd.u16x16.to_array(least255(blue) | std.simd.u16x16.splat(0xff00u16))
-    let all = [0u32; 16]
-    for i in 0..16u64 { all[i] = a[i].to_u32() | (b[i].to_u32() << 16) }
-    for k in 0..4u64 { std.simd.u32x4.store(std.simd.u32x4.load_slice(all, k * 4), mut to, (x + k * 4) * 4) }
-}
-
-/// Planes as RGBA. Chroma is interpolated the way libwebp does it by default, so the pixels are the same.
-@overflow(wrap)
-priv fn colours_of(planes: Planes, w: u64, h: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
-    let to = out.view_of_mut()
-    let stride = planes.across * 16
-    let half = planes.across * 8
-    let luma = planes.y.view_of()
-    let blue = planes.u.view_of()
-    let red = planes.v.view_of()
-    let last = (w + 1) / 2 - 1
-    let rows = (h + 1) / 2
-    let us: Vec<u8> = Vec.filled(w + 32, 0u8)
-    let vs: Vec<u8> = Vec.filled(w + 32, 0u8)
-    for y in 0..h {
-        // The row of chroma this one is closest to, and the other one it lies between.
-        let near = y / 2
-        let far = if y & 1 == 0 { if near > 0 { near - 1 } else { 0 } } else if near + 1 < rows { near + 1 } else { near }
-        let base = near * half
-        let other = far * half
-        let row = luma[y * stride..(y + 1) * stride]
-        // Both pixels of a pair, 16 pairs at a time, then what is left at the ends.
-        for x in 0..w {
-            let a = x / 2
-            if x & 1 == 0 && a > 0 && a + 17 <= last { break }
-            half_pixel(blue, red, base, other, last, x, mut us, mut vs)
-        }
-        let a: u64 = 1
-        while a + 17 <= last {
-            upsample(blue, base + a, other + a, mut us, a * 2)
-            upsample(red, base + a, other + a, mut vs, a * 2)
-            a += 16
-        }
-        for x in a * 2..w { half_pixel(blue, red, base, other, last, x, mut us, mut vs) }
-        let x: u64 = 0
-        while x + 16 <= w { convert16(row, us.view_of(), vs.view_of(), x, mut to[y * w * 4..(y + 1) * w * 4]); x += 16 }
-        while x < w {
-            let l = (row[x].to_i32() * 19077) >> 8
-            let u = us[x].to_i32()
-            let v = vs[x].to_i32()
-            to[(y * w + x) * 4] = to_byte(l + ((v * 26149) >> 8) - 14234)
-            to[(y * w + x) * 4 + 1] = to_byte(l - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708)
-            to[(y * w + x) * 4 + 2] = to_byte(l + ((u * 33050) >> 8) - 17685)
-            x += 1
-        }
+priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+    let probs = [0u8; 4096]
+    let links = [0u64; 4096]
+    let head = read_head(data, w, h, mut probs, mut links)?
+    let look = head.look
+    let row = row_of(look.across)
+    let c = canvas_of(w, h, look)
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    for my in 0..c.down {
+        read_guesses(data, head.rules, mut head.guesses, mut row)?
+        read_amounts(data, head.rules.dense, look, probs, links, my, mut head.amounts, mut row)?
+        paint_row(mut c, look, my, mut row)
+        finish_rows(mut c, look, my, mut out)
+        next_slot(mut c)
     }
     out
 }

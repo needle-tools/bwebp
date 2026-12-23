@@ -1,0 +1,274 @@
+namespace bwebp
+
+// Prediction and the inverse transform, straight into the picture.
+//
+// The levels of a macroblock are kept as six groups of four blocks: four rows of blocks for luma and two
+// for chroma, where the first two blocks are U and the others V. A group holds its blocks side by side,
+// 16 levels to a row, just like the pixels they stand for.
+
+/// `v` times `k` / 65536, rounded down.
+@inline(always)
+@overflow(wrap)
+priv fn scaled(v: simd<i16, 8>, k: i32) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(v)
+    let b = [0i16; 8]
+    for i in 0..8u64 { b[i] = ((a[i].to_i32() * k) >> 16).to_i16() }
+    std.simd.i16x8.from_array(b)
+}
+
+/// One direction of the inverse transform.
+@inline(always)
+@overflow(wrap)
+priv fn restore_way(c: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let a = std.simd.i16x8.sat_add(c[0], c[2])
+    let b = std.simd.i16x8.sat_sub(c[0], c[2])
+    // 35468 doesn't fit in 16 bits; less 65536 it does.
+    let e = std.simd.i16x8.sat_sub(c[1] + scaled(c[1], 35468 - 65536), c[3] + scaled(c[3], 20091))
+    let d = std.simd.i16x8.sat_add(c[1] + scaled(c[1], 20091), c[3] + scaled(c[3], 35468 - 65536))
+    [std.simd.i16x8.sat_add(a, d), std.simd.i16x8.sat_add(b, e), std.simd.i16x8.sat_sub(b, e), std.simd.i16x8.sat_sub(a, d)]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn halves(v: simd<i16, 8>) -> simd<u8, 16> {
+    let a = [0u8; 16]
+    std.simd.i16x8.store(v, mut a, 0)
+    std.simd.u8x16.load(a, 0)
+}
+
+@inline(always)
+priv fn wholes(v: simd<u8, 16>) -> simd<i16, 8> { std.simd.i16x8.load(std.simd.u8x16.to_array(v), 0) }
+
+/// Turn two squares of 4 x 4 numbers that lie side by side.
+@inline(always)
+priv fn turn4(c: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let r0 = halves(c[0])
+    let r1 = halves(c[1])
+    let r2 = halves(c[2])
+    let r3 = halves(c[3])
+    let a = even2(r0, r1)
+    let b = odd2(r0, r1)
+    let d = even2(r2, r3)
+    let e = odd2(r2, r3)
+    [wholes(even4(a, d)), wholes(even4(b, e)), wholes(odd4(a, d)), wholes(odd4(b, e))]
+}
+
+/// Turn the levels of two blocks side by side, starting at `at`, into what they add to the prediction.
+/// They are first multiplied by their steps, `dc` for the first of each block and `ac` for the others.
+@inline(always)
+@overflow(wrap)
+priv fn restore_two(levels: [i16; 512], at: u64, dc: i16, ac: i16) -> [simd<i16, 8>; 4] {
+    let by = std.simd.i16x8.splat(ac)
+    let c = [std.simd.i16x8.load_slice(levels, at) * std.simd.i16x8.from_array([dc, ac, ac, ac, dc, ac, ac, ac]), std.simd.i16x8.load_slice(levels, at + 16) * by, std.simd.i16x8.load_slice(levels, at + 32) * by, std.simd.i16x8.load_slice(levels, at + 48) * by]
+    let t = turn4(restore_way(turn4(restore_way(c))))
+    let four = std.simd.i16x8.splat(4i16)
+    let three = std.simd.i16x8.splat(3i16)
+    [std.simd.i16x8.sat_add(t[0], four) >> three, std.simd.i16x8.sat_add(t[1], four) >> three, std.simd.i16x8.sat_add(t[2], four) >> three, std.simd.i16x8.sat_add(t[3], four) >> three]
+}
+
+/// Add `low` and `high` to the 16 pixels of `p`.
+@inline(always)
+@overflow(wrap)
+priv fn add_rest(p: simd<u8, 16>, low: simd<i16, 8>, high: simd<i16, 8>) -> simd<u8, 16> {
+    let a = std.simd.u8x16.to_array(p)
+    let l = std.simd.i16x8.to_array(low)
+    let h = std.simd.i16x8.to_array(high)
+    let v = [0i16; 16]
+    for i in 0..8u64 { v[i] = a[i].to_i16() + l[i] }
+    for i in 0..8u64 { v[8 + i] = a[8 + i].to_i16() + h[i] }
+    as_bytes(v)
+}
+
+/// Numbers as bytes; those out of range get the nearest one.
+@inline(always)
+@overflow(wrap)
+priv fn as_bytes(v: [i16; 16]) -> simd<u8, 16> {
+    let b = [0u8; 16]
+    for i in 0..16u64 { b[i] = (if v[i] < 0i16 { 0i16 } else if v[i] > 255i16 { 255i16 } else { v[i] }).to_u8() }
+    std.simd.u8x16.from_array(b)
+}
+
+/// Add group `g` of the levels to the four rows of `p`, and clear it. Bits of `has` say which blocks have
+/// levels, those of `further` which have more than the first.
+@inline(always)
+@overflow(wrap)
+priv fn add_group(mut p: [simd<u8, 16>; 4], mut levels: [i16; 512], g: u64, dc: i16, ac: i16, has: u32, further: u32) {
+    let shift = (g * 4).to_u32()
+    if (has >> shift) & 15 == 0 { return }
+    let at = (g & 7) * 64
+    if (further >> shift) & 15 == 0 {
+        let up = [0i16; 16]
+        let down = [0i16; 16]
+        for b in 0..4u64 {
+            let v = std.i16.saturating_add(levels[at + b * 4] * dc, 4i16) >> 3i16
+            for x in 0..4u64 { up[b * 4 + x] = v; down[b * 4 + x] = 0i16 - v }
+            levels[at + b * 4] = 0i16
+        }
+        let more = as_bytes(up)
+        let less = as_bytes(down)
+        for y in 0..4u64 { p[y] = std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(p[y], more), less) }
+        return
+    }
+    let a = restore_two(levels, at, dc, ac)
+    let b = restore_two(levels, at + 8, dc, ac)
+    for y in 0..4u64 { p[y] = add_rest(p[y], a[y], b[y]) }
+    for y in 0..4u64 { std.simd.i16x16.store_slice(std.simd.i16x16.splat(0i16), mut levels, at + y * 16) }
+}
+
+/// The sum of the bytes of `v` where `which` is 1.
+@inline(always)
+priv fn sum_of(v: simd<u8, 16>, which: simd<u8, 16>) -> u32 { std.simd.u32x4.reduce_add(std.simd.u8x16.udot(std.simd.u32x4.splat(0), v, which)) }
+
+/// Predict a macroblock's luma at `at` as a whole and add the levels.
+@inline(always)
+@overflow(wrap)
+priv fn paint_whole(mode: u32, mut px: [u8], at: u64, stride: u64, above: bool, beside: bool, mut levels: [i16; 512], dc: i16, ac: i16, has: u32, further: u32) {
+    let top = load(px, at - stride)
+    if mode == BY_DC {
+        let sum: u32 = 0
+        if above { sum += sum_of(top, splat(1u8)) }
+        if beside { for y in 0..16u64 { sum += px[at + y * stride - 1].to_u32() } }
+        top = splat((if above && beside { (sum + 16) >> 5 } else if above || beside { (sum + 8) >> 4 } else { 128u32 }).to_u8())
+    }
+    let corner = px[at - stride - 1]
+    for g in 0..4u64 {
+        let from = at + g * 4 * stride
+        let p = [top; 4]
+        if mode == BY_LEFT { for y in 0..4u64 { p[y] = splat(px[from + y * stride - 1]) } }
+        else if mode == BY_SLOPE { for y in 0..4u64 { p[y] = slope(top, splat(px[from + y * stride - 1]), splat(corner)) } }
+        add_group(mut p, mut levels, g, dc, ac, has, further)
+        for y in 0..4u64 { std.simd.u8x16.store(p[y], mut px, from + y * stride) }
+    }
+}
+
+/// `top` + `left` - `corner`.
+@inline(always)
+priv fn slope(top: simd<u8, 16>, left: simd<u8, 16>, corner: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(top, std.simd.u8x16.sat_sub(left, corner)), std.simd.u8x16.sat_sub(corner, left))
+}
+
+/// The same for U at `at` and V, which lies `apart` further.
+@inline(always)
+@overflow(wrap)
+priv fn paint_colour(mode: u32, mut px: [u8], at: u64, apart: u64, stride: u64, above: bool, beside: bool, mut levels: [i16; 512], dc: i16, ac: i16, has: u32, further: u32) {
+    let top = load_two(px, at - stride, at + apart - stride)
+    if mode == BY_DC {
+        let means = [128u8; 2]
+        if above || beside {
+            for k in 0..2u64 {
+                let from = at + k * apart
+                let sum: u32 = 0
+                if above { for x in 0..8u64 { sum += px[from - stride + x].to_u32() } }
+                if beside { for y in 0..8u64 { sum += px[from + y * stride - 1].to_u32() } }
+                means[k] = (if above && beside { (sum + 8) >> 4 } else { (sum + 4) >> 3 }).to_u8()
+            }
+        }
+        top = zip_low8(splat(means[0]), splat(means[1]))
+    }
+    let corner = zip_low8(splat(px[at - stride - 1]), splat(px[at + apart - stride - 1]))
+    for g in 0..2u64 {
+        let from = at + g * 4 * stride
+        let p = [top; 4]
+        if mode == BY_LEFT || mode == BY_SLOPE {
+            for y in 0..4u64 {
+                let left = zip_low8(splat(px[from + y * stride - 1]), splat(px[from + apart + y * stride - 1]))
+                p[y] = if mode == BY_LEFT { left } else { slope(top, left, corner) }
+            }
+        }
+        add_group(mut p, mut levels, 4 + g, dc, ac, has, further)
+        for y in 0..4u64 { store_two(p[y], mut px, from + y * stride, from + apart + y * stride) }
+    }
+}
+
+/// Where the ten predictors of a 4 x 4 block find each pixel, 16 bytes for each predictor.
+priv struct Ways { three: [u8; 256], two: [u8; 256], top: [u8; 256], left: [u8; 256], corner: [u8; 256], mean: [u8; 256] }
+
+@overflow(wrap)
+priv fn ways_of() -> Ways {
+    let w = Ways { three: [255u8; 256], two: [255u8; 256], top: [255u8; 256], left: [255u8; 256], corner: [255u8; 256], mean: [255u8; 256] }
+    for m in 0..10u64 {
+        for i in 0..16u64 {
+            let k = m * 16 + i
+            // Indices past the end of a table give 0, so each lookup only answers for its own.
+            let from = PICK[i * 16 + m]
+            if m == 0 { w.mean[k] = 0u8 }
+            else if m == 1 { w.top[k] = (6 + (i & 3)).to_u8(); w.left[k] = (4 - (i >> 2)).to_u8(); w.corner[k] = 5u8 }
+            else if from < 16u8 { w.three[k] = from } else { w.two[k] = from - 16u8 }
+        }
+    }
+    w
+}
+
+/// From the 8 pixels above a block and the one before them, to the places 5 to 15 of its edge.
+const EDGE_TOP: [u8; 16] = [255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8]
+/// From the block to the left, to the places 0 to 4.
+const EDGE_LEFT: [u8; 16] = [15, 15, 11, 7, 3, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+const EDGE_SUM: [u8; 16] = [0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+
+/// Predict the block with `up` above it, from the corner on, and the block `left` beside it.
+@inline(always)
+@overflow(wrap)
+priv fn predict_block(up: simd<u8, 16>, left: simd<u8, 16>, w: Ways, mode: u64) -> simd<u8, 16> {
+    let at = (mode & 15) * 16
+    let a = std.simd.u8x16.swizzle(up, load(EDGE_TOP, 0)) | std.simd.u8x16.swizzle(left, load(EDGE_LEFT, 0))
+    let zero = splat(0u8)
+    let one = splat(1u8)
+    // Averages of three neighbours along the edge, and of two.
+    let b = std.simd.u8x16.alignr(a, zero, 1)
+    let c = std.simd.u8x16.alignr(a, zero, 2)
+    let two = (a | b) - ((a ^ b) >> one)
+    let far = (a & c) + ((a ^ c) >> one)
+    let three = (far | b) - ((far ^ b) >> one)
+    let sum = (std.simd.u32x4.splat(sum_of(a, load(EDGE_SUM, 0))) + std.simd.u32x4.splat(4)) >> std.simd.u32x4.splat(3)
+    let mean = [0u8; 16]
+    std.simd.u32x4.store(sum, mut mean, 0)
+    let flat = std.simd.u8x16.swizzle(load(mean, 0), load(w.mean, at))
+    let slant = slope(std.simd.u8x16.swizzle(a, load(w.top, at)), std.simd.u8x16.swizzle(a, load(w.left, at)), std.simd.u8x16.swizzle(a, load(w.corner, at)))
+    (std.simd.u8x16.swizzle(three, load(w.three, at)) | std.simd.u8x16.swizzle(two, load(w.two, at))) | (flat | slant)
+}
+
+/// Predict a macroblock's luma at `at` block by block, each from the ones before, and add the levels.
+/// `right` holds the four pixels above and to the right.
+@inline(always)
+@overflow(wrap)
+priv fn paint_small(small: [u8; 16], w: Ways, mut px: [u8], at: u64, stride: u64, right: u32, mut levels: [i16; 512], dc: i16, ac: i16, has: u32, further: u32) {
+    let beyond = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut beyond, 0, right)
+    let far = load(beyond, 0)
+    // The pixels above a row of blocks, and the corner before them.
+    let above = load(px, at - stride)
+    let corner = splat(px[at - stride - 1])
+    for g in 0..4u64 {
+        let from = at + g * 4 * stride
+        let some = (has >> (g * 4).to_u32()) & 15 != 0
+        let rest = [[std.simd.i16x8.splat(0i16); 4]; 2]
+        if some {
+            rest[0] = restore_two(levels, g * 64, dc, ac)
+            rest[1] = restore_two(levels, g * 64 + 8, dc, ac)
+            for y in 0..4u64 { std.simd.i16x16.store_slice(std.simd.i16x16.splat(0i16), mut levels, g * 64 + y * 16) }
+        }
+        let ups = [std.simd.u8x16.alignr(corner, above, 15), std.simd.u8x16.alignr(above, far, 3), std.simd.u8x16.alignr(above, far, 7), std.simd.u8x16.alignr(above, far, 11)]
+        let left = load_four(px, from - 4, stride)
+        corner = splat(px[from + 3 * stride - 1])
+        let below = splat(0u8)
+        for x in 0..4u64 {
+            let p = predict_block(ups[x], left, w, small[g * 4 + x].to_u64())
+            if some {
+                let r = rest[x >> 1]
+                let r01 = zip_half(r[0], r[1], x & 1 != 0)
+                let r23 = zip_half(r[2], r[3], x & 1 != 0)
+                p = add_rest(p, r01, r23)
+            }
+            store_four(p, mut px, from + x * 4, stride)
+            below = std.simd.u8x16.alignr(below, std.simd.u8x16.alignr(p, p, 12), 4)
+            left = p
+        }
+        above = below
+    }
+}
+
+/// The first halves of `a` and `b`, or the second ones.
+@inline(always)
+priv fn zip_half(a: simd<i16, 8>, b: simd<i16, 8>, second: bool) -> simd<i16, 8> {
+    wholes(if second { zip_high8(halves(a), halves(b)) } else { zip_low8(halves(a), halves(b)) })
+}

@@ -7,42 +7,20 @@ pub struct Film { w: u64, h: u64, loops: u32, pixels: Vec<u8>, times: Vec<u32> }
 @overflow(wrap)
 priv fn u24(data: [u8], at: u64) -> u64 { data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) }
 
-/// Decode the payload of an `ALPH` chunk. Alpha is the second byte of every pixel.
-@overflow(wrap)
-priv fn read_alpha(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+/// The alpha of a lossy picture: every `step` bytes from the second on, still to be unfiltered.
+priv struct Alpha { px: Vec<u8>, step: u64, filter: u32 }
+
+priv fn read_alpha(data: [u8], w: u64, h: u64) -> Alpha fails { Broken } {
     if data.len() < 2 { fail Broken { at: 0 } }
     let how = data[0].to_u32()
-    let n = w * h
-    let px: Vec<u8> = []
-    if how & 3 == 0 {
-        if data.len() < n + 1 { fail Broken { at: data.len() } }
-        px = Vec.filled(n * 4, 0u8)
-        for i in 0..n { px[i * 4 + 1] = data[i + 1] }
-    } else if how & 3 == 1 {
-        let s = Source { at: 1, held: 0, count: 0, missing: 0 }
-        px = read_stream(mut s, data, w, h, false)?
-    } else { fail Broken { at: 0 } }
     let filter = (how >> 2) & 3
-    if filter > 0 {
-        // The filters are predictors too: what's to the left, above, or both without what's above left.
-        let mode = if filter == 1 { 1u8 } else if filter == 2 { 2u8 } else { 12u8 }
-        undo_changes([Change { kind: 0, bits: 14, w, data: [0u8, mode, 0u8, 0u8] }], 0, 1, mut px.view_of_mut(), w, h)
+    if how & 3 == 0 {
+        if data.len() < w * h + 1 { fail Broken { at: data.len() } }
+        return Alpha { px: data[0..w * h + 1].to_vec(), step: 1, filter }
     }
-    px
-}
-
-/// Put what `read_alpha` gives in the alpha of `rgba`.
-@overflow(wrap)
-priv fn put_alpha(px: [u8], mut rgba: [u8]) {
-    let n = rgba.len() / 4
-    let i: u64 = 0
-    while i + 4 <= n {
-        let a = std.simd.u32x4.load(px, i * 4) << std.simd.u32x4.splat(16)
-        let c = std.simd.u32x4.load(rgba, i * 4) & std.simd.u32x4.splat(0xffffff)
-        std.simd.u32x4.store(c | (a & std.simd.u32x4.splat(0xff000000)), mut rgba, i * 4)
-        i += 4
-    }
-    while i < n { rgba[i * 4 + 3] = px[i * 4 + 1]; i += 1 }
+    if how & 3 != 1 { fail Broken { at: 0 } }
+    let s = Source { at: 1, held: 0, count: 0, missing: 0 }
+    Alpha { px: read_stream(mut s, data, w, h, false)?, step: 4, filter }
 }
 
 /// The chunks of a picture, from and to where they go: which kind it is, the picture itself, and its alpha if
@@ -72,9 +50,11 @@ priv fn chunks_of(data: [u8]) -> Chunks fails { Broken } {
 priv fn read_picture(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
     let c = chunks_of(data)?
     if c.lossless { return read_lossless(data[c.at..c.end], w, h)? }
-    let planes = read_planes(data[c.at..c.end], w, h)?
-    let out = colours_of(planes, w, h)
-    if c.alpha_end > 0 { put_alpha(read_alpha(data[c.alpha..c.alpha_end], w, h)?, mut out.view_of_mut()) }
+    let out = read_lossy(data[c.at..c.end], w, h)?
+    if c.alpha_end > 0 {
+        let a = read_alpha(data[c.alpha..c.alpha_end], w, h)?
+        put_alpha(a.px, a.step, a.filter, w, h, mut out.view_of_mut())
+    }
     out
 }
 
@@ -204,15 +184,17 @@ pub fn decode(data: [u8]) -> Film fails { Broken } {
 priv fn read_picture_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Broken } {
     let c = chunks_of(data)?
     if c.lossless { return read_lossless_wide(data[c.at..c.end], w, h)? }
-    if c.alpha_end == 0 || w * h < 40000 { return read_picture(data, w, h)? }
+    if c.alpha_end == 0 { return read_lossy_wide(data[c.at..c.end], w, h)? }
+    if w * h < 40000 { return read_picture(data, w, h)? }
     // Alpha is a picture of its own.
     let (alpha, read) = scope {
         let task = fork { try read_alpha(data[c.alpha..c.alpha_end], w, h) }
-        let read = try read_planes(data[c.at..c.end], w, h)
+        let read = try read_lossy_wide(data[c.at..c.end], w, h)
         (std.tasks.Task.join_ok(move task), read)
     }
-    let out = colours_of(read?, w, h)
-    put_alpha(alpha?, mut out.view_of_mut())
+    let out = read?
+    let a = alpha?
+    put_alpha(a.px, a.step, a.filter, w, h, mut out.view_of_mut())
     out
 }
 

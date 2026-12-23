@@ -1,0 +1,209 @@
+namespace bwebp
+
+// Rearranging bytes in vectors. Written out lane by lane, each of these is a single instruction.
+
+/// The first halves of `a` and `b`, taking turns byte by byte.
+@inline(always)
+priv fn zip_low(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]])
+}
+
+/// The same for the second halves.
+@inline(always)
+priv fn zip_high(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
+}
+
+/// Taking turns every two bytes.
+@inline(always)
+priv fn zip_low2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], x[1], y[0], y[1], x[2], x[3], y[2], y[3], x[4], x[5], y[4], y[5], x[6], x[7], y[6], y[7]])
+}
+
+@inline(always)
+priv fn zip_high2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[8], x[9], y[8], y[9], x[10], x[11], y[10], y[11], x[12], x[13], y[12], y[13], x[14], x[15], y[14], y[15]])
+}
+
+/// Taking turns every four bytes.
+@inline(always)
+priv fn zip_low4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3], x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]])
+}
+
+@inline(always)
+priv fn zip_high4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[8], x[9], x[10], x[11], y[8], y[9], y[10], y[11], x[12], x[13], x[14], x[15], y[12], y[13], y[14], y[15]])
+}
+
+/// The first half of `a`, then that of `b`.
+@inline(always)
+priv fn zip_low8(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
+}
+
+@inline(always)
+priv fn zip_high8(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15]])
+}
+
+/// The even bytes of `a`, each followed by the one of `b` in the same place.
+@inline(always)
+priv fn even1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], y[0], x[2], y[2], x[4], y[4], x[6], y[6], x[8], y[8], x[10], y[10], x[12], y[12], x[14], y[14]])
+}
+
+@inline(always)
+priv fn odd1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[1], y[1], x[3], y[3], x[5], y[5], x[7], y[7], x[9], y[9], x[11], y[11], x[13], y[13], x[15], y[15]])
+}
+
+/// The same with pairs of bytes.
+@inline(always)
+priv fn even2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5], x[8], x[9], y[8], y[9], x[12], x[13], y[12], y[13]])
+}
+
+@inline(always)
+priv fn odd2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7], x[10], x[11], y[10], y[11], x[14], x[15], y[14], y[15]])
+}
+
+/// The same with four bytes at a time.
+@inline(always)
+priv fn even4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3], x[8], x[9], x[10], x[11], y[8], y[9], y[10], y[11]])
+}
+
+@inline(always)
+priv fn odd4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7], x[12], x[13], x[14], x[15], y[12], y[13], y[14], y[15]])
+}
+
+/// The first four bytes of `a`, then the rest of `b`.
+@inline(always)
+priv fn front4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    std.simd.u8x16.from_array([x[0], x[1], x[2], x[3], y[4], y[5], y[6], y[7], y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15]])
+}
+
+/// The 8 bytes at `a` and the 8 at `b`.
+@inline(always)
+priv fn load_two(px: [u8], a: u64, b: u64) -> simd<u8, 16> {
+    let both = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut both, 0, std.bytes.load_u64_le(px, a))
+    std.bytes.store_u64_le_slice(mut both, 8, std.bytes.load_u64_le(px, b))
+    std.simd.u8x16.load(both, 0)
+}
+
+@inline(always)
+priv fn store_two(v: simd<u8, 16>, mut px: [u8], a: u64, b: u64) {
+    let both = std.simd.u8x16.to_array(v)
+    std.bytes.store_u64_le_slice(mut px, a, std.bytes.load_u64_le(both, 0))
+    std.bytes.store_u64_le_slice(mut px, b, std.bytes.load_u64_le(both, 8))
+}
+
+/// Four bytes from each of four rows, the first at `at`.
+@inline(always)
+@overflow(wrap)
+priv fn load_four(px: [u8], at: u64, stride: u64) -> simd<u8, 16> {
+    let all = [0u8; 16]
+    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut all, y * 4, std.bytes.load_u32_le(px, at + y * stride)) }
+    std.simd.u8x16.load(all, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_four(v: simd<u8, 16>, mut px: [u8], at: u64, stride: u64) {
+    let all = std.simd.u8x16.to_array(v)
+    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut px, at + y * stride, std.bytes.load_u32_le(all, y * 4)) }
+}
+
+const BY_COLUMN: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+
+@inline(always)
+priv fn by_column(v: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.swizzle(v, std.simd.u8x16.load(BY_COLUMN, 0)) }
+
+/// Turn a square of 4 x 4 groups of four bytes.
+@inline(always)
+priv fn turn_fours(q: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
+    let a = zip_low4(q[0], q[1])
+    let b = zip_low4(q[2], q[3])
+    let c = zip_high4(q[0], q[1])
+    let d = zip_high4(q[2], q[3])
+    [zip_low8(a, b), zip_high8(a, b), zip_low8(c, d), zip_high8(c, d)]
+}
+
+/// 16 rows of 4 bytes, four to a vector, to 4 columns.
+@inline(always)
+priv fn columns4(q: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] { turn_fours([by_column(q[0]), by_column(q[1]), by_column(q[2]), by_column(q[3])]) }
+
+/// And back.
+@inline(always)
+priv fn rows4(c: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
+    let q = turn_fours(c)
+    [by_column(q[0]), by_column(q[1]), by_column(q[2]), by_column(q[3])]
+}
+
+/// Turn a square of 16 x 16 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn turn16(mut m: [simd<u8, 16>; 16]) {
+    for k in 0..4u64 {
+        let t = m
+        for i in 0..8u64 {
+            m[i * 2] = zip_low(t[i], t[i + 8])
+            m[i * 2 + 1] = zip_high(t[i], t[i + 8])
+        }
+    }
+}
+
+/// Turn two squares of 8 x 8 bytes that lie side by side.
+@inline(always)
+@overflow(wrap)
+priv fn turn8(mut m: [simd<u8, 16>; 8]) {
+    let t = m
+    for k in 0..4u64 {
+        t[k * 2] = even1(m[k * 2], m[k * 2 + 1])
+        t[k * 2 + 1] = odd1(m[k * 2], m[k * 2 + 1])
+    }
+    let s = t
+    for k in 0..4u64 {
+        let i = (k & 1) + (k & 2) * 2
+        s[i] = even2(t[i], t[i + 2])
+        s[i + 2] = odd2(t[i], t[i + 2])
+    }
+    for k in 0..4u64 {
+        m[k] = even4(s[k], s[k + 4])
+        m[k + 4] = odd4(s[k], s[k + 4])
+    }
+}
