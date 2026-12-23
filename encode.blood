@@ -665,7 +665,8 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     if colours.len() > 0 {
         for predict in 0..2u32 { ways.push(Way { green: NEVER, predict, mode: 0, indexed: true, small, last: false }) }
     }
-    for green in 0..3u32 {
+    // With so few colours only unusual pictures do better without the palette.
+    for green in 0..(if colours.len() > 0 { 1u32 } else { 3 }) {
         if green != AFTER { ways.push(Way { green, predict: 0, mode: 0, indexed: false, small, last: false }) }
         ways.push(Way { green, predict: 1, mode: 0, indexed: false, small, last: false })
         ways.push(Way { green, predict: 1, mode: one_mode(logs, held.view_of(), w, h, green), indexed: false, small, last: false })
@@ -674,16 +675,24 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     let best = ways[0]
     let least: u64 = 1 << 62
     let quick = effort_of(0)
-    // A band from the middle tells enough about larger ones.
+    quick.calm = effort.calm
+    quick.rows = 2
+    // Three bands tell enough about larger ones.
     let side: u64 = 1 << TILE_BITS
-    let tall = (TRIAL / w + side) / side * side
-    let rows = if tall < h { tall } else { h }
-    let top = (h - rows) / 2
+    let tall = (TRIAL / 3 / w + side) / side * side
+    let bands: u64 = if tall * 4 <= h { 3 } else { 1 }
+    let rows = if bands == 3 { tall } else { h }
     for way in ways {
         let wide = if way.indexed { across } else { w }
         let from = if way.indexed { places.view_of() } else { held.view_of() }
-        let band = from[top * wide * 4..(top + rows) * wide * 4 + PAD].to_vec()
-        let size = attempt(start.view_of(), move band, wide, rows, if way.indexed { colours } else { none.view_of() }, logs, quick, way).len()
+        let band: Vec<u8> = Vec.filled(rows * bands * wide * 4 + PAD, 0u8)
+        let to = band.view_of_mut()
+        let size_of_band = rows * wide * 4
+        for k in 0..bands {
+            let top = (h - rows) * (k * 2 + 1) / (bands * 2) * wide * 4
+            for i in 0..size_of_band { to[k * size_of_band + i] = from[top + i] }
+        }
+        let size = attempt(start.view_of(), move band, wide, rows * bands, if way.indexed { colours } else { none.view_of() }, logs, quick, way).len()
         if size < least { least = size; best = way }
     }
     best.last = true
