@@ -24,6 +24,8 @@ priv struct Effort {
     hard: bool
     /// Extra splits of the whole picture, each priced by the one before.
     again: u64
+    /// Do the first split of flat pictures quickly.
+    brisk: bool
     /// A tile counts as a photo when fewer than 1 in `calm` pixels repeat a neighbour.
     calm: u32
     /// Judge predictors by every `rows`th row.
@@ -41,9 +43,9 @@ priv struct Effort {
 
 /// 0 is the quickest, 1 the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
-    if level == 0 { return Effort { first: 1, depth: 2, good: 32, hard: false, again: 0, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
-    if level == 1 { return Effort { first: 3, depth: 8, good: 32, hard: false, again: 1, calm: 4, rows: 2, groups: 20, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
-    Effort { first: 3, depth: 32, good: 32, hard: false, again: 2, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 1, small: 524288, square: 4 }
+    if level == 0 { return Effort { first: 1, depth: 2, good: 32, hard: false, again: 0, brisk: false, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
+    if level == 1 { return Effort { first: 3, depth: 8, good: 32, hard: false, again: 1, brisk: true, calm: 4, rows: 2, groups: 20, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
+    Effort { first: 3, depth: 32, good: 32, hard: false, again: 2, brisk: false, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 1, small: 524288, square: 4 }
 }
 
 @derive(Copy)
@@ -1326,16 +1328,25 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     provide { Alone } { encode_over(mut held.view_of_mut(), w, h, exact, level) }
 }
 
+/// Effort 1 with a careful first split, to compare effort 2 with.
+@overflow(wrap)
+priv fn careful(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8> {
+    let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
+    held.push_bytes(rgba)
+    for _ in 0..PAD { held.push(0u8) }
+    provide { Alone } { encode_at(mut held.view_of_mut(), w, h, exact, 1, false) }
+}
+
 /// The same file made by up to `most` threads.
 priv fn encode_on(rgba: [u8], w: u64, h: u64, exact: bool, level: u32, most: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
     held.push_bytes(rgba)
     for _ in 0..PAD { held.push(0u8) }
-    if level < 2 { return provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level) } }
+    if level < 2 { return provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level, true) } }
     // As in `encode_over`, but both at once.
     let (quick, thorough) = scope {
-        let task = fork { encode(rgba, w, h, exact, 1) }
-        let all = provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level) }
+        let task = fork { careful(rgba, w, h, exact) }
+        let all = provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level, false) }
         (std.tasks.Task.join_ok(move task), move all)
     }
     if quick.len() < thorough.len() { quick } else { thorough }
@@ -1344,18 +1355,19 @@ priv fn encode_on(rgba: [u8], w: u64, h: u64, exact: bool, level: u32, most: u64
 /// `encode` for pixels that aren't needed afterwards: it works in `held`, which has `PAD` spare bytes.
 @overflow(wrap)
 priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> needs { Hands } {
-    if level < 2 { return encode_at(mut held, w, h, exact, level) }
+    if level < 2 { return encode_at(mut held, w, h, exact, level, true) }
     // Searching harder doesn't always find more. What effort 1 finds is cheap to compare with.
     let again = held.to_vec()
-    let quick = encode_at(mut again.view_of_mut(), w, h, exact, 1)
-    let thorough = encode_at(mut held, w, h, exact, level)
+    let quick = encode_at(mut again.view_of_mut(), w, h, exact, 1, false)
+    let thorough = encode_at(mut held, w, h, exact, level, false)
     if quick.len() < thorough.len() { quick } else { thorough }
 }
 
 @overflow(wrap)
-priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> needs { Hands } {
+priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32, brisk: bool) -> Vec<u8> needs { Hands } {
     let n = w * h
     let effort = effort_of(level)
+    effort.brisk = brisk && effort.brisk
     let opaque = to_bgra(mut held[0..n * 4], exact)
     let made = logs_new()
     let logs = made.table.view_of()

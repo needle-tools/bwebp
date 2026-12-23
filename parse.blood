@@ -374,6 +374,88 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
     made
 }
 
+/// What single pixels cost on average.
+@overflow(wrap)
+priv fn usual_price(counts: [u32], prices: [u32]) -> u32 {
+    let sum: u64 = 0
+    let count: u64 = 0
+    for i in 0..TABLE {
+        if i >= DIST && i < GREEN || i >= LENGTH && i < CACHE { continue }
+        sum += counts[i].to_u64() * prices[i].to_u64()
+        if i >= GREEN { count += counts[i].to_u64() }
+    }
+    if count == 0 { 256 } else { (sum / count).to_u32() }
+}
+
+/// What a copy of `m` pixels saves over single pixels of `usual` cost each.
+@inline(always)
+@overflow(wrap)
+priv fn gain(m: u64, start: u32, usual: u32, lengths: [u32]) -> i32 {
+    if m == 0 { return 0 }
+    // Only what is long costs more bits per doubling.
+    let long = if m < 260 { lengths[m] } else { lengths[259] + 512 }
+    (usual * m.to_u32()).to_i32() - (start + long).to_i32()
+}
+
+/// A quick split of the same pixels that takes the copy that saves most everywhere, good enough to plan the
+/// groups for a careful one by. A single pixel costs about `usual`.
+@inline(always)
+@overflow(wrap)
+priv fn greedy_block(px: [u8], from: u64, to: u64, wide: u64, above: [u16], left: [u16], far: [u16], code: [u32], singles: [u64], blank: u64, prices: [u32], lengths: [u32], usual: u32, mut out: [u64]) -> u64 {
+    let n = to - from
+    let made: u64 = 0
+    let i: u64 = 0
+    let row = prices[DIST]
+    let next = prices[DIST + 1]
+    // What the best copy from here saves, its length and its distance.
+    let ready = false
+    let best: i32 = 0
+    let long: u64 = 0
+    let place: u64 = 0
+    while i < n {
+        if !ready {
+            let (v, m, d) = best_copy(i, n, above, left, far, code, prices, lengths, row, next, usual)
+            best = v
+            long = m
+            place = d
+        }
+        ready = false
+        if best > 0 && i + 1 < n {
+            // Starting a pixel later may save more.
+            let (other, m, d) = best_copy(i + 1, n, above, left, far, code, prices, lengths, row, next, usual)
+            if other > best { best = other; long = m; place = d; ready = true }
+        }
+        if best <= 0 || ready {
+            out[made] = if wide == 0 { blank | (px[from + i].to_u64() << 8) } else { singles[i] }
+            i += 1
+        } else {
+            out[made] = COPY | (long << 32) | place
+            i += long
+        }
+        made += 1
+    }
+    made
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn best_copy(i: u64, n: u64, above: [u16], left: [u16], far: [u16], code: [u32], prices: [u32], lengths: [u32], row: u32, next: u32, usual: u32) -> (i32, u64, u64) {
+    let a = above[i].to_u64()
+    let b = left[i].to_u64()
+    let c = far[i].to_u64()
+    let best = gain(a, row, usual, lengths)
+    let long = a
+    let place: u64 = 1
+    let v = gain(b, next, usual, lengths)
+    if v > best { best = v; long = b; place = 2 }
+    if c > long {
+        let d = prefix(code[i].to_u64())
+        let v = gain(c, prices[DIST + d.symbol] + (d.bits * 256).to_u32(), usual, lengths)
+        if v > best { best = v; long = c; place = code[i].to_u64() }
+    }
+    (best, if long > n - i { n - i } else { long }, place)
+}
+
 /// Split a picture that is mostly copies as cheaply as possible. The first split goes by `price`,
 /// `again` further ones by the codes the last one led to. With `indexed` only green tells pixels apart.
 @overflow(wrap)
@@ -432,6 +514,7 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
     // out: a few places all over, or in the first
     // stretch if there are too many to keep.
     let guess = [0u32; 2112]
+    let usual: u32 = 0
     for i in 0..TABLE { guess[i] = price[i] }
     let from: u64 = 0
     // How far everything is found.
@@ -461,10 +544,12 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
             }
             prices(logs, counts, mut guess)
             lengths = length_prices(guess, 1)
+            usual = usual_price(counts, guess)
         }
         let at = if again > 0 { from } else { 0u64 }
         let end = at + to - from
-        made += cheapest_block(px, w, from, to, wide, above[at..end], left[at..end], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost, mut choice, mut tokens[made..n + 8])
+        if effort.brisk && again > 0 { made += greedy_block(px, from, to, wide, above[at..end], left[at..end], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), usual, mut tokens[made..n + 8]) }
+        else { made += cheapest_block(px, w, from, to, wide, above[at..end], left[at..end], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost, mut choice, mut tokens[made..n + 8]) }
         from = to
     }
     for _ in 0..again {
