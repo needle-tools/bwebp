@@ -1,244 +1,15 @@
 # 🩸 bwebp
 
-**A WebP encoder and decoder written from scratch in [Blood](https://github.com/anomalyco/blood).** Lossless, lossy, alpha and animation, as a command-line tool, with the encoder also as 460 KB of WebAssembly with no imports.
+**A WebP encoder and decoder written from scratch in [Blood](https://github.com/anomalyco/blood).** Lossless, lossy, alpha and animation, for the command line and the browser.
 
-Against libwebp 1.6.0, both native, both on one thread, both at their default effort:
-
-| | Time | File size |
-| --- | --- | --- |
-| **Lossless**, 2,847 pictures | **10.8× faster** | **0.7% smaller** |
-| **Lossy**, 275 pictures | **4.7× faster** | **7.7% smaller** at the same visual quality |
-
-In a hurry? The fastest lossless setting is **about twice as fast as any other WebP encoder we could find**, in C, Rust, Go, C# or Blood, and its files are smaller than those of the two that come close.
-
-Yes, we rewrote a 15-year-old C library in a language that is at version 0.0.19. It went better than it had any right to.
-
-## Lossless
+At its default setting, bwebp makes lossless files as small as libwebp's in less than a tenth of the time. At its fastest, no other WebP encoder we could find keeps up.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/frontier-dark.svg">
-  <img src="docs/frontier-light.svg" alt="Lossless speed against file size for every setting of bwebp, Blood’s image package and libwebp. bwebp’s four settings are the lowest and furthest right, except for libwebp’s slowest setting, which makes files about 2% smaller.">
+  <img src="docs/frontier-light.svg" alt="Lossless speed against file size for the settings of bwebp, Blood’s image package and libwebp. bwebp’s settings are faster than libwebp’s at similar or smaller sizes.">
 </picture>
 
-Further right is faster, further down is smaller. These are 693 pictures picked at random from everything below. [With ranges](docs/frontier-ranges-light.svg), [by kind of picture](docs/frontier-kinds-light.svg), and how much [speed](docs/spread-speed-light.svg) and [size](docs/spread-size-light.svg) vary from picture to picture.
-
-The full set starts with the [QOI benchmark suite](https://qoiformat.org/benchmark/): 2,848 PNGs of photos, icons, textures, game screenshots and web pages, 1.3 gigapixels in total. One web page is taller than WebP allows, so 2,847 count. Every bwebp file was decoded with libwebp and compared with the original, and all of them match.
-
-| | Processor time | Total size |
-| --- | --- | --- |
-| **bwebp, effort 0.5** | **27 s** | 104.9% |
-| libwebp `-m 0 -q 0`, its fastest | 51 s | 119.2% |
-| **bwebp, effort 1** (default) | **62 s** | **99.3%** |
-| **bwebp, effort 2** | **194 s** | **98.5%** |
-| libwebp `-m 4 -q 75` (default) | 675 s | 100% |
-
-Effort 0 is much faster still and [has its own race](#against-every-other-encoder). At the default effort, bwebp was faster on 2,843 of the 2,847. libwebp's slowest setting, `-m 6 -q 100`, only ran on every 20th picture: 650 s for 143 pictures. Effort 2 took 9 s for the same ones, with files 2.6% larger.
-
-It depends a lot on the picture. This is effort 1 against libwebp's default:
-
-| Pictures | | Time | Size |
-| --- | --- | --- | --- |
-| Photos, Tecnick | 100 | **17.8× faster** | **−1.4%** |
-| Web pages | 13 | **16.9× faster** | **−3.0%** |
-| Cut-out photos with alpha | 187 | **14.7× faster** | +1.7% |
-| Plant textures | 60 | **14.0× faster** | +1.4% |
-| Photos, Kodak | 24 | **12.8× faster** | +0.1% |
-| Photos, Wikipedia | 49 | **12.7× faster** | **−1.1%** |
-| Icons, 512 px | 213 | **10.3× faster** | +3.8% |
-| Photo textures | 20 | **8.6× faster** | +1.8% |
-| Game screenshots | 618 | **7.9× faster** | **−2.6%** |
-| Icons, 64 px | 213 | **7.4× faster** | +1.9% |
-| Game textures, three packs | 1,350 | **7.3× faster** | **−0.9%** |
-
-### On pictures from elsewhere
-
-bwebp was tuned on pictures from that suite, so of course it does well there. These 876 in 14 other sets came later. The first race on them found real problems, which the last round of work fixed, so they aren't completely fresh anymore either. `bench/heldout.py` lists the sources. Effort 1 against libwebp's default again:
-
-| Pictures | | Time | Size | Quicker on | Over 10% larger |
-| --- | --- | --- | --- | --- | --- |
-| Large photos | 14 | **20× faster** | **−3.1%** | 14 | 0 |
-| Photos, CLIC | 41 | **17× faster** | **−0.8%** | 41 | 0 |
-| Large grey photos | 15 | **12× faster** | **−0.8%** | 15 | 0 |
-| Comic pages | 3 | **11× faster** | +0.8% | 3 | 0 |
-| Maps | 5 | **10× faster** | +1.0% | 5 | 0 |
-| Grey relief maps | 5 | **9× faster** | **−0.7%** | 5 | 0 |
-| App screenshots | 88 | **8× faster** | **−1.4%** | 88 | 2 |
-| Science | 50 | **8× faster** | **−0.3%** | 50 | 7 |
-| PngSuite | 149 | **5.8× faster** | **−4.6%** | 149 | 8 |
-| Charts | 75 | **4.4× faster** | **−0.7%** | 69 | 12 |
-| Pixel art, 32 px | 201 | **3.6× faster** | **−0.7%** | 201 | 2 |
-| Emoji, 72 px | 96 | **2.3× faster** | +1.5% | 93 | 0 |
-| Scanned text | 38 | **1.9× faster** | **−3.3%** | 38 | 0 |
-| Emoji, 618 px | 96 | **1.5× faster** | **−0.8%** | 95 | 2 |
-| **All** | **876** | **13× faster** | **−1.9%** | **866** | **33** |
-
-The total time is mostly about the large pictures.
-
-### Against every other encoder
-
-libwebp isn't the only WebP encoder, so we looked for all the others that don't just wrap it: Blood's own `image` package, four in Rust, four in Go and one in C#. Every one of them made correct files.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/everyone-dark.svg">
-  <img src="docs/everyone-light.svg" alt="Lossless speed against file size for eleven encoders. bwebp’s fastest setting is the furthest right, followed by image-webp and Blood’s image package, both with larger files. All others take at least six times as long as it does.">
-</picture>
-
-Three of them are in a class of their own for speed. Here they are on all 3,723 pictures, the suite and the ones from elsewhere, with sizes against libwebp's default:
-
-| At their fastest | Processor time | Total size | Files over twice as large |
-| --- | --- | --- | --- |
-| **bwebp, effort 0** | **11 s** | **110.6%** | **39** |
-| [`image-webp`](https://github.com/image-rs/image-webp) (Rust) | 21 s | 128.3% | 1,201 |
-| Blood's `image` package | 24 s | 117.6% | 218 |
-| libwebp `-m 0 -q 0` | 119 s | 119.4% | 493 |
-
-Effort 0 was faster and smaller than Blood's package on 3,135 of them, and than `image-webp` on 3,027.
-
-It's lossless only: at effort 0, lossy pictures get what they always got. And speed isn't everything these packages are for. Blood's comes with the language, reads and writes many more formats, and has a single quick method. Compared at everyone's default instead, that shows ([how often](docs/misses-light.svg)):
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/kinds-dark.svg">
-  <img src="docs/kinds-light.svg" alt="Lossless file size by kind of picture against libwebp’s default. bwebp is between 95 and 104 percent everywhere, Blood’s image package between 109 for color photos and 184 for icons.">
-</picture>
-
-And sometimes it shows a lot. Before looking for repeats, Blood's package samples 2,048 places and gives up if it finds too few. So we tiled one photo 3 × 3 and made it a little larger each time. At 285 pixels wide, its file is 134 KB, at 288 it's 16 KB, and at 291 it's 139 KB:
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/tiles-dark.svg">
-  <img src="docs/tiles-light.svg" alt="File size of the same tiled photo at 137 sizes. bwebp grows smoothly from 8 to 62 KB. Blood’s image package jumps between bwebp’s size and up to 8.6 times as much.">
-</picture>
-
-We made that picture to show this. With the check switched off, the jumps are gone, but its worst real pictures stay just as large, so those have another reason.
-
-## Lossy
-
-Smaller files are easy if nobody looks at them, so sizes are compared at the same [SSIMULACRA 2](https://github.com/cloudinary/ssimulacra2) score. The 275 pictures are the suite's photos and photo textures, every eighth game screenshot and the web pages up to 4,000 pixels tall, each at four qualities.
-
-| bwebp | Size against `cwebp -m 4` (default) | Size against `cwebp -m 6` (slowest) |
-| --- | --- | --- |
-| effort 0 | **−3.0%** | +1.1% |
-| **effort 1** (default) | **−7.7%** | **−3.7%** |
-| effort 2 | **−8.4%** | **−4.5%** |
-
-| At quality 75 | Processor time |
-| --- | --- |
-| **bwebp, effort 0** | **3.4 s** |
-| **bwebp, effort 1** | **5.1 s** |
-| libwebp `-m 0` | 6.7 s |
-| **bwebp, effort 2** | **7.8 s** |
-| libwebp `-m 4` | 24.1 s |
-| libwebp `-m 6` | 46.2 s |
-
-Two things to know. We tuned bwebp for SSIMULACRA 2, using 26 pictures from the same suite, and libwebp wasn't tuned for it. By PSNR, the older and blunter measure, those 26 came out about 1% smaller, not 8%, when we last measured it on an earlier version. And the same quality number doesn't mean the same quality in both encoders.
-
-## Animation
-
-Frames store only what changed, losslessly or not. libwebp's `WebPAnimEncoder` is the opponent, at method 4 and quality 75. The set is small: 12 GIFs from Wikimedia Commons, up to 60 frames each, and 14 recordings we made by scrolling through the suite's web pages.
-
-| Effort 1 | Time | Size |
-| --- | --- | --- |
-| GIFs, lossless | **2.2× faster** | **−1.4%** |
-| GIFs, lossy | **3.6× faster** | **−8.4%** |
-| Scrolling, lossless | **9.8× faster** | **−8.3%** |
-| Scrolling, lossy | **3.7× faster** | **−6.4%** |
-
-## In the browser
-
-Here the opponent is libwebp's WebAssembly build with SIMD, from `@jsquash/webp`, on every 20th picture of the suite.
-
-| 143 pictures | WebKit | Chrome | Size |
-| --- | --- | --- | --- |
-| **bwebp, lossless, effort 1** | **2.5 s** | **2.5 s** | 40.9 MB |
-| libwebp, lossless, method 4 | 24.6 s | 25.9 s | 40.5 MB |
-| **bwebp, lossy, quality 75** | **1.4 s** | **1.3 s** | 3.7 MB |
-| libwebp, lossy, quality 75 | 5.9 s | 5.9 s | 4.1 MB |
-
-Sizes are from WebKit; Chrome's are within 2%. For lossless, bwebp was faster on all 143 pictures in both.
-
-## With more threads
-
-`--threads` splits all but small pictures, and the frames of any animation. Files are the same with any number of threads. This is waiting time, on a busy 12-core Mac, with libwebp's own threading on. It hardly helps libwebp here.
-
-| | bwebp, 1 thread | bwebp, 4 threads | libwebp `-mt` |
-| --- | --- | --- | --- |
-| Lossless, effort 0.5 against `-m 0` | 142 ms | **94 ms** | 401 ms |
-| Lossless, effort 1 against `-m 4` | 216 ms | **131 ms** | 4,954 ms |
-| Lossy, effort 0 against `-m 0` | 8.9 ms | **3.7 ms** | 19.3 ms |
-| Lossy, effort 1 against `-m 4` | 13.9 ms | **4.9 ms** | 68.2 ms |
-| Lossy, effort 2 against `-m 6` | 21.9 ms | **7.1 ms** | 137.8 ms |
-| 12 lossless GIFs, effort 1 against method 4 | 1.68 s | **0.47 s** | 3.68 s |
-
-Lossless pictures at effort 0 always stay on one thread. Lossless times are for one large photo, on average over 14 of up to 39 megapixels, and lossy ones for one picture over 35.
-
-## Where libwebp still wins
-
-- **A few small pictures.** On the pictures from elsewhere, libwebp was quicker on 10 of 876, all charts and emoji and all by less than half a millisecond.
-- **Small pictures at effort 2.** It makes smaller files, but there it takes 2 to 4 times as long as libwebp's default. libwebp's own slowest setting takes 18 to 37 times as long as effort 2 there, for files 1 to 2% smaller. In the suite, libwebp's default was quicker for 1,300 of the 2,847, most of them small.
-- **Lossless size on icons, cut-outs and some textures.** 1.5 to 4% smaller than effort 1. Over the whole suite, it makes the smaller file for 1,305 pictures and bwebp for 1,529.
-- **Pictures made to be hard.** `test/adversarial.py` holds 75 checks on dither, checkerboards, gradients and patterns that a search bred to embarrass us. 27 still fail, all on size. Effort 0 has the worst of them: two files are 11 and 19 times as large as those of libwebp's fastest setting.
-- **Some lossless GIFs.** It made the smaller file for 8 of the 12, though bwebp's are smaller in total.
-- **Age.** libwebp has been through more than a decade of other people's pictures. bwebp hasn't.
-
-## How we got here
-
-An AI agent (Claude Opus 5.6 in Claude Code) wrote all of bwebp in about 22 hours, breaks included, and 2.2 million tokens, while a person kept asking annoying questions. The questions turned out to matter most, so here's the whole ride, including the parts where we were wrong.
-
-We went back, rebuilt 40 versions from the git history and raced them on the same pictures.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/lossless-dark.svg">
-  <img src="docs/lossless-light.svg" alt="Speed and file size of the lossless encoder over tokens written. Speed goes from 7 to 12 times libwebp's, falls to about 3.5 while files shrink from 109% to 100% of libwebp's size, then climbs back to between 10 and 11 times.">
-</picture>
-
-**1. The first version was amazing. On 14 pictures.** After 37 minutes it was "finished". An hour later it had a README full of numbers from the same 14 pictures. This is how both hold up on 143 pictures from a public suite:
-
-| What we said | Pictures | Speed | Size | On the public suite |
-| --- | --- | --- | --- | --- |
-| "Finished" | 14 | 6× faster | 1% larger | 7.4× faster, **6.4% larger** |
-| First README | 14 | 7× faster | 2% smaller | **3.9× faster, 1.8% larger** |
-
-Nothing in there was made up. The pictures were just the ones we happened to have, mostly large screenshots, and we had tuned for exactly those. We had also raced a libwebp build without SIMD.
-
-**2. More pictures, less glory.** "14 pictures is way too few" and "isn't that unfair?" led to the 2,848 pictures of the QOI suite and a native libwebp with all its SIMD. Every kind of picture we added found something we were bad at: icons, cut-outs, game textures, GIFs. Fixing file sizes cost most of the early speed.
-
-**3. The wall.** Several rounds of polishing followed. The lossless encoder went from 3.2× to 3.5×, the lossy one from 1.6× to 1.7×, and the lossy decoder was still slower than libwebp. The agent's verdict: no single big win left.
-
-**4. "Make it 5× faster."** So the first agent handed one part each to four fresh ones, with that goal, while noting that it was a stretch. They threw out data layouts that it had only been tuning, and most of the speed in this README is from those two and a half hours. Nothing got 5× faster on one core. But the encoders got about 3× faster, the lossless decoder 2×, and the lossy decoder finally passed libwebp.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/others-dark.svg">
-  <img src="docs/others-light.svg" alt="Speed of the lossy encoder and both decoders over tokens written. All three hardly move at first and then climb: the lossy encoder from 1.7 to about 5 times libwebp's speed, the lossless decoder from 1.1 to 2.3, the lossy decoder from 0.8 to 1.2.">
-</picture>
-
-**5. Check their work, too.** Merging what the agents made broke the lossy decoder, and the full benchmark showed that our most thorough setting had stopped making smaller files than the default. The tests and the suite caught both.
-
-**6. Send someone who wants you to fail.** Everything looked great, so a fresh agent got one job: prove it isn't. It fetched 876 pictures from places we had never used and wrote a search that breeds nasty ones. Speed held up. "About as small or smaller" didn't:
-
-| On the 876 | Before | After |
-| --- | --- | --- |
-| More than 10% larger than libwebp | 155 | **32** |
-| Large grey photos | 38% larger | **0.8% smaller** |
-| Emoji, 72 px | 11% larger | **1.5% larger** |
-| Quicker than libwebp | **854** | 804 |
-
-It also found lossy animations with wrong transparency, in 41 of 400 random films. libwebp gets 133 of them wrong. Now bwebp gets none wrong. A second fresh agent fixed all this and was also told to make everything 5× faster. It didn't. The suite even got about 4% slower, which is what the fixes cost.
-
-**7. "Where do we still lose?"** Small, flat pictures and GIFs, mostly because of the fixes before. This time nobody asked for a miracle, just for those two. For a 32×32 tile, a third of the time went into clearing a megabyte of memory it never used. And flat pictures were searched carefully twice, although the first search only prepares the second. On the 876, bwebp went from being quicker on 804 to 866, and GIFs got back most of what they had lost.
-
-**8. The one in the box.** "Have you ever compared to Blood's own WebP library?" We hadn't. It was 2.5 times as fast as our fastest setting, and it comes with the language, so who would need ours? Another fresh agent got its source code, a race against it and the goal to be twice as fast. It wrote a new way to encode that decides everything from a few rows and then reads and writes every pixel once. That is effort 0 now, and the old one is 0.5. Only then did we look for every other encoder there is, and found one in Rust that's just as fast as Blood's. We should have started there.
-
-What we'd tell anyone doing this:
-
-- **Find more test data.** Then find more. Benchmarks other people built over years are full of things you didn't think of.
-- **Don't trust the agent.** It says "finished" when its own tests pass. Ask what it compared with, on what, and whether that's fair. Ours raced a libwebp without SIMD until someone asked.
-- **Don't trust your first test data either.** You picked it, so it has your blind spots, and the agent tunes for exactly that.
-- **Let an agent look for data that breaks it.** One that wants to prove the first one wrong, not one that wants to be done.
-- **Look for all the competition, not just the famous one.** We raced only libwebp for most of a day while two much faster encoders were a search away.
-- **Measure what you give up.** Being 12× faster was easy while the files were 10% larger.
-- **When it's stuck, start fresh and ask for too much.** Four new agents with a silly goal got further than more polishing. They also wrote more tokens than everything before them, so it wasn't free.
-- **Then ask where it loses.** A list of the losing cases gives an agent more to work with than a goal does.
-
-The numbers are in [`docs/history.tsv`](docs/history.tsv), from every 20th picture of the suite for lossless files and decoding, and every 8th of the 275 lossy ones. Each is against libwebp in the same run, on one thread at default settings. Tokens are what the agents wrote. They also read about 290 million, nearly all of it the same context again from a cache.
+Yes, we rewrote a 15-year-old C library in a language that is at version 0.0.19. It went better than it had any right to.
 
 ## Try it
 
@@ -246,16 +17,26 @@ You need Blood 0.0.19 and, for WebAssembly, `wasm-ld`.
 
 ```sh
 ./build.sh   # dist/bwebp, dist/bwebp.wasm and dist/bwebp.js
-dist/bwebp [--quality=0..100] [--effort=0|0.5|1|2] [--threads=COUNT] [--blend] [--frames=COUNT] [--ms=TIME] WIDTH HEIGHT IN.rgba OUT.webp
+dist/bwebp [OPTIONS] WIDTH HEIGHT IN.rgba OUT.webp
+dist/bwebp decode IN.webp OUT.rgba
 ```
 
 `IN.rgba` holds plain RGBA bytes, one frame after the other.
 
-- `--quality`: makes the file lossy. Without it, every pixel survives.
-- `--effort`: 0 is the quickest, 1 the default, 2 makes the smallest files. 0.5 is for lossless pictures and does the same as 0 for lossy ones.
-- `--threads`: for large pictures and the frames of an animation, 1 by default. The file is the same.
-- `--frames` and `--ms`: how many frames there are and how long each is shown.
-- `--blend`: lossless pictures lose the hidden color of fully transparent pixels, which makes them smaller.
+| Option | |
+| --- | --- |
+| `--quality=80` | From 0 to 100. Makes the file lossy. Without it, every pixel survives. |
+| `--effort=1` | Speed against file size, see below. |
+| `--threads=4` | For large pictures and animations. The file is the same with any number of threads. |
+| `--frames=20 --ms=100` | How many frames there are, and how many milliseconds each is shown. |
+| `--blend` | Drops the hidden color of fully transparent pixels, for smaller lossless files. |
+
+| `--effort` | Good for |
+| --- | --- |
+| `0`, fastest | Screenshots, previews, caches: anything someone is waiting for |
+| `0.5`, fast | Lossless files that are a bit smaller, still very quickly. The same as `0` for lossy ones |
+| `1`, default | Everything else |
+| `2`, smallest | Files that are encoded once and downloaded often |
 
 In JavaScript:
 
@@ -266,6 +47,7 @@ const bwebp = await load(); // fetches bwebp.wasm next to it
 const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
 
 const lossless = bwebp.encode(data, width, height);
+const quick = bwebp.encode(data, width, height, { effort: 0 });
 const lossy = bwebp.encode(data, width, height, { quality: 80 });
 
 const film = bwebp.animate(width, height, { quality: 80 });
@@ -274,54 +56,306 @@ film.add(nextFrame, 100);
 const animated = film.finish();
 ```
 
-All three are complete `.webp` files as `Uint8Array`. WebAssembly memory never shrinks, so if you encode rarely, drop the encoder afterwards and load it again next time.
+Each result is a complete `.webp` file as a `Uint8Array`. The WebAssembly module has no imports. Its memory never shrinks, so if you encode rarely, drop the encoder afterwards and load it again next time.
 
-## Tests
+## How it works
+
+**Fastest lossless.** A few rows decide between a palette and one predictor for the whole picture. After that, every pixel is read and written once.
+
+**Other lossless settings.** Up to 256 colors become a palette. Otherwise bwebp skips the search for copies in tiles that behave like photos, picks predictors with SIMD, and records every possible copy once, so it can compare combinations without searching again. Tiles that code well together share Huffman codes.
+
+**Lossy.** Ten predictors for a 4×4 block are estimated together, one per SIMD lane, and the best few are tried for real. Busy areas get coarser steps than flat ones, because errors are harder to see there.
+
+**Animation.** Each frame is cut to the rectangle that changed. Inside it, unchanged pixels are left alone or stored again, whichever is smaller.
+
+**Decoding.** Lossless, lossy, alpha and animated files, with the same pixels as libwebp.
+
+## How we got here
+
+An AI agent (Claude Opus 5.6 in Claude Code) wrote bwebp in less than a day, while a person kept asking annoying questions. The questions mattered most. We later rebuilt old versions from the git history and raced them on the same pictures, so here is what really happened, including the parts where we were wrong.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/lossless-dark.svg">
+  <img src="docs/lossless-light.svg" alt="Speed and file size of the lossless encoder over tokens written. Speed starts high, falls while files shrink to libwebp’s size, then climbs back.">
+</picture>
+
+**1. The first version was amazing, on our own pictures.** It was tuned and tested on the same handful of screenshots, against a libwebp build without SIMD. On a public benchmark, the claims fell apart:
+
+| Tested on | Claimed speed | Claimed size | Speed on the public suite | Size on the public suite |
+| --- | --- | --- | --- | --- |
+| "Finished", 14 pictures | 6× libwebp | +1% | 7.4× | **+6.4%** |
+| First README, 14 pictures | 7× libwebp | −2% | **3.9×** | **+1.8%** |
+
+**2. More pictures, less glory.** Then came the [QOI benchmark suite](https://qoiformat.org/benchmark/) and a native libwebp with all its SIMD. Every new kind of picture exposed a weakness, and fixing file sizes cost most of the early speed.
+
+**3. The wall.** Several rounds of polishing brought almost nothing. The agent's verdict: no big win left.
+
+**4. "Make it 5× faster."** Four fresh agents got one part each and that goal. They replaced data layouts the first agent had only been tuning. Nobody reached 5×, but most of today's speed comes from this step.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/others-dark.svg">
+  <img src="docs/others-light.svg" alt="Speed of the lossy encoder and both decoders over tokens written. All three hardly move at first and then climb.">
+</picture>
+
+**5. Someone who wants you to fail.** Another fresh agent had to prove that bwebp isn't good. It collected pictures from places we had never used and bred patterns that broke our assumptions. It found bloated grey photos and emoji, and animations with wrong transparency. Fixing those made bwebp a little slower, and better.
+
+**6. "Where do we still lose?"** A list of the losing cases led straight to the causes: small pictures paid for memory they never used, and flat ones were searched twice.
+
+**7. The one in the box.** "Have you ever compared to Blood's own WebP library?" We hadn't, and it was much faster than us. A fresh agent studied it and wrote what is now the fastest setting. Only then did we look for every other encoder. We should have started there.
+
+What we'd tell anyone doing this:
+
+- **Find more test data.** Then find more. Benchmarks other people built over years are full of things you didn't think of.
+- **Don't trust the agent.** It says "finished" when its own tests pass. Ask what it compared with, on what, and whether that's fair.
+- **Don't trust your first test data either.** You picked it, so it has your blind spots.
+- **Let an agent look for data that breaks it.** One that wants to prove the first one wrong.
+- **Look for all the competition,** not just the famous one.
+- **When it's stuck, start fresh and ask for too much.**
+- **Then ask where it loses.** A list of losing cases is easier to work on than a goal.
+
+[`docs/history.tsv`](docs/history.tsv) has the numbers behind the diagrams.
+
+## Benchmarks
+
+Times are processor time on one thread of an M2 Max unless a table says otherwise. Every lossless file was decoded and compared with the original.
+
+| Pictures | |
+| --- | --- |
+| Public suite | 2,847 from the [QOI benchmark](https://qoiformat.org/benchmark/). bwebp was tuned on part of it |
+| From elsewhere | 876 in 14 sets, listed in [`bench/heldout.py`](bench/heldout.py). Collected later to find weaknesses, which were then fixed |
+| Animations | 12 GIFs from Wikimedia Commons and 14 recordings of scrolling web pages |
+
+### Lossless, by encoder
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/everyone-dark.svg">
+  <img src="docs/everyone-light.svg" alt="Lossless speed against file size for eleven encoders. bwebp’s fastest setting is the fastest of all.">
+</picture>
+
+All 3,723 pictures, each encoder at its fastest setting:
+
+| Encoder | Time | Total size against libwebp's default | Files over twice as large as with libwebp's default |
+| --- | --- | --- | --- |
+| **bwebp, fastest** | **11 s** | **111%** | **1%** |
+| [`image-webp`](https://github.com/image-rs/image-webp) (Rust) | 21 s | 128% | 32% |
+| Blood's `image` package | 24 s | 118% | 6% |
+| libwebp `-m 0 -q 0` | 119 s | 119% | 13% |
+
+<details>
+<summary>All eleven encoders at their fastest and default settings, on 693 random pictures</summary>
+
+| Encoder | Written in | Setting | Megapixels a second | Size against libwebp's default |
+| --- | --- | --- | --- | --- |
+| **bwebp** | Blood | fastest | 187 | 116% |
+| image-webp | Rust | only one | 133 | 175% |
+| Blood's `image` package | Blood | only one | 103 | 131% |
+| **bwebp** | Blood | fast | 55 | 109% |
+| libwebp | C | `-m 0 -q 0` | 28 | 142% |
+| **bwebp** | Blood | default | 22 | 99% |
+| go-webp | Go | `0` | 20 | 121% |
+| webp-rust | Rust | `0` | 20 | 169% |
+| akazwz/webp | Go | fastest | 19 | 114% |
+| zenwebp | Rust | `0` | 17 | 114% |
+| oxideav-webp | Rust | `0` | 7.0 | 110% |
+| webp-go-pure | Go | `0` | 6.4 | 120% |
+| zenwebp | Rust | `4` | 4.9 | 100% |
+| **bwebp** | Blood | smallest | 4.8 | 96% |
+| libwebp | C | `-m 4` | 4.2 | 100% |
+| akazwz/webp | Go | default | 3.6 | 99% |
+| go-webp | Go | `6` | 3.5 | 100% |
+| ImageSharp | C# | `0` | 3.1 | 107% |
+| nativewebp | Go | `0` | 2.1 | 147% |
+| ImageSharp | C# | `4` | 1.8 | 100% |
+| nativewebp | Go | `4` | 1.6 | 151% |
+| oxideav-webp | Rust | `4` | 1.0 | 99% |
+| webp-go-pure | Go | `6` | 0.8 | 111% |
+| webp-rust | Rust | `6` | 0.4 | 104% |
+| libwebp | C | `-m 6 -q 100` | 0.06 | 95% |
+
+</details>
+
+More detail: [with ranges](docs/frontier-ranges-light.svg), [by kind of picture](docs/frontier-kinds-light.svg), [variation in speed](docs/spread-speed-light.svg) and [in file size](docs/spread-size-light.svg).
+
+### Lossless, by kind of picture
+
+At the default setting, bwebp is tuned to match libwebp's file sizes for every kind of picture. Blood's package has a single setting, which trades file size for speed.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/kinds-dark.svg">
+  <img src="docs/kinds-light.svg" alt="Lossless file size by kind of picture against libwebp’s default. bwebp stays close to it for every kind, Blood’s image package is larger for all of them.">
+</picture>
+
+bwebp against libwebp, both at their default setting:
+
+| Pictures | Count | Time | Total size | Faster on | Over 10% larger on |
+| --- | --- | --- | --- | --- | --- |
+| Large photos | 14 | **20× faster** | **−3.1%** | 100% | 0% |
+| Photos, CLIC | 41 | **19× faster** | **−0.8%** | 100% | 0% |
+| Photos, Tecnick | 100 | **19× faster** | **−1.4%** | 100% | 0% |
+| Photos, Kodak | 24 | **14× faster** | +0.1% | 100% | 0% |
+| Photos, Wikipedia | 49 | **15× faster** | **−1.1%** | 100% | 0% |
+| Grey photos and relief maps | 20 | **13× faster** | **−0.8%** | 100% | 0% |
+| Cut-out photos with alpha | 187 | **16× faster** | +1.7% | 100% | 4% |
+| Web pages | 13 | **18× faster** | **−3.0%** | 100% | 0% |
+| App screenshots | 88 | **10× faster** | **−1.4%** | 100% | 2% |
+| Game screenshots | 618 | **8.9× faster** | **−2.6%** | 100% | 8% |
+| Game textures | 1,350 | **7.5× faster** | **−0.9%** | >99% | 2% |
+| Photo and plant textures | 80 | **13× faster** | +1.6% | 100% | 2% |
+| Maps and comics | 8 | **11× faster** | +1.0% | 100% | 0% |
+| Science | 50 | **9.1× faster** | **−0.3%** | 100% | 14% |
+| Charts | 75 | **5.9× faster** | **−0.7%** | 100% | 16% |
+| Scanned text | 38 | **2.1× faster** | **−3.3%** | 100% | 0% |
+| Icons, 512 px | 213 | **12× faster** | +3.8% | 100% | 27% |
+| Icons, 64 px | 213 | **7.1× faster** | +1.9% | 100% | 4% |
+| Emoji, 618 px | 96 | **1.7× faster** | **−0.8%** | 99% | 2% |
+| Emoji, 72 px | 96 | **1.8× faster** | +1.5% | 98% | 0% |
+| Pixel art, 32 px | 201 | **2.7× faster** | **−0.7%** | 99% | 1% |
+| PngSuite test files | 149 | **5.6× faster** | **−4.6%** | 100% | 5% |
+| **All** | **3,723** | **12× faster** | **−1.1%** | >99% | 5% |
+
+### Lossy
+
+File sizes are compared at the same visual quality, measured with [SSIMULACRA 2](https://github.com/cloudinary/ssimulacra2). bwebp is tuned for that measure and libwebp isn't. By PSNR, the difference was much smaller when we last measured it.
+
+| 275 photos, textures, game screenshots and web pages | Time at quality 75 | Size against libwebp's default | Size against libwebp's slowest |
+| --- | --- | --- | --- |
+| **bwebp, fastest** | **3.4 s** | **−3.0%** | +1.1% |
+| **bwebp, default** | **5.1 s** | **−7.7%** | **−3.7%** |
+| **bwebp, smallest** | **7.8 s** | **−8.4%** | **−4.5%** |
+| libwebp `-m 0`, fastest | 6.7 s | | |
+| libwebp `-m 4`, default | 24.1 s | 0% | |
+| libwebp `-m 6`, slowest | 46.2 s | | 0% |
+
+### Animation
+
+Lossless, with every encoder we found that can write it:
+
+| Encoder | 12 GIFs, time | 12 GIFs, size against libwebp's default | 14 scrolling pages, time | 14 scrolling pages, size against libwebp's default |
+| --- | --- | --- | --- | --- |
+| **bwebp, fastest** | **0.3 s** | 117% | **1.0 s** | 131% |
+| **bwebp, default** | **1.9 s** | 99% | **5.1 s** | 92% |
+| akazwz/webp, fastest | 1.6 s | 140% | 5.7 s | 115% |
+| zenwebp, fastest | 2.7 s | 156% | 5.1 s | 103% |
+| libwebp, fastest | 2.0 s | 125% | 6.5 s | 130% |
+| **bwebp, smallest** | **6.1 s** | 97% | **11.0 s** | 89% |
+| oxideav-webp, fastest | 9.8 s | 139% | 20.7 s | 104% |
+| ImageSharp, fastest | 7.8 s | 143% | 27.3 s | 101% |
+| zenwebp, default | 7.2 s | 134% | 36.6 s | 92% |
+| akazwz/webp, default | 9.0 s | 102% | 37.5 s | 93% |
+| libwebp, default | 4.2 s | 100% | 50.1 s | 100% |
+| nativewebp, fastest | 17.4 s | 274% | 53.4 s | 139% |
+| nativewebp, default | 22.4 s | 272% | 54.7 s | 139% |
+| ImageSharp, default | 16.8 s | 134% | 69.9 s | 92% |
+
+Lossy, at quality 75:
+
+| Default setting | Time against libwebp | Size against libwebp |
+| --- | --- | --- |
+| GIFs | **3.6× faster** | **−8.4%** |
+| Scrolling | **3.7× faster** | **−6.4%** |
+
+### In the browser
+
+Against libwebp's WebAssembly build with SIMD, from `@jsquash/webp`, both at their default setting:
+
+| 143 pictures | WebKit | Chrome | Size |
+| --- | --- | --- | --- |
+| **bwebp, lossless** | **2.5 s** | **2.5 s** | 40.9 MB |
+| libwebp, lossless | 24.6 s | 25.9 s | 40.5 MB |
+| **bwebp, lossy, quality 75** | **1.4 s** | **1.3 s** | 3.7 MB |
+| libwebp, lossy, quality 75 | 5.9 s | 5.9 s | 4.1 MB |
+
+### With more threads
+
+Waiting time, with libwebp's own threading on:
+
+| Average time | bwebp, 1 thread | bwebp, 4 threads | libwebp, `-mt` |
+| --- | --- | --- | --- |
+| Large photo, lossless, fast (libwebp: `-m 0`) | 142 ms | **94 ms** | 401 ms |
+| Large photo, lossless, default | 216 ms | **131 ms** | 4,954 ms |
+| Picture, lossy, fastest | 8.9 ms | **3.7 ms** | 19.3 ms |
+| Picture, lossy, default | 13.9 ms | **4.9 ms** | 68.2 ms |
+| Picture, lossy, smallest (libwebp: `-m 6`) | 21.9 ms | **7.1 ms** | 137.8 ms |
+| 12 lossless GIFs, default | 1.68 s | **0.47 s** | 3.68 s |
+
+Lossless stills at the fastest setting always use one thread.
+
+### Decoding
+
+| 143 pictures | Time against libwebp, 1 thread | Time against libwebp, 4 threads |
+| --- | --- | --- |
+| Lossless | **0.43×** | **0.36×** |
+| Lossy | **0.84×** | **0.6×** |
+
+### Adversarial cases
+
+These pictures are made to break an encoder's shortcuts. They break ours too: the fastest setting guesses from a few rows, and guesses wrong for the last two patterns.
+
+|  | What it is | libwebp, default | bwebp, default | bwebp, fastest | Blood's package |
+| --- | --- | --- | --- | --- | --- |
+| <img src="docs/hard/tiled-288.png" width="96" alt="A photo tiled 3 × 3, 288 px"> | A photo tiled 3 × 3, 288 px | 18.0 KB | 16.5 KB | **15.6 KB** | 16.1 KB |
+| <img src="docs/hard/tiled-291.png" width="96" alt="The same, 291 px"> | The same, 291 px | 59.5 KB | 16.7 KB | **15.8 KB** | 139 KB |
+| <img src="docs/hard/noise-tile.png" width="96" alt="A small tile of noise, repeated"> | A small tile of noise, repeated | **1.8 KB** | 1.9 KB | 2.0 KB | 6.0 KB |
+| <img src="docs/hard/xor.png" width="96" alt="Position as brightness, x ^ y"> | Position as brightness, `x ^ y` | 2.9 KB | **2.8 KB** | 7.9 KB | 10.2 KB |
+| <img src="docs/hard/dither.png" width="96" alt="Black and white dither"> | Black and white dither | **5.7 KB** | 7.5 KB | 10.7 KB | 11.8 KB |
+| <img src="docs/hard/shuffled.png" width="96" alt="Smooth shapes in 256 shuffled colors"> | Smooth shapes in 256 shuffled colors | **321 KB** | 323 KB | 668 KB | 728 KB |
+| <img src="docs/hard/grey-ramp.png" width="96" alt="A plain grey gradient"> | A plain grey gradient | 0.8 KB | 2.2 KB | **0.7 KB** | **0.7 KB** |
+| <img src="docs/hard/stripes.png" width="96" alt="Noisy stripes, each row shifted"> | Noisy stripes, each row shifted | 60.5 KB | **58.2 KB** | 961 KB | 268 KB |
+| <img src="docs/hard/weave.png" width="96" alt="A short pattern, shifted row by row"> | A short pattern, shifted row by row | 14.3 KB | 13.0 KB | 64.2 KB | **5.0 KB** |
+
+For the tiled photo, a few pixels make the difference. Blood's package checks a few places for repeats and skips the search if it doesn't find enough, so a slightly different width decides whether it notices the tiles:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/tiles-dark.svg">
+  <img src="docs/tiles-light.svg" alt="File size of the same tiled photo at 137 sizes. bwebp grows smoothly. Blood’s image package jumps between bwebp’s size and several times as much.">
+</picture>
+
+[`test/adversarial.py`](test/adversarial.py) has many more of these, each with a limit for time and size. bwebp doesn't pass all of them yet.
+
+### Where other encoders are the better choice
+
+- **The smallest lossless files:** libwebp at `-m 6 -q 100`, if you can wait.
+- **Tiny pictures:** libwebp is quicker on a few emoji and pieces of pixel art.
+- **Other formats:** Blood's `image` package reads and writes much more than WebP.
+- **Trust:** libwebp has seen more than a decade of other people's pictures. bwebp hasn't.
+
+## Run it yourself
 
 ```sh
 blood test
-python3 test/roundtrip.py dist/bwebp        # 4,048 lossless pictures, from 1 pixel to 16,384 wide
-python3 test/lossy.py dist/bwebp            # 480 lossy stills and animations
-python3 test/conformance.py dist/bwebp DIR  # libwebp's own test files
+python3 test/roundtrip.py dist/bwebp        # lossless pictures of all shapes and sizes
+python3 test/lossy.py dist/bwebp            # lossy stills and animations
+python3 test/conformance.py dist/bwebp DIR  # libwebp's own test files, checked with other decoders
+python3 test/adversarial.py LIBRARY         # some of these still fail
 node test/js.mjs
-python3 test/adversarial.py LIBRARY         # 75 hard checks, 27 of them still fail
 ```
 
-There is no official test suite for WebP encoders. `conformance.py` takes the [131 files libwebp tests its decoder with](https://chromium.googlesource.com/webm/libwebp-test-data), encodes each one again in six ways and compares what dwebp and FFmpeg read back. It accepts more decoders as arguments, and all 786 files also pass with Go's `x/image/webp` and Rust's `image-webp`.
+The tests need `dwebp`, `cwebp`, `webpinfo`, `ffmpeg`, Python with NumPy and Pillow, and Node. `test/decode.py` and `test/fuzz.py` check the decoder against libwebp and with damaged files.
 
-The tests need `dwebp`, `cwebp`, `webpinfo`, `ffmpeg`, Python with NumPy and Pillow, and Node.
-
-## Run the benchmarks yourself
-
-Everything above comes from the scripts in [`bench/`](bench), on an M2 Max. Native times are processor time in one process, with libwebp's NEON code on.
-
-This fetches every picture from where it was published, about 2 GB, into a folder of your choice:
+For the benchmarks, this fetches every picture from where it was published, about 2 GB:
 
 ```sh
 python3 -I bench/testdata.py fetch DIR
 ```
 
-Then, for the lossless numbers:
+Then, for example, bwebp against libwebp at their default settings:
 
 ```sh
 blood build bwebp.file_into --release --opt 3 --emit cdylib -o libbwebp.dylib
-cc -O2 bench/lossless.c -o lossless $(pkg-config --cflags --libs libwebp libpng) libbwebp.dylib -Wl,-rpath,.
-find DIR/qoi-suite -name '*.png' | ./lossless > results.tsv && python3 bench/lossless.py results.tsv
+cc -O2 bench/frontier.c -o frontier $(pkg-config --cflags --libs libwebp libpng)
+find DIR/qoi-suite -name '*.png' | ./frontier ./libbwebp.dylib:1 libwebp:4:75 > results.tsv
 ```
 
-`bench/heldout.py`, `bench/lossy.c` with `bench/lossy.py`, `bench/animation.c` and `bench/wasm.mjs` say at the top how to use them. `bench/testdata.py films DIR` makes the animations, and [`bench/gifs.tsv`](bench/gifs.tsv) says who made the GIFs.
+| | |
+| --- | --- |
+| [`bench/others/build.sh`](bench/others/build.sh) | Builds the other encoders. Needs cargo, go and dotnet |
+| [`bench/frontier.c`](bench/frontier.c) | Races any of them on still pictures |
+| [`bench/films.c`](bench/films.c), [`bench/animation.c`](bench/animation.c) | Lossless animations with every encoder, and lossy ones with libwebp |
+| [`bench/lossy.c`](bench/lossy.c), [`bench/lossy.py`](bench/lossy.py) | Lossy files at the same visual quality |
+| [`bench/wasm.mjs`](bench/wasm.mjs) | In the browser |
+| [`docs/`](docs) | Results as `.tsv` and the scripts that draw the diagrams |
 
-The race against every other encoder needs cargo, go and dotnet too. `bench/others/build.sh` fetches and builds them at the versions we used, and [`bench/frontier.c`](bench/frontier.c) runs them. The results behind the diagrams are in [`docs/frontier.tsv`](docs/frontier.tsv), [`docs/versus.tsv`](docs/versus.tsv) and [`docs/tiles.tsv`](docs/tiles.tsv).
-
-## How it works
-
-**Lossless.** Effort 0 looks at a few rows to choose a palette or one predictor for the whole picture, then reads and writes every pixel once. The others take their time. Up to 256 colors become a palette. Otherwise bwebp finds the tiles that behave like photos and doesn't waste time looking for copies there, picks predictors with SIMD, and records every possible copy once so it can choose the cheapest combination several times over. Tiles that code well together share Huffman codes.
-
-**Lossy.** Ten predictors for a 4×4 block are guessed at together, one per SIMD lane, and the best few are tried for real. Every level is weighed by what it costs against how visible its error is, and busy areas get coarser steps than flat ones, because that's where errors hide.
-
-**Animation.** Each frame is cut to the rectangle that changed. Inside it, bwebp either leaves unchanged pixels alone or stores them again, whichever is smaller.
-
-**Decoding.** `bwebp decode IN.webp OUT.rgba` reads lossless, lossy, alpha and animated files. All of libwebp's 131 test files come out pixel for pixel like libwebp's own, and 3,000 deliberately damaged files were decoded or refused without a crash (`test/decode.py`, `test/fuzz.py`). On every 20th picture of the suite, lossless files take 0.43 times libwebp's processor time and lossy ones 0.84 times. None of the lossless files is slower, and 6 of the 143 lossy ones are. `decode_wide` gives the same pixels with the help of more threads. With four, and libwebp's own threads on, it takes 0.6 times as long for lossy files and 0.36 times for lossless ones, by the clock.
+[`bench/gifs.tsv`](bench/gifs.tsv) says who made the GIFs.
 
 ## Before you bet the company on it
 
