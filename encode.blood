@@ -66,6 +66,7 @@ priv fn logs_new() -> Logs {
     // Squaring a number doubles its logarithm, which yields one binary digit at a time.
     let table: Vec<u32> = Vec.filled(4096, 0u32)
     for i in 2..4096u64 {
+        if i & 1 == 0 { table[i] = table[i / 2] + 256; continue }
         let top = 63 - i.leading_zeros()
         let m = i << (30 - top)
         let r = top
@@ -689,16 +690,23 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
     if colours.len() > 0 {
         for predict in 0..2u32 { ways.push(Way { tile: 4, green: NEVER, predict, mode: 0, indexed: true, small, last: false }) }
     }
-    // With so few colours only unusual pictures do better without the palette.
-    for green in 0..(if colours.len() > 0 { 1u32 } else { 3 }) {
-        if green != AFTER { ways.push(Way { tile: 4, green, predict: 0, mode: 0, indexed: false, small, last: false }) }
-        ways.push(Way { tile: 4, green, predict: 1, mode: 0, indexed: false, small, last: false })
-        if thorough { ways.push(Way { tile: 4, green, predict: 1, mode: one_mode(5, logs, held, w, h, green), indexed: false, small, last: false }) }
+    if thorough {
+        // With so few colours only unusual pictures do better without the palette.
+        for green in 0..(if colours.len() > 0 { 1u32 } else { 3 }) {
+            if green != AFTER { ways.push(Way { tile: 4, green, predict: 0, mode: 0, indexed: false, small, last: false }) }
+            ways.push(Way { tile: 4, green, predict: 1, mode: 0, indexed: false, small, last: false })
+            ways.push(Way { tile: 4, green, predict: 1, mode: one_mode(5, logs, held, w, h, green), indexed: false, small, last: false })
+        }
+    } else {
+        // The other ways to treat green follow for whichever of these is better.
+        let green = if colours.len() > 0 { NEVER } else { BEFORE }
+        for predict in 0..2u32 { ways.push(Way { tile: 4, green, predict, mode: 0, indexed: false, small, last: false }) }
     }
     if thorough { ways.push(Way { tile: 4, green: BEFORE, predict: 2, mode: 0, indexed: false, small, last: false }) }
     let quick = effort_of(0)
     quick.calm = effort.calm
     quick.rows = 2
+    quick.depth = 2
     // Three bands tell enough about larger ones.
     let side: u64 = 32
     let trial = if thorough { TRIAL } else { TRIAL / 4 }
@@ -709,6 +717,7 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
     let order: Vec<u64> = []
     let i: u64 = 0
     let first = ways.len()
+    let second = first
     while i < ways.len() {
         let way = ways[i]
         let wide = if way.indexed { across } else { w }
@@ -723,7 +732,15 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
         let size = attempt(way.tile, start.view_of(), mut to, wide, rows * bands, if way.indexed { colours } else { none.view_of() }, logs, quick, way).len()
         order.push((size << 8) | i)
         i += 1
-        if i == first {
+        if i == first && !thorough && colours.len() == 0 {
+            order.sort()
+            let top = ways[order[0] & 255]
+            top.green = NEVER
+            ways.push(top)
+            if top.predict > 0 { top.green = AFTER; ways.push(top) }
+            second = ways.len()
+        }
+        if i == second {
             // The most promising one with other sizes of squares.
             order.sort()
             let top = ways[order[0] & 255]
