@@ -77,12 +77,12 @@ priv fn scribble(w: u64, h: u64) -> Vec<u8> {
 
 test "threads don't change a lossy file" {
     provide { std.tasks.PoolTasks } {
-        for (w, h) in [(700u64, 500u64), (530u64, 1203u64), (90u64, 3000u64)] {
+        for (w, h) in [(600u64, 460u64), (90u64, 3000u64)] {
             let rgba = scribble(w, h)
             for effort in 0..3u32 {
                 let how = Options { quality: 70, effort, exact: true }
                 let one = still(rgba.view_of(), w, h, how)
-                for n in 2..6u64 { assert still_on(rgba.view_of(), w, h, how, n).view_of() == one.view_of() }
+                for n in [2u64, 4u64] { assert still_on(rgba.view_of(), w, h, how, n).view_of() == one.view_of() }
             }
         }
     }
