@@ -64,7 +64,7 @@ Each result is a complete `.webp` file as a `Uint8Array`. WebAssembly memory nev
 
 ## Benchmarks
 
-Ran on Apple M2 Max, on one thread unless noted. Speed and size are relative to libwebp's default setting: 2× is twice as fast, 0.5× is half as fast. The tables compare totals over all images, the diagrams show the average image.
+Ran on Apple M2 Max, on one thread unless noted. Speed and size are relative to libwebp's default setting. Tables show totals, diagrams the average image.
 
 ### Lossless
 
