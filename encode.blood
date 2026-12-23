@@ -27,13 +27,17 @@ priv struct Effort {
     rows: u64
     /// Huffman groups to start from, the size of their tiles, and rounds of sorting tiles into them.
     groups: u64, tile: u64, rounds: u64
+    /// Rounds for the plans between passes.
+    quick: u64
+    /// Tile size and passes for photos.
+    photo_tile: u64, photo_again: u64
 }
 
 /// 0 is the quickest, 1 the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
-    if level == 0 { return Effort { first: 1, depth: 4, long: 32, hard: false, patient: false, again: 0, rows: 8, groups: 8, tile: 6, rounds: 2 } }
-    if level == 1 { return Effort { first: 3, depth: 24, long: 64, hard: false, patient: false, again: 0, rows: 4, groups: 16, tile: 6, rounds: 5 } }
-    Effort { first: 3, depth: 64, long: 128, hard: false, patient: true, again: 2, rows: 1, groups: 32, tile: 5, rounds: 4 }
+    if level == 0 { return Effort { first: 1, depth: 4, long: 32, hard: false, patient: false, again: 0, rows: 8, groups: 8, tile: 6, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0 } }
+    if level == 1 { return Effort { first: 3, depth: 24, long: 64, hard: false, patient: false, again: 0, rows: 4, groups: 16, tile: 6, rounds: 5, quick: 2, photo_tile: 6, photo_again: 0 } }
+    Effort { first: 3, depth: 32, long: 250, hard: false, patient: true, again: 2, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2 }
 }
 
 @derive(Copy)
@@ -88,7 +92,7 @@ priv fn prices(logs: [u32], counts: [u32], mut out: [u32]) {
         let whole = log2(logs, sum)
         for i in bounds[a]..bounds[a + 1] {
             // A symbol this group never saw would have to be added to its code.
-            out[i] = if counts[i] == 0 { whole + 2048 } else { whole - log2(logs, counts[i]) }
+            out[i] = if counts[i] == 0 { whole + 1300 } else { whole - log2(logs, counts[i]) }
         }
     }
 }
@@ -381,10 +385,17 @@ priv fn put_token(mut b: Bits, codes: [u32], token: u64) {
     } else {
         let g = codes[(token >> 8) & 255].to_u64()
         let r = codes[RED + ((token >> 16) & 255)].to_u64()
-        bits_put(mut b, (g & 0xffff) | ((r & 0xffff) << (g >> 16)), (g >> 16) + (r >> 16))
         let l = codes[BLUE + (token & 255)].to_u64()
         let a = codes[ALPHA + ((token >> 24) & 255)].to_u64()
-        bits_put(mut b, (l & 0xffff) | ((a & 0xffff) << (l >> 16)), (l >> 16) + (a >> 16))
+        let bits = (g & 0xffff) | ((r & 0xffff) << (g >> 16))
+        let count = (g >> 16) + (r >> 16)
+        let more = (l & 0xffff) | ((a & 0xffff) << (l >> 16))
+        let rest = (l >> 16) + (a >> 16)
+        if count + rest <= 56 { bits_put(mut b, bits | (more << count), count + rest) }
+        else {
+            bits_put(mut b, bits, count)
+            bits_put(mut b, more, rest)
+        }
     }
 }
 
@@ -420,7 +431,7 @@ priv fn write_pixels(mut b: Bits, px: [u8], n: u64, w: u64) {
 @overflow(wrap)
 priv fn plan_groups(logs: [u32], tokens: [u64], w: u64, h: u64, effort: Effort) -> Plan {
     let shift = effort.tile
-    while ((w >> shift) + 1) * ((h >> shift) + 1) > 8192 { shift += 1 }
+    while ((w >> shift) + 1) * ((h >> shift) + 1) > 30000 { shift += 1 }
     let side: u64 = 1 << shift
     let tw = (w + side - 1) >> shift
     let tiles = tw * ((h + side - 1) >> shift)
@@ -449,7 +460,9 @@ priv fn split(logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effor
     choices(px, w * h, w, effort.depth, effort.long, effort.patient, mut cache, mut options)
     cheapest(options.view_of(), w, price, no_plan(), mut tokens)
     for _ in 0..effort.again {
-        let plan = plan_groups(logs, tokens.view_of(), w, h, effort)
+        let quick = effort
+        quick.rounds = effort.quick
+        let plan = plan_groups(logs, tokens.view_of(), w, h, quick)
         let table: Vec<u32> = Vec.filled(plan.groups * TABLE, 0u32)
         let all = table.view_of_mut()
         for g in 0..plan.groups { prices(logs, plan.sums.view_of()[g * TABLE..(g + 1) * TABLE], mut all[g * TABLE..(g + 1) * TABLE]) }
@@ -618,7 +631,8 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
             guess_prices(logs, rest.view_of(), w, h, mut price)
             sample_prices(logs, rest.view_of(), w, h, 6, 16, false, effort.hard, modes.view_of(), mut price, mut cache, mut tokens)
             matches(rest.view_of(), n, w, price, effort.depth, 256, modes.view_of(), false, effort.hard, mut cache, mut tokens)
-            for _ in 0..effort.again {
+            effort.tile = effort.photo_tile
+            for _ in 0..effort.photo_again {
                 tile_prices(logs, tokens.view_of(), w, h, mut price)
                 matches(rest.view_of(), n, w, price, effort.depth, 256, modes.view_of(), false, effort.hard, mut cache, mut tokens)
             }

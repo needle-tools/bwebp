@@ -301,6 +301,8 @@ priv struct Plan { group: Vec<u8>, sums: Vec<u32>, groups: u64, shift: u64, acro
 const SPAN: u64 = 4096
 /// The longest copy that is weighed against others; anything longer is simply taken.
 const LONG: u64 = 256
+/// Places to look at in a whole picture before searching gets lighter.
+const BUDGET: u64 = 3000000
 
 /// Everything a split may choose from, whatever the prices: for each pixel its copies, as
 /// `COPY | shortest << 48 | longest << 32 | code`, then its token as a single pixel. `SKIP` ends a
@@ -322,6 +324,8 @@ priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool
     let runs = [0u64; 2]
     let before: u64 = 0
     let quiet: u64 = 0
+    let went: u64 = 0
+    let probes: u64 = 0
     while i < n {
         let p = pixel(px, i)
         let most = if n - i < MAX_LENGTH { n - i } else { MAX_LENGTH }
@@ -340,10 +344,19 @@ priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool
             out.push(COPY | ((if inside { l } else { 1u64 }) << 48) | (l << 32) | (side + 1))
             if l > far { far = l }
         }
+        // The last copy from further away goes on here, one pixel shorter.
+        if jump == 0 && before > 0 && went > far + 1 && went > 3 {
+            went -= 1
+            out.push(COPY | (went << 48) | (went << 32) | before)
+            far = went
+            longest = before
+        }
         if jump == 0 && most >= 4 && i >= quiet {
             let first = pair(px, i)
             let at = heads[hash4(px, i)].to_u64()
-            let left = deepest
+            // Dense pages could take very long, and gain little from looking everywhere.
+            let left = if probes < BUDGET { deepest } else if deepest < 8 { deepest } else { 8u64 }
+            probes += left
             while left > 0 && at > 0 {
                 left -= 1
                 let from = at - 1
@@ -361,8 +374,10 @@ priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool
                 out.push(COPY | (k << 48) | (l << 32) | code)
                 longest = code
                 far = l
+                went = l
                 if l == most { break }
             }
+            probes -= left
         }
         if jump > 0 {
             out.push(SKIP | jump)
@@ -372,7 +387,7 @@ priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool
             i += l
         } else {
             before = longest
-            if !patient && far >= 8 && i >= quiet { quiet = i + far * 3 / 4 }
+            if (!patient || probes >= BUDGET) && far >= 8 && i >= quiet { quiet = i + far * 3 / 4 }
             chain_add(px, i, mut heads, mut links)
             out.push(single(p, mut cache))
             if i + far > reach { reach = i + far }

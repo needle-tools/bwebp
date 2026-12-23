@@ -25,18 +25,17 @@ priv fn bits_reserve(mut b: Bits, more: u64) {
     }
 }
 
-/// Append the low `count` bits of `value` (`count <= 32`; higher bits must be zero).
+/// Append the low `count` bits of `value` (`count <= 56`; higher bits must be zero).
 @inline(always)
 @overflow(wrap)
 priv fn bits_put(mut b: Bits, value: u64, count: u64) {
-    b.acc |= value << b.used
-    b.used += count
-    if b.used >= 32 {
-        b.out.put_u32_le(b.at, (b.acc & 0xffffffff).to_u32())
-        b.at += 4
-        b.acc >>= 32
-        b.used -= 32
-    }
+    let acc = b.acc | (value << b.used)
+    let used = b.used + count
+    b.out.put_u64_le(b.at, acc)
+    // Keep only the bits of the byte that isn't full yet.
+    b.at += used >> 3
+    b.acc = acc >> (used & 56)
+    b.used = used & 7
 }
 
 /// Finish the last byte and return the written bytes.
