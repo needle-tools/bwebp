@@ -112,15 +112,22 @@ priv fn size_of(logs: [u32], counts: [u32]) -> u64 {
         // The code itself: about 4 bits for a used symbol, and a run code for unused stretches.
         let code: u64 = 0
         let gap: u64 = 0
+        let most: u32 = 0
+        let used: u64 = 0
         for i in bounds[a]..bounds[a + 1] {
             let c = counts[i]
             if c == 0 { gap += 1; continue }
             sum += c
+            if c > most { most = c }
+            used += 1
             own += c.to_u64() * log2(logs, c).to_u64()
             code += USED + gap_price(gap)
             gap = 0
         }
-        total += sum.to_u64() * log2(logs, sum).to_u64() - own + code
+        let ideal = sum.to_u64() * log2(logs, sum).to_u64() - own
+        // Huffman codes can't go below one bit for the commonest symbol and two for the others.
+        let least = if used < 2 { 0u64 } else if used == 2 { sum.to_u64() * 256 } else { (sum.to_u64() * 2 - most.to_u64()) * 256 }
+        total += (if ideal > least { ideal } else { least }) + code
     }
     total
 }
@@ -561,6 +568,14 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     let effort = effort_of(level)
     let held: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
     let opaque = to_bgra(rgba, exact, mut held.view_of_mut())
+    let side: u64 = 1 << TILE_BITS
+    let tw = (w + side - 1) >> TILE_BITS
+    let tiles = tw * ((h + side - 1) >> TILE_BITS)
+    let busy: Vec<u8> = Vec.filled(tiles, 0u8)
+    find_busy(held.view_of(), w, h, mut busy.view_of_mut())
+    // Green comes out of red and blue either now or after predicting.
+    let late = green_later(held.view_of(), w, h, busy.view_of())
+    if !late { subtract_green(mut held.view_of_mut(), n) }
     let px = held.view_of()
     let made = logs_new()
     let logs = made.table.view_of()
@@ -576,25 +591,24 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     let price = [0u32; 2112]
     let cache = [0u32; 1024]
     guess_prices(logs, px, w, h, mut price)
-    let side: u64 = 1 << TILE_BITS
-    let tw = (w + side - 1) >> TILE_BITS
-    let tiles = tw * ((h + side - 1) >> TILE_BITS)
-    let busy: Vec<u8> = Vec.filled(tiles, 0u8)
-    find_busy(px, w, h, mut busy.view_of_mut())
     matches(px, n, w, price, effort.first, 0, busy.view_of(), true, false, mut cache, mut tokens)
     let raw = tile_prices(logs, tokens.view_of(), w, h, mut price)
     let photos: u64 = 0
     for t in 0..tiles { if busy[t] != 0u8 { raw[t] = 1 << 40; photos += 1 } }
     let copied = tokens.len() + (photos << (TILE_BITS * 2)) < n / 16
     let modes: Vec<u8> = Vec.filled(tiles, 0u8)
-    if choose_modes(px, w, h, raw.view_of(), effort.rows, mut modes.view_of_mut()) == 0 {
+    if !late {
+        bits_put(mut b, 1, 1)
+        bits_put(mut b, 2, 2)
+    }
+    if choose_modes(px, w, h, raw.view_of(), effort.rows, late, mut modes.view_of_mut()) == 0 {
         if copied {
             sample_prices(logs, px, w, h, 4, 96, true, effort.hard, modes.view_of(), mut price, mut cache, mut tokens)
             split(logs, px, w, h, price, effort, mut cache, mut tokens)
         }
     } else {
         let rest: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
-        residuals(px, w, h, modes.view_of(), mut rest.view_of_mut())
+        residuals(px, w, h, modes.view_of(), late, mut rest.view_of_mut())
         let mixes: Vec<u8> = Vec.filled(tiles * 4 + PAD, 0u8)
         let mixed = mix_colours(mut rest.view_of_mut(), w, h, modes.view_of(), mut mixes.view_of_mut())
         if copied {
@@ -613,8 +627,10 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
         bits_put(mut b, 0, 2)
         bits_put(mut b, TILE_BITS - 2, 3)
         write_small(mut b, modes.view_of(), tw)
-        bits_put(mut b, 1, 1)
-        bits_put(mut b, 2, 2)
+        if late {
+            bits_put(mut b, 1, 1)
+            bits_put(mut b, 2, 2)
+        }
         if mixed > 0 {
             bits_put(mut b, 1, 1)
             bits_put(mut b, 1, 2)

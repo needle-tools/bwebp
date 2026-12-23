@@ -35,13 +35,13 @@ def picture(kind, w, h, r):
 
 
 def check(job):
-    kind, w, h, blend, seed, folder = job
-    name = f'{kind}-{w}x{h}-{"blend" if blend else "exact"}-{seed}'
+    kind, w, h, blend, effort, seed, folder = job
+    name = f'{kind}-{w}x{h}-{"blend" if blend else "exact"}-{effort}-{seed}'
     raw = picture(kind, w, h, random.Random(seed))
     a, b = os.path.join(folder, name + '.rgba'), os.path.join(folder, name + '.webp')
     with open(a, 'wb') as f:
         f.write(raw)
-    e = subprocess.run([exe, *(['--blend'] if blend else []), str(w), str(h), a, b], capture_output=True)
+    e = subprocess.run([exe, *(['--blend'] if blend else []), f'--effort={effort}', str(w), str(h), a, b], capture_output=True)
     if e.returncode or not os.path.exists(b):
         return f'{name}: encoder failed: {e.stderr.decode()[:200]}'
     d = subprocess.run(['dwebp', '-quiet', b, '-pam', '-o', '-'], capture_output=True)
@@ -63,7 +63,7 @@ kinds = ['noise', 'flat', 'few', 'smooth', 'text', 'sparse']
 sizes = [(w, h) for w in (1, 2, 3, 4, 5, 7, 8, 9, 33) for h in (1, 2, 3, 5, 9, 33)]
 sizes += [(64, 64), (65, 63), (300, 200), (257, 700), (16384, 2), (2, 16384), (16384, 1), (1, 16384)]
 with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(6) as pool:
-    jobs = [(k, w, h, b, w * 7 + h, folder) for k in kinds for w, h in sizes for b in (False, True)]
+    jobs = [(k, w, h, b, e, w * 7 + h, folder) for k in kinds for w, h in sizes for b in (False, True) for e in (0, 1, 2)]
     bad = [x for x in pool.map(check, jobs) if x]
 print('\n'.join(bad[:20]))
 print(f'{len(jobs) - len(bad)} of {len(jobs)} round trips match')
