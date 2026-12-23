@@ -556,15 +556,30 @@ priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool
     probes < BUDGET + EXTRA
 }
 
-/// Offer a copy at every length in `lengths`, the first of which `token` has.
+/// Offer a copy at every length in `lengths`, the first of which `token` has. Their number is a
+/// multiple of four.
 @inline(always)
 @overflow(wrap)
-priv fn offer(base: u64, token: u64, lengths: [u64], mut cost: [u64], mut step: [u64]) {
-    for k in 0..lengths.len() {
-        let c = base + lengths[k]
-        if c < cost[k] { cost[k] = c; step[k] = token + (k << 32) }
+priv fn offer(base: u32, token: u32, lengths: [u32], mut cost: [u32], mut step: [u32]) {
+    let k: u64 = 0
+    let from = std.simd.u32x4.splat(base)
+    let t = std.simd.u32x4.from_array([token, token + 1, token + 2, token + 3])
+    let four = std.simd.u32x4.splat(4u32)
+    while k < lengths.len() {
+        let c = from + std.simd.u32x4.load_slice(lengths, k)
+        let old = std.simd.u32x4.load_slice(cost, k)
+        let less = c < old
+        std.simd.u32x4.store_slice(std.simd.u32x4.select(less, c, old), mut cost, k)
+        std.simd.u32x4.store_slice(std.simd.u32x4.select(less, t, std.simd.u32x4.load_slice(step, k)), mut step, k)
+        t += four
+        k += 4
     }
 }
+
+/// Costs of lengths in one group.
+const LENGTHS: u64 = 257
+/// More than any way to reach a place in a span costs, yet far from overflowing.
+const FAR: u32 = 0x40000000
 
 /// The cheapest split `options` allows. `prices` holds one table for every group of `plan`, and each
 /// pixel is priced by the group its tile is in. Returns how many tokens it put into `out`.
@@ -572,64 +587,80 @@ priv fn offer(base: u64, token: u64, lengths: [u64], mut cost: [u64], mut step: 
 priv fn cheapest(options: [u64], w: u64, prices: [u32], plan: Plan, mut out: [u64]) -> u64 {
     let made: u64 = 0
     let count = prices.len() / TABLE
-    let spans: Vec<u64> = Vec.filled(count * 257, 0u64)
+    let spans: Vec<u32> = Vec.filled(count * LENGTHS, FAR)
     for g in 0..count {
         for k in 1..257u64 {
             let l = prefix(k)
-            spans[g * 257 + k] = prices[g * TABLE + LENGTH + l.symbol].to_u64() + l.bits * 256
+            spans[g * LENGTHS + k] = prices[g * TABLE + LENGTH + l.symbol] + (l.bits * 256).to_u32()
         }
     }
     let tiled = plan.group.len() > 0
-    // cost[j] is the cheapest way to reach pixel j of the span, and step[j] the token that gets there.
-    let never: u64 = 0xffffffffffff
-    // A span has no more pixels than there are options.
-    let room = (if options.len() < SPAN { options.len() } else { SPAN }) + LONG + 1
-    let costs: Vec<u64> = Vec.filled(room, never)
-    let steps: Vec<u64> = Vec.filled(room, 0u64)
+    // cost[j] is the cheapest way to reach pixel j of the span, and step[j] how it got there: the
+    // option, counted from the start of the span, and the length in the low 9 bits.
+    let costs: Vec<u32> = Vec.filled(SPAN + LONG + 16, FAR)
+    let steps: Vec<u32> = Vec.filled(SPAN + LONG + 16, 0u32)
     let cost = costs.view_of_mut()
     let step = steps.view_of_mut()
-    let path: Vec<u64> = []
+    let path = [0u32; 4096]
     let j: u64 = 0
     let x: u64 = 0
     let y: u64 = 0
     let g: u64 = if tiled { plan.group[0].to_u64() } else { 0 }
-    // The furthest place in the span that has a cost.
+    // The furthest place in the span that has a cost, and the span's first option.
     let top: u64 = 0
+    let first: u64 = 0
     cost[0] = 0
-    for e in options {
+    for i in 0..options.len() {
+        let e = options[i]
         if e < COPY {
             let price = prices[g * TABLE..(g + 1) * TABLE]
             let c = cost[j] + (if e >= CACHED { price[CACHE + ((e >> 32) & 0xffff)] } else {
                 price[GREEN + ((e >> 8) & 255)] + price[RED + ((e >> 16) & 255)] + price[BLUE + (e & 255)] + price[ALPHA + ((e >> 24) & 255)]
-            }).to_u64()
+            })
             j += 1
-            if c <= cost[j] { cost[j] = c; step[j] = e }
+            // Even the dearest pixels leave a way to go on.
+            if c > FAR { c = FAR }
+            if c <= cost[j] { cost[j] = c; step[j] = ((i - first) << 9).to_u32() + 1 }
             if j > top { top = j }
             x += 1
         } else if e < SKIP {
-            let code = e & 0xffffffff
             let last = (e >> 32) & 0xffff
             let from = (e >> 48) & 0x3fff
-            let d = prefix(code)
-            let base = cost[j] + prices[g * TABLE + DIST + d.symbol].to_u64() + d.bits * 256
-            let lengths = spans.view_of()[g * 257 + from..g * 257 + last + 1]
+            let d = prefix(e & 0xffffffff)
+            let base = cost[j] + prices[g * TABLE + DIST + d.symbol] + (d.bits * 256).to_u32()
             if j + last > top { top = j + last }
-            offer(base, COPY | (from << 32) | code, lengths, mut cost[j + from..j + last + 1], mut step[j + from..j + last + 1])
+            let t = ((i - first) << 9).to_u32()
+            let whole = (last + 1 - from) & 0xfffffffffffffffc
+            let to = from + whole
+            offer(base, t + from.to_u32(), spans.view_of()[g * LENGTHS + from..g * LENGTHS + to], mut cost[j + from..j + to], mut step[j + from..j + to])
+            for k in to..last + 1 {
+                let c = base + spans[g * LENGTHS + k]
+                let less = c < cost[j + k]
+                cost[j + k] = if less { c } else { cost[j + k] }
+                step[j + k] = if less { t + k.to_u32() } else { step[j + k] }
+            }
             continue
         } else {
             let k = j
-            path.clear()
+            let q: u64 = 0
             while k > 0 {
                 let t = step[k]
-                path.push(t)
-                k -= if t >= COPY { (t >> 32) & 0xffff } else { 1 }
+                path[q] = t
+                q += 1
+                k -= (t & 511).to_u64()
             }
-            let q = path.len()
-            while q > 0 { q -= 1; out[made] = path[q]; made += 1 }
+            while q > 0 {
+                q -= 1
+                let t = path[q]
+                let o = options[first + (t >> 9).to_u64()]
+                out[made] = if o >= COPY { COPY | ((t & 511).to_u64() << 32) | (o & 0xffffffff) } else { o }
+                made += 1
+            }
             // Copies may have reached past the end.
-            for k in 1..top + 1 { cost[k] = never }
+            for k in 1..top + 1 { cost[k] = FAR }
             top = 0
             j = 0
+            first = i + 1
             let l = (e >> 32) & 0xffff
             if l > 0 { out[made] = COPY | (l << 32) | (e & 0xffffffff); made += 1; x += l }
         }
