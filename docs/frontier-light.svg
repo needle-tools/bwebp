@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 474" width="860" height="474" role="img" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title>Speed and file size of every lossless setting of bwebp, the image package and libwebp</title>
+<rect width="860" height="474" fill="#ffffff"/>
+<text x="16.0" y="26.0" fill="#191919" font-size="14" text-anchor="start" font-weight="600">Lossless: speed against file size, one dot per setting</text>
+<text x="16.0" y="46.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">143 pictures, one thread, top right is best. The wide band joins the settings nothing else beats.</text>
+<circle cx="555" cy="22" r="5" fill="#257de0"/>
+<text x="565.0" y="26.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">bwebp</text>
+<circle cx="627" cy="22" r="5" fill="#f47230"/>
+<text x="637.0" y="26.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">Blood’s image package</text>
+<circle cx="789" cy="22" r="5" fill="#666666"/>
+<text x="799.0" y="26.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">libwebp</text>
+<line x1="70.1" y1="66.0" x2="70.1" y2="406.0" stroke="#e6e6e6"/>
+<text x="70.1" y="422.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">0.1</text>
+<line x1="277.3" y1="66.0" x2="277.3" y2="406.0" stroke="#e6e6e6"/>
+<text x="277.3" y="422.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">1</text>
+<line x1="484.5" y1="66.0" x2="484.5" y2="406.0" stroke="#e6e6e6"/>
+<text x="484.5" y="422.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">10</text>
+<line x1="691.7" y1="66.0" x2="691.7" y2="406.0" stroke="#e6e6e6"/>
+<text x="691.7" y="422.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">100</text>
+<line x1="64.0" y1="128.2" x2="764.0" y2="128.2" stroke="#e6e6e6"/>
+<text x="56.0" y="132.2" fill="#666666" font-size="11" text-anchor="end" font-weight="400">100%</text>
+<line x1="64.0" y1="227.6" x2="764.0" y2="227.6" stroke="#e6e6e6"/>
+<text x="56.0" y="231.6" fill="#666666" font-size="11" text-anchor="end" font-weight="400">110%</text>
+<line x1="64.0" y1="327.0" x2="764.0" y2="327.0" stroke="#e6e6e6"/>
+<text x="56.0" y="331.0" fill="#666666" font-size="11" text-anchor="end" font-weight="400">120%</text>
+<polyline points="73.5,95.8 271.7,113.0 471.1,114.7 579.7,123.6 658.5,182.9 740.4,356.3" fill="none" stroke="#e6e6e6" stroke-width="14" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="73.5,95.8 271.7,113.0 289.0,118.2 363.3,128.2 367.4,129.5 373.1,132.9 385.7,149.2 511.0,304.0 598.3,315.6" fill="none" stroke="#666666" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="598.3" cy="315.6" r="6" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<text x="590.3" y="335.6" fill="#666666" font-size="11" text-anchor="end" font-weight="400">-m 0 -q 0</text>
+<circle cx="511.0" cy="304.0" r="6" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<text x="503.0" y="324.0" fill="#666666" font-size="11" text-anchor="end" font-weight="400">-m 0</text>
+<circle cx="385.7" cy="149.2" r="6" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<circle cx="373.1" cy="132.9" r="6" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<circle cx="367.4" cy="129.5" r="6" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<circle cx="363.3" cy="128.2" r="6" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<text x="355.3" y="148.2" fill="#666666" font-size="11" text-anchor="end" font-weight="400">default</text>
+<circle cx="271.7" cy="113.0" r="6" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<circle cx="289.0" cy="118.2" r="6" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<text x="281.0" y="138.2" fill="#666666" font-size="11" text-anchor="end" font-weight="400">-m 6</text>
+<circle cx="73.5" cy="95.8" r="6" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<text x="73.5" y="115.8" fill="#666666" font-size="11" text-anchor="start" font-weight="400">-m 6 -q 100</text>
+<circle cx="740.4" cy="356.3" r="6" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="740.4" y="376.3" fill="#191919" font-size="12" text-anchor="middle" font-weight="600">Blood’s image package</text>
+<polyline points="471.1,114.7 579.7,123.6 658.5,182.9" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="658.5" cy="182.9" r="6" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="669.5" y="174.9" fill="#191919" font-size="12" text-anchor="start" font-weight="600">fastest</text>
+<circle cx="579.7" cy="123.6" r="6" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="590.7" y="115.6" fill="#191919" font-size="12" text-anchor="start" font-weight="600">default</text>
+<circle cx="471.1" cy="114.7" r="6" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="482.1" y="106.7" fill="#191919" font-size="12" text-anchor="start" font-weight="600">smallest</text>
+<text x="414.0" y="444.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">megapixels a second, each line is 10× the one before</text>
+<text x="64.0" y="462.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">File size against libwebp’s default, smaller is higher up.</text>
+</svg>

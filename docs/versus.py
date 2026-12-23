@@ -99,6 +99,7 @@ def tiles(t):
     return out
 
 
-save('kinds', 74 + 25 * len(KINDS) + 24, 'Lossless file size by kind of picture, bwebp and the image package against libwebp', kinds)
-save('misses', 262, 'Pictures that come out much larger than libwebp makes them', misses)
-save('tiles', 366, 'File size of the same tiled photo at 137 sizes', tiles)
+if __name__ == '__main__':
+    save('kinds', 74 + 25 * len(KINDS) + 24, 'Lossless file size by kind of picture, bwebp and the image package against libwebp', kinds)
+    save('misses', 262, 'Pictures that come out much larger than libwebp makes them', misses)
+    save('tiles', 366, 'File size of the same tiled photo at 137 sizes', tiles)
