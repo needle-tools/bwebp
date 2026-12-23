@@ -8,7 +8,7 @@ THEMES = {
     'light': dict(back='#ffffff', ink='#191919', soft='#666666', grid='#e6e6e6', band='#f6f6f6', lines=['#257de0', '#f47230', '#00b894']),
     'dark': dict(back='#0d1117', ink='#efefef', soft='#9c9c9c', grid='#2a2f37', band='#151b23', lines=['#338ced', '#e76624', '#00a888']),
 }
-W, LEFT, RIGHT, MOST = 860, 56, 150, 1950
+W, LEFT, RIGHT, MOST = 860, 56, 150, 2000
 PHASES = [(0, 245, '14 pictures'), (245, 457, 'public suite'), (457, 640, 'polish'), (640, 1540, 'four subagents, “make it 5× faster”'), (1540, MOST, 'a skeptic')]
 
 
