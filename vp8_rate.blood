@@ -1,0 +1,189 @@
+namespace bwebp
+
+const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+/// What blocks hold: luma without its mean, the means, chroma, and whole luma.
+const AFTER_MEAN: u64 = 0
+const MEANS: u64 = 1
+const COLOUR: u64 = 2
+const WHOLE: u64 = 3
+/// Token probabilities: 4 kinds of block, 8 bands, 3 contexts, 11 places in the tree.
+const PROBS: u64 = 1056
+/// Levels from here on take the same path through the tree.
+const TOP_LEVEL: u64 = 67
+const PER_CONTEXT: u64 = 68
+
+/// Extra bits of the large levels: how many, the first level, and their probabilities.
+const EXTRA_AT: [u32; 4] = [11, 19, 35, 67]
+const EXTRA_BITS: [u32; 4] = [3, 4, 5, 11]
+const EXTRA_PROB: [u8; 44] = [
+    173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0,
+    176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0,
+    180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0,
+    254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129,
+]
+
+/// What things cost in 1/256 bits.
+priv struct Rates {
+    /// A 0 at each probability; a 1 costs `zero[256 - p]`.
+    zero: Vec<u32>
+    /// Sign and extra bits of each level.
+    fixed: Vec<u32>
+    /// Every level up to `TOP_LEVEL` in every context, and the end of a block there.
+    level: Vec<u32>
+    end: Vec<u32>, more: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn rates_new(logs: [u32]) -> Rates {
+    let zero: Vec<u32> = Vec.filled(257, 0u32)
+    for p in 0..257u32 { zero[p.to_u64()] = 2048 - log2(logs, if p == 0 { 1 } else { p }) }
+    let fixed: Vec<u32> = Vec.filled(2048, 256u32)
+    for v in 5..2048u32 {
+        let sum: u32 = 256
+        if v < 7 { sum += zero[if v == 6 { 97u64 } else { 159 }] }
+        else if v < 11 { sum += zero[if v >= 9 { 91u64 } else { 165 }] + zero[if v & 1 == 0 { 111u64 } else { 145 }] }
+        else {
+            let c: u64 = if v < 19 { 0 } else if v < 35 { 1 } else if v < 67 { 2 } else { 3 }
+            let rest = v - EXTRA_AT[c]
+            for i in 0..EXTRA_BITS[c] {
+                let p = EXTRA_PROB[c * 11 + i.to_u64()].to_u64()
+                sum += zero[if (rest >> (EXTRA_BITS[c] - 1 - i)) & 1 != 0 { 256 - p } else { p }]
+            }
+        }
+        fixed[v.to_u64()] = sum
+    }
+    fixed[0] = 0
+    Rates { zero, fixed, level: Vec.filled(96 * PER_CONTEXT, 0u32), end: Vec.filled(96, 0u32), more: Vec.filled(96, 0u32) }
+}
+
+/// Work out the rates for `probs`.
+@overflow(wrap)
+priv fn rates_update(mut r: Rates, probs: [u8]) {
+    for c in 0..96u64 {
+        let p = probs[c * 11..c * 11 + 11]
+        let zero = r.zero.view_of()
+        let n = [0u32; 11]
+        let y = [0u32; 11]
+        for i in 0..11u64 { n[i] = zero[p[i].to_u64()]; y[i] = zero[256 - p[i].to_u64()] }
+        // After a zero a block can't end, so nothing is sent about it.
+        let go = if c % 3 > 0 { y[0] } else { 0u32 }
+        let small = y[1] + go
+        let to = [0u32; 68]
+        to[0] = n[1] + go
+        to[1] = small + n[2]
+        to[2] = small + y[2] + n[3] + n[4]
+        to[3] = small + y[2] + n[3] + y[4] + n[5]
+        to[4] = small + y[2] + n[3] + y[4] + y[5]
+        for v in 5..68u64 {
+            to[v] = small + y[2] + y[3] + (if v < 7 { n[6] + n[7] } else if v < 11 { n[6] + y[7] } else if v < 19 { y[6] + n[8] + n[9] }
+                else if v < 35 { y[6] + n[8] + y[9] } else if v < 67 { y[6] + y[8] + n[10] } else { y[6] + y[8] + y[10] })
+        }
+        r.end[c] = n[0]
+        r.more[c] = y[0]
+        for v in 0..68u64 { r.level[c * PER_CONTEXT + v] = to[v] }
+    }
+}
+
+/// The rate of a block's levels up to `end`, starting from coefficient `first` in context `near`.
+@inline(always)
+@overflow(wrap)
+priv fn rate_of(r: Rates, kind: u64, levels: [i16; 16], first: u64, end: u64, near: u64) -> u32 {
+    let c = (kind * 8 + first) * 3 + near
+    if end <= first { return r.end[c] }
+    let level = r.level.view_of()
+    let fixed = r.fixed.view_of()
+    // Whether the block goes on is only part of the level's rate in later contexts.
+    let sum = if near == 0 { r.more[c] } else { 0u32 }
+    let n = first
+    while n < end {
+        let l = levels[n].to_i32()
+        let v = (if l < 0 { 0 - l } else { l }).to_u64()
+        sum += fixed[v] + level[c * PER_CONTEXT + (if v > TOP_LEVEL { TOP_LEVEL } else { v })]
+        n += 1
+        c = (kind * 8 + BANDS[n].to_u64()) * 3 + (if v > 2 { 2u64 } else { v })
+    }
+    if n < 16 { sum += r.end[c] }
+    sum
+}
+
+/// The tokens of a picture in the order they are sent: the bit in the top, then either a place in
+/// the probability table or, with `GIVEN`, the probability itself. `seen` counts how often each
+/// place was used and how often with a 1.
+priv struct Tokens { list: Vec<u16>, seen: Vec<u32> }
+
+const GIVEN: u32 = 0x4000
+
+@inline(always)
+@overflow(wrap)
+priv fn put(mut t: Tokens, place: u64, bit: bool) {
+    let b = if bit { 1u32 } else { 0u32 }
+    t.seen[place * 2] += 1
+    t.seen[place * 2 + 1] += b
+    t.list.push(((b << 15) | place.to_u32()).to_u16())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_given(mut t: Tokens, prob: u32, bit: bool) { t.list.push(((if bit { 0x8000u32 } else { 0 }) | GIVEN | prob).to_u16()) }
+
+/// Send a block's levels. Returns whether there were any.
+@overflow(wrap)
+priv fn put_levels(mut t: Tokens, kind: u64, levels: [i16], first: u64, end: u64, near: u64) -> bool {
+    let p = ((kind * 8 + first) * 3 + near) * 11
+    if end <= first { put(mut t, p, false); return false }
+    put(mut t, p, true)
+    let n = first
+    while n < end {
+        let l = levels[n].to_i32()
+        let v = (if l < 0 { 0 - l } else { l }).to_u32()
+        n += 1
+        let next = (kind * 8 + BANDS[n].to_u64()) * 33
+        if v == 0 { put(mut t, p + 1, false); p = next; continue }
+        put(mut t, p + 1, true)
+        put(mut t, p + 2, v > 1)
+        if v == 1 { p = next + 11 }
+        else {
+            put(mut t, p + 3, v > 4)
+            if v <= 4 {
+                put(mut t, p + 4, v != 2)
+                if v != 2 { put(mut t, p + 5, v == 4) }
+            } else {
+                put(mut t, p + 6, v > 10)
+                if v <= 10 {
+                    put(mut t, p + 7, v > 6)
+                    if v <= 6 { put_given(mut t, 159, v == 6) }
+                    else { put_given(mut t, 165, v >= 9); put_given(mut t, 145, v & 1 == 0) }
+                } else {
+                    let c: u64 = if v < 19 { 0 } else if v < 35 { 1 } else if v < 67 { 2 } else { 3 }
+                    put(mut t, p + 8, c > 1)
+                    put(mut t, p + (if c > 1 { 10u64 } else { 9 }), c & 1 != 0)
+                    let rest = v - EXTRA_AT[c]
+                    for i in 0..EXTRA_BITS[c] { put_given(mut t, EXTRA_PROB[c * 11 + i.to_u64()].to_u32(), (rest >> (EXTRA_BITS[c] - 1 - i)) & 1 != 0) }
+                }
+            }
+            p = next + 22
+        }
+        put_given(mut t, 128, l < 0)
+        if n < 16 { put(mut t, p, n < end) }
+    }
+    true
+}
+
+/// Move `probs` to what the tokens so far suggest, where that pays for sending the change.
+/// `changed` receives which ones moved from the defaults.
+@overflow(wrap)
+priv fn fit_probs(r: Rates, seen: [u32], mut probs: [u8], mut changed: [u8]) {
+    for i in 0..PROBS {
+        let all = seen[i * 2].to_u64()
+        let ones = seen[i * 2 + 1].to_u64()
+        let old = TOKEN_PROB[i].to_u64()
+        let new = if all == 0 { old } else { let v = 255 - ones * 255 / all; if v == 0 { 1u64 } else { v } }
+        let flag = UPDATE_PROB[i].to_u64()
+        let zero = r.zero.view_of()
+        let stay = (all - ones) * zero[old].to_u64() + ones * zero[256 - old].to_u64() + zero[flag].to_u64()
+        let move_ = (all - ones) * zero[new].to_u64() + ones * zero[256 - new].to_u64() + zero[256 - flag].to_u64() + 8 * 256
+        let better = move_ < stay
+        probs[i] = (if better { new } else { old }).to_u8()
+        changed[i] = if better { 1u8 } else { 0u8 }
+    }
+}

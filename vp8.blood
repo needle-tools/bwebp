@@ -1,0 +1,261 @@
+namespace bwebp
+
+/// A macroblock with the pixels around it, 32 bytes to a row: luma at `LUMA`, U and V side by side
+/// below. The row above and the column to the left of each hold their neighbours.
+const SPAN8: u64 = 32
+const LUMA: u64 = 33
+const CHROMA_U: u64 = 577
+const CHROMA_V: u64 = 593
+const BLOCK: u64 = 864
+
+/// Order in which coefficients are sent.
+const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+/// The predictors of whole blocks.
+const BY_DC: u32 = 0
+const BY_SLOPE: u32 = 1
+const BY_TOP: u32 = 2
+const BY_LEFT: u32 = 3
+
+@inline(always)
+@overflow(wrap)
+priv fn clip(v: i32) -> u8 { (if v < 0 { 0i32 } else if v > 255 { 255i32 } else { v }).to_u8() }
+
+/// Predict a square of `size` pixels at `at` from its neighbours in `from`. `above` and `beside` say
+/// whether there are any; those outside the picture have fixed values.
+@overflow(wrap)
+priv fn predict_square(mode: u32, from: [u8], at: u64, size: u64, above: bool, beside: bool, mut to: [u8]) {
+    if mode == BY_DC {
+        let sum: u32 = 0
+        if above { for i in 0..size { sum += from[at - SPAN8 + i].to_u32() } }
+        if beside { for i in 0..size { sum += from[at - 1 + i * SPAN8].to_u32() } }
+        let n = size.to_u32()
+        let v = if above && beside { (sum + n) / (2 * n) } else if above || beside { (sum + n / 2) / n } else { 128u32 }
+        for y in 0..size { for x in 0..size { to[at + y * SPAN8 + x] = v.to_u8() } }
+    } else if mode == BY_TOP {
+        for y in 0..size { for x in 0..size { to[at + y * SPAN8 + x] = from[at - SPAN8 + x] } }
+    } else if mode == BY_LEFT {
+        for y in 0..size { let v = from[at + y * SPAN8 - 1]; for x in 0..size { to[at + y * SPAN8 + x] = v } }
+    } else {
+        let corner = from[at - SPAN8 - 1].to_i32()
+        for y in 0..size {
+            let d = from[at + y * SPAN8 - 1].to_i32() - corner
+            for x in 0..size { to[at + y * SPAN8 + x] = clip(from[at - SPAN8 + x].to_i32() + d) }
+        }
+    }
+}
+
+/// How each directional 4x4 predictor picks from the averages of three neighbours along the edge
+/// (0 to 15) and of two (16 to 31), a row at a time. The edge runs from the lower left to the upper right.
+const PICK: [u8; 112] = [
+    5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8,
+    3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0,
+    4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5, 1, 2, 3, 4,
+    21, 22, 23, 24, 4, 5, 6, 7, 3, 21, 22, 23, 2, 4, 5, 6,
+    6, 7, 8, 9, 7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12,
+    22, 23, 24, 25, 6, 7, 8, 9, 23, 24, 25, 10, 7, 8, 9, 11,
+    20, 4, 5, 6, 19, 3, 20, 4, 18, 2, 19, 3, 17, 1, 18, 2,
+]
+/// The predictor that goes up from the lower left, which also repeats the last pixel on the left.
+const PICK_UP: [u8; 16] = [19, 2, 18, 1, 18, 1, 17, 0, 17, 0, 16, 16, 16, 16, 16, 16]
+
+@inline(always)
+@overflow(wrap)
+priv fn pick(three: simd<u8, 16>, two: simd<u8, 16>, table: [u8], at: u64) -> simd<u8, 16> {
+    // Indices past the end of a table give 0, so each lookup only answers for its own.
+    let i = load(table, at)
+    std.simd.u8x16.swizzle(three, i) | std.simd.u8x16.swizzle(two, i ^ splat(16u8))
+}
+
+/// All ten predictions of the 4x4 block at `at`, 16 bytes each: average, slope, top, left, then
+/// down-right, vertical-right, down-left, vertical-left, horizontal-down and horizontal-up.
+@inline(always)
+@overflow(wrap)
+priv fn predict_small(px: [u8], at: u64, mut to: [u8]) {
+    let up = at - SPAN8
+    let edge = [0u8; 16]
+    edge[0] = px[at + 95]
+    edge[1] = px[at + 95]
+    edge[2] = px[at + 63]
+    edge[3] = px[at + 31]
+    edge[4] = px[at - 1]
+    for i in 0..9u64 { edge[5 + i] = px[up - 1 + i] }
+    edge[14] = edge[13]
+    edge[15] = edge[13]
+    let a = std.simd.u8x16.load(edge, 0)
+    let zero = splat(0u8)
+    let b = std.simd.u8x16.alignr(a, zero, 1)
+    let c = std.simd.u8x16.alignr(a, zero, 2)
+    let one = splat(1u8)
+    let two = (a | b) - (((a ^ b) >> one) & splat(127u8))
+    let far = (a & c) + (((a ^ c) >> one) & splat(127u8))
+    let three = (far | b) - (((far ^ b) >> one) & splat(127u8))
+    let sum: u32 = 4
+    for i in 0..4u64 { sum += edge[1 + i].to_u32() + edge[6 + i].to_u32() }
+    std.simd.u8x16.store(splat((sum >> 3).to_u8()), mut to, 0)
+    let corner = edge[5].to_i32()
+    for y in 0..4u64 {
+        let d = px[at + y * SPAN8 - 1].to_i32() - corner
+        for x in 0..4u64 { to[16 + y * 4 + x] = clip(px[up + x].to_i32() + d) }
+    }
+    for m in 0..7u64 { std.simd.u8x16.store(pick(three, two, PICK, m * 16), mut to, 32 + m * 16) }
+    std.simd.u8x16.store(pick(three, two, PICK_UP, 0), mut to, 144)
+}
+
+/// The transform of a 4x4 block's difference `d`, twice the size of an orthonormal one.
+@inline(always)
+@overflow(wrap)
+priv fn transform(d: [i32; 16], mut out: [i32; 16]) {
+    let t = [0i32; 16]
+    for i in 0..4u64 {
+        let k = i * 4
+        let a0 = d[k] + d[k + 3]
+        let a1 = d[k + 1] + d[k + 2]
+        let a2 = d[k + 1] - d[k + 2]
+        let a3 = d[k] - d[k + 3]
+        t[k] = (a0 + a1) * 8
+        t[k + 1] = (a2 * 2217 + a3 * 5352 + 1812) >> 9
+        t[k + 2] = (a0 - a1) * 8
+        t[k + 3] = (a3 * 2217 - a2 * 5352 + 937) >> 9
+    }
+    for i in 0..4u64 {
+        let a0 = t[i] + t[12 + i]
+        let a1 = t[4 + i] + t[8 + i]
+        let a2 = t[4 + i] - t[8 + i]
+        let a3 = t[i] - t[12 + i]
+        out[i] = (a0 + a1 + 7) >> 4
+        out[4 + i] = ((a2 * 2217 + a3 * 5352 + 12000) >> 16) + (if a3 != 0 { 1i32 } else { 0 })
+        out[8 + i] = (a0 - a1 + 7) >> 4
+        out[12 + i] = (a3 * 2217 - a2 * 5352 + 51000) >> 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn by_cos(v: i32) -> i32 { ((v * 20091) >> 16) + v }
+@inline(always)
+@overflow(wrap)
+priv fn by_sin(v: i32) -> i32 { (v * 35468) >> 16 }
+
+/// What a decoder makes of coefficients `c`, added to the prediction `from` and stored in `to`.
+@inline(always)
+@overflow(wrap)
+priv fn restore(c: [i32; 16], from: [u8], at: u64, stride: u64, mut to: [u8], place: u64) {
+    let t = [0i32; 16]
+    for i in 0..4u64 {
+        let a = c[i] + c[8 + i]
+        let b = c[i] - c[8 + i]
+        let e = by_sin(c[4 + i]) - by_cos(c[12 + i])
+        let d = by_cos(c[4 + i]) + by_sin(c[12 + i])
+        t[i] = a + d
+        t[4 + i] = b + e
+        t[8 + i] = b - e
+        t[12 + i] = a - d
+    }
+    for y in 0..4u64 {
+        let k = y * 4
+        let dc = t[k] + 4
+        let a = dc + t[k + 2]
+        let b = dc - t[k + 2]
+        let e = by_sin(t[k + 1]) - by_cos(t[k + 3])
+        let d = by_cos(t[k + 1]) + by_sin(t[k + 3])
+        let f = at + y * stride
+        let o = place + y * SPAN8
+        to[o] = clip(from[f].to_i32() + ((a + d) >> 3))
+        to[o + 1] = clip(from[f + 1].to_i32() + ((b + e) >> 3))
+        to[o + 2] = clip(from[f + 2].to_i32() + ((b - e) >> 3))
+        to[o + 3] = clip(from[f + 3].to_i32() + ((a - d) >> 3))
+    }
+}
+
+/// The second transform, over the averages of a macroblock's 16 luma blocks.
+@overflow(wrap)
+priv fn transform_means(d: [i32; 16], mut out: [i32; 16]) {
+    let t = [0i32; 16]
+    for i in 0..4u64 {
+        let k = i * 4
+        let a0 = d[k] + d[k + 2]
+        let a1 = d[k + 1] + d[k + 3]
+        let a2 = d[k + 1] - d[k + 3]
+        let a3 = d[k] - d[k + 2]
+        t[k] = a0 + a1
+        t[k + 1] = a3 + a2
+        t[k + 2] = a3 - a2
+        t[k + 3] = a0 - a1
+    }
+    for i in 0..4u64 {
+        let a0 = t[i] + t[8 + i]
+        let a1 = t[4 + i] + t[12 + i]
+        let a2 = t[4 + i] - t[12 + i]
+        let a3 = t[i] - t[8 + i]
+        out[i] = (a0 + a1) >> 1
+        out[4 + i] = (a3 + a2) >> 1
+        out[8 + i] = (a3 - a2) >> 1
+        out[12 + i] = (a0 - a1) >> 1
+    }
+}
+
+@overflow(wrap)
+priv fn restore_means(c: [i32; 16], mut out: [i32; 16]) {
+    let t = [0i32; 16]
+    for i in 0..4u64 {
+        let a0 = c[i] + c[12 + i]
+        let a1 = c[4 + i] + c[8 + i]
+        let a2 = c[4 + i] - c[8 + i]
+        let a3 = c[i] - c[12 + i]
+        t[i] = a0 + a1
+        t[8 + i] = a0 - a1
+        t[4 + i] = a3 + a2
+        t[12 + i] = a3 - a2
+    }
+    for i in 0..4u64 {
+        let k = i * 4
+        let dc = t[k] + 3
+        let a0 = dc + t[k + 3]
+        let a1 = t[k + 1] + t[k + 2]
+        let a2 = t[k + 1] - t[k + 2]
+        let a3 = dc - t[k + 3]
+        out[k] = (a0 + a1) >> 3
+        out[k + 1] = (a3 + a2) >> 3
+        out[k + 2] = (a0 - a1) >> 3
+        out[k + 3] = (a3 - a2) >> 3
+    }
+}
+
+/// Steps for the first coefficient of a block and for the others.
+@derive(Copy)
+priv struct Steps { dc: i32, ac: i32, dc_by: i32, ac_by: i32, dc_up: i32, ac_up: i32 }
+
+/// `dc_up` and `ac_up` are what is added before rounding down, in 1/256 of a step.
+@overflow(wrap)
+priv fn steps_of(dc: i32, ac: i32, dc_up: i32, ac_up: i32) -> Steps {
+    Steps { dc, ac, dc_by: 131072 / dc, ac_by: 131072 / ac, dc_up: dc_up << 9, ac_up: ac_up << 9 }
+}
+
+/// Quantize `c` from coefficient `first` on. `levels` gets them in sending order, `c` what the
+/// decoder will see. Returns how many have to be sent.
+@inline(always)
+@overflow(wrap)
+priv fn quantize(mut c: [i32; 16], s: Steps, first: u64, mut levels: [i16; 16]) -> u64 {
+    let l = [0i32; 16]
+    for i in 0..16u64 {
+        let by = if i == 0 { s.dc_by } else { s.ac_by }
+        let up = if i == 0 { s.dc_up } else { s.ac_up }
+        let step = if i == 0 { s.dc } else { s.ac }
+        let v = c[i]
+        let a = if v < 0 { 0 - v } else { v }
+        let q = (a * by + up) >> 17
+        let m = if q > 2047 { 2047i32 } else { q }
+        let r = if v < 0 { 0 - m } else { m }
+        l[i] = r
+        c[i] = r * step
+    }
+    if first == 1 { l[0] = 0; c[0] = 0 }
+    let end: u64 = 0
+    for n in 0..16u64 {
+        let v = l[ZIGZAG[n].to_u64()]
+        levels[n] = v.to_i16()
+        if v != 0 { end = n + 1 }
+    }
+    end
+}
