@@ -92,8 +92,8 @@ priv fn cache_key(p: u32) -> u64 { ((p * 0x1e35a7bd) >> (32 - CACHE_BITS)).to_u6
 @overflow(wrap)
 priv fn alone(p: u32, price: [u32], cache: [u32]) -> u64 {
     let key = cache_key(p)
-    if cache.len() > 0 && cache[key] == p { return price[280 + key].to_u64() }
-    (price[((p >> 8) & 255).to_u64()] + price[RED + ((p >> 16) & 255).to_u64()] + price[BLUE + (p & 255).to_u64()] + price[ALPHA + (p >> 24).to_u64()]).to_u64()
+    if cache.len() > 0 && cache[key] == p { return price[CACHE + key].to_u64() }
+    (price[GREEN + ((p >> 8) & 255).to_u64()] + price[RED + ((p >> 16) & 255).to_u64()] + price[BLUE + (p & 255).to_u64()] + price[ALPHA + (p >> 24).to_u64()]).to_u64()
 }
 
 /// The token for pixel `p` on its own, which the cache then remembers.
@@ -111,7 +111,7 @@ priv fn single(p: u32, mut cache: [u32]) -> u64 {
 priv fn copy_price(length: u64, code: u64, price: [u32]) -> u64 {
     let l = prefix(length)
     let d = prefix(code)
-    (price[256 + l.symbol] + price[DIST + d.symbol]).to_u64() + (l.bits + d.bits) * 256
+    (price[LENGTH + l.symbol] + price[DIST + d.symbol]).to_u64() + (l.bits + d.bits) * 256
 }
 
 /// Running sums of what the next pixels cost on their own, filled as far as they are asked for.
@@ -434,7 +434,7 @@ priv fn cheapest(options: [u64], w: u64, prices: [u32], plan: Plan, mut tokens: 
     for g in 0..count {
         for k in 1..257u64 {
             let l = prefix(k)
-            spans[g * 257 + k] = prices[g * TABLE + 256 + l.symbol].to_u64() + l.bits * 256
+            spans[g * 257 + k] = prices[g * TABLE + LENGTH + l.symbol].to_u64() + l.bits * 256
         }
     }
     let tiled = plan.group.len() > 0
@@ -457,8 +457,8 @@ priv fn cheapest(options: [u64], w: u64, prices: [u32], plan: Plan, mut tokens: 
     for e in options {
         if e < COPY {
             let price = prices[g * TABLE..(g + 1) * TABLE]
-            let c = cost[j] + (if e >= CACHED { price[280 + ((e >> 32) & 0xffff)] } else {
-                price[(e >> 8) & 255] + price[RED + ((e >> 16) & 255)] + price[BLUE + (e & 255)] + price[ALPHA + ((e >> 24) & 255)]
+            let c = cost[j] + (if e >= CACHED { price[CACHE + ((e >> 32) & 0xffff)] } else {
+                price[GREEN + ((e >> 8) & 255)] + price[RED + ((e >> 16) & 255)] + price[BLUE + (e & 255)] + price[ALPHA + ((e >> 24) & 255)]
             }).to_u64()
             j += 1
             if c <= cost[j] { cost[j] = c; step[j] = e }
