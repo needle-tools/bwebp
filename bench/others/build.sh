@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build the other encoders as libraries with bwebp's `bwebp_file`, for frontier.c. usage: bench/others/build.sh OUT
+# Build the other encoders as libraries with bwebp's `bwebp_file`, for frontier.c, and those that write
+# animations with a `bwebp_film`, for films.c. usage: bench/others/build.sh OUT
 # Needs Blood, cargo, go and dotnet. The effort picks the encoder and its level: 100 x which, plus the level.
 #   rs    1 image-webp, 2 zenwebp, 3 webp-rust, 4 oxideav-webp
 #   go    5 nativewebp, 6 kolesa-team/go-webp, 7 akazwz/webp (0 default, 1 fastest), 8 webp-go-pure

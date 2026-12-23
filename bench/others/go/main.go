@@ -6,6 +6,7 @@ import "C"
 import (
 	"bytes"
 	"image"
+	"time"
 	"unsafe"
 
 	"github.com/HugoSmits86/nativewebp"
@@ -51,6 +52,40 @@ func bwebp_file(data unsafe.Pointer, room uint64, w, h, quality, effort, exact u
 		return 0
 	}
 	return uint32(copy(all, out))
+}
+
+// A lossless animation. The file replaces the frames in data.
+//
+//export bwebp_film
+func bwebp_film(data unsafe.Pointer, room uint64, w, h, count, ms, effort uint32) uint32 {
+	all := unsafe.Slice((*byte)(data), room)
+	size := int(w * h * 4)
+	var out bytes.Buffer
+	var frames []image.Image
+	for i := range int(count) {
+		frames = append(frames, &image.NRGBA{Pix: all[i*size : (i+1)*size : (i+1)*size], Stride: int(w) * 4, Rect: image.Rect(0, 0, int(w), int(h))})
+	}
+	var err error
+	switch level := int(effort % 100); effort / 100 {
+	case 5:
+		film := &nativewebp.Animation{Images: frames, Durations: make([]uint, count), Disposals: make([]uint, count)}
+		for i := range film.Durations {
+			film.Durations[i] = uint(ms)
+		}
+		err = nativewebp.EncodeAll(&out, film, &nativewebp.Options{CompressionLevel: nativewebp.CompressionLevel(level)})
+	case 7:
+		film := &akazwz.Animation{Images: frames}
+		for range frames {
+			film.Delay = append(film.Delay, time.Duration(ms)*time.Millisecond)
+		}
+		err = akazwz.EncodeAll(&out, film, &akazwz.Options{Lossless: true, Compression: akazwz.CompressionLevel(-level)})
+	default:
+		return 0
+	}
+	if err != nil || out.Len() > len(all) {
+		return 0
+	}
+	return uint32(copy(all, out.Bytes()))
 }
 
 func main() {}

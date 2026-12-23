@@ -22,4 +22,32 @@ public static unsafe class One
         }
         catch { return 0; }
     }
+
+    // A lossless animation. The file replaces the frames in data.
+    [UnmanagedCallersOnly(EntryPoint = "bwebp_film")]
+    public static uint Film(byte* data, ulong room, uint w, uint h, uint count, uint ms, uint effort)
+    {
+        try
+        {
+            int size = (int)(w * h * 4);
+            using var film = Image.LoadPixelData<Rgba32>(How, new ReadOnlySpan<byte>(data, size), (int)w, (int)h);
+            for (int i = 1; i < count; i++)
+            {
+                using var next = Image.LoadPixelData<Rgba32>(How, new ReadOnlySpan<byte>(data + (long)size * i, size), (int)w, (int)h);
+                film.Frames.AddFrame(next.Frames.RootFrame);
+            }
+            foreach (var frame in film.Frames)
+            {
+                var about = frame.Metadata.GetWebpMetadata();
+                about.FrameDelay = ms;
+                about.BlendMethod = WebpBlendMethod.Source;
+            }
+            using var o = new MemoryStream();
+            film.Save(o, new WebpEncoder { FileFormat = WebpFileFormatType.Lossless, Method = (WebpEncodingMethod)(effort % 100), TransparentColorMode = WebpTransparentColorMode.Preserve, SkipMetadata = true });
+            if (o.Length > (long)room) return 0;
+            o.GetBuffer().AsSpan(0, (int)o.Length).CopyTo(new Span<byte>(data, (int)room));
+            return (uint)o.Length;
+        }
+        catch { return 0; }
+    }
 }
