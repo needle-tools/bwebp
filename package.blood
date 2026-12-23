@@ -1,0 +1,8 @@
+/// `bwebp`: a fast lossless WebP (VP8L) encoder for screenshots.
+Package {
+    name: "bwebp"
+    version: "0.1.0"
+    src: "."
+    entry: "bwebp.main"
+    ffi: Ffi { symbols: ["bwebp_*"] }
+}

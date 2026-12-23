@@ -1,0 +1,268 @@
+namespace bwebp
+
+/// Prediction tiles are 32 pixels wide and high.
+const TILE_BITS: u64 = 5
+/// Spare bytes after a picture, so whole vectors can run past the last pixel.
+const PAD: u64 = 64
+
+@inline(always)
+priv fn splat(x: u8) -> simd<u8, 16> { std.simd.u8x16.splat(x) }
+
+@inline(always)
+priv fn load(px: [u8], at: u64) -> simd<u8, 16> { std.simd.u8x16.load(px, at) }
+
+/// RGBA bytes to VP8L's word order (B, G, R, A in memory), and whether every pixel is opaque.
+/// Without `exact`, fully transparent pixels lose their hidden colour.
+@overflow(wrap)
+priv fn to_bgra(rgba: [u8], exact: bool, mut out: [u8]) -> bool {
+    let n = rgba.len()
+    let order = std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let alpha = std.simd.u8x16.from_array([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15])
+    let all = splat(255u8)
+    let zero = splat(0u8)
+    let at: u64 = 0
+    while at + 16 <= n {
+        let v = load(rgba, at)
+        let a = std.simd.u8x16.swizzle(v, alpha)
+        all &= a
+        let p = std.simd.u8x16.swizzle(v, order)
+        let q = if exact { p } else { std.simd.u8x16.select(a == zero, zero, p) }
+        std.simd.u8x16.store(q, mut out, at)
+        at += 16
+    }
+    let opaque = (all == splat(255u8)).bitmask() == 0xffff
+    while at < n {
+        let a = rgba[at + 3]
+        let keep = exact || a != 0u8
+        out[at] = if keep { rgba[at + 2] } else { 0u8 }
+        out[at + 1] = if keep { rgba[at + 1] } else { 0u8 }
+        out[at + 2] = if keep { rgba[at] } else { 0u8 }
+        out[at + 3] = a
+        if a != 255u8 { opaque = false }
+        at += 4
+    }
+    opaque
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn average(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    (a & b) + (((a ^ b) & splat(0xfeu8)) >> splat(1u8))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn distance4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u32, 4> {
+    let d = std.simd.u8x16.sat_sub(a, b) | std.simd.u8x16.sat_sub(b, a)
+    std.simd.u8x16.udot(std.simd.u32x4.splat(0u32), d, splat(1u8))
+}
+
+/// VP8L predictor `mode` for the four pixels at `at`, away from the first row and column.
+@inline(always)
+@overflow(wrap)
+priv fn predict(mode: u32, px: [u8], at: u64, stride: u64) -> simd<u8, 16> {
+    if mode == 0 { return std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]) }
+    if mode == 1 { return load(px, at - 4) }
+    if mode == 2 { return load(px, at - stride) }
+    if mode == 3 { return load(px, at - stride + 4) }
+    if mode == 4 { return load(px, at - stride - 4) }
+    let l = load(px, at - 4)
+    let t = load(px, at - stride)
+    if mode == 5 { return average(average(l, load(px, at - stride + 4)), t) }
+    if mode == 7 { return average(l, t) }
+    if mode == 9 { return average(t, load(px, at - stride + 4)) }
+    let tl = load(px, at - stride - 4)
+    if mode == 6 { return average(l, tl) }
+    if mode == 8 { return average(tl, t) }
+    if mode == 10 { return average(average(l, tl), average(t, load(px, at - stride + 4))) }
+    if mode == 11 {
+        // Take the left pixel when the picture changes more from left to right.
+        let pick = distance4(t, tl) < distance4(l, tl)
+        let m = pick.bitmask()
+        let mask = SELECT[(m & 15).to_u64()]
+        let v = std.simd.u8x16.from_array(mask)
+        return (l & v) | (t & ~v)
+    }
+    if mode == 12 {
+        let up = std.simd.u8x16.sat_sub(t, tl)
+        let down = std.simd.u8x16.sat_sub(tl, t)
+        return std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(l, up), down)
+    }
+    let a = average(l, t)
+    let half = splat(0x7fu8)
+    let up = (std.simd.u8x16.sat_sub(a, tl) >> splat(1u8)) & half
+    let down = (std.simd.u8x16.sat_sub(tl, a) >> splat(1u8)) & half
+    std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(a, up), down)
+}
+
+const SELECT: [[u8; 16]; 16] = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0],
+    [255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0],
+    [255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0],
+    [0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0],
+    [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255],
+    [255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255],
+    [0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255],
+    [255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255],
+    [0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255],
+    [255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255],
+    [0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+    [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+]
+
+/// Subtract the prediction, then green from red and blue.
+@inline(always)
+@overflow(wrap)
+priv fn residual4(mode: u32, px: [u8], at: u64, stride: u64) -> simd<u8, 16> {
+    let d = load(px, at) - predict(mode, px, at, stride)
+    d - std.simd.u8x16.swizzle(d, std.simd.u8x16.from_array([1, 128, 1, 128, 5, 128, 5, 128, 9, 128, 9, 128, 13, 128, 13, 128]))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn span_of(mode: u32, px: [u8], stride: u64, from: u64, to: u64, mut out: [u8]) {
+    let at = from
+    while at < to {
+        std.simd.u8x16.store(residual4(mode, px, at, stride), mut out, at)
+        at += 16
+    }
+}
+
+/// Residuals for the bytes `from..to` of one row. Up to 12 bytes after `to` are overwritten too.
+priv fn residual_span(mode: u32, px: [u8], stride: u64, from: u64, to: u64, mut out: [u8]) {
+    match mode {
+        0 => span_of(0, px, stride, from, to, mut out),
+        1 => span_of(1, px, stride, from, to, mut out),
+        2 => span_of(2, px, stride, from, to, mut out),
+        3 => span_of(3, px, stride, from, to, mut out),
+        4 => span_of(4, px, stride, from, to, mut out),
+        5 => span_of(5, px, stride, from, to, mut out),
+        6 => span_of(6, px, stride, from, to, mut out),
+        7 => span_of(7, px, stride, from, to, mut out),
+        8 => span_of(8, px, stride, from, to, mut out),
+        9 => span_of(9, px, stride, from, to, mut out),
+        10 => span_of(10, px, stride, from, to, mut out),
+        11 => span_of(11, px, stride, from, to, mut out),
+        12 => span_of(12, px, stride, from, to, mut out),
+        _ => span_of(13, px, stride, from, to, mut out),
+    }
+}
+
+/// Roughly how many bits the residuals of a tile take: the bit length of every channel, summed
+/// over every `step`th row.
+@inline(always)
+@overflow(wrap)
+priv fn cost_of(mode: u32, px: [u8], stride: u64, from: u64, to: u64, rows: u64, step: u64) -> u32 {
+    let sum = std.simd.u32x4.splat(0u32)
+    let zero = splat(0u8)
+    let one = splat(1u8)
+    let row: u64 = 0
+    while row < rows {
+        let at = from + row * stride
+        let end = to + row * stride
+        while at < end {
+            let d = residual4(mode, px, at, stride)
+            let m = std.simd.u8x16.min(d, zero - d)
+            let a = m | (m >> one)
+            let b = a | (a >> splat(2u8))
+            let c = b | (b >> splat(4u8))
+            sum = std.simd.u8x16.udot(sum, std.simd.u8x16.popcount(c), one)
+            at += 16
+        }
+        row += step
+    }
+    sum.reduce_add()
+}
+
+priv fn tile_cost(mode: u32, px: [u8], stride: u64, from: u64, to: u64, rows: u64, step: u64) -> u32 {
+    match mode {
+        1 => cost_of(1, px, stride, from, to, rows, step),
+        2 => cost_of(2, px, stride, from, to, rows, step),
+        3 => cost_of(3, px, stride, from, to, rows, step),
+        4 => cost_of(4, px, stride, from, to, rows, step),
+        5 => cost_of(5, px, stride, from, to, rows, step),
+        6 => cost_of(6, px, stride, from, to, rows, step),
+        7 => cost_of(7, px, stride, from, to, rows, step),
+        8 => cost_of(8, px, stride, from, to, rows, step),
+        9 => cost_of(9, px, stride, from, to, rows, step),
+        10 => cost_of(10, px, stride, from, to, rows, step),
+        11 => cost_of(11, px, stride, from, to, rows, step),
+        12 => cost_of(12, px, stride, from, to, rows, step),
+        _ => cost_of(13, px, stride, from, to, rows, step),
+    }
+}
+
+/// Pick a predictor per tile. `raw[t]` is what tile `t` costs in 1/256 bits without one; a tile
+/// that already compresses well keeps mode 0, which leaves its pixels matchable.
+/// Returns how many tiles are predicted.
+@overflow(wrap)
+priv fn choose_modes(px: [u8], w: u64, h: u64, raw: [u64], mut modes: [u8]) -> u64 {
+    let stride = w * 4
+    let side: u64 = 1 << TILE_BITS
+    let tw = (w + side - 1) >> TILE_BITS
+    let th = (h + side - 1) >> TILE_BITS
+    let picked: u64 = 0
+    let last: u32 = 12
+    for ty in 0..th {
+        let y0 = if ty == 0 { 1u64 } else { ty * side }
+        let y1 = if (ty + 1) * side < h { (ty + 1) * side } else { h }
+        for tx in 0..tw {
+            let t = ty * tw + tx
+            let x0 = if tx == 0 { 1u64 } else { tx * side }
+            let x1 = if (tx + 1) * side < w { (tx + 1) * side } else { w }
+            if x1 <= x0 || y1 <= y0 { continue }
+            let area = (x1 - x0) * (y1 - y0)
+            if raw[t] < area * 256 * 3 / 2 { continue }
+            let rows = y1 - y0
+            let step: u64 = if rows >= 16 { 4 } else { 1 }
+            let from = (y0 * w + x0) * 4
+            let to = (y0 * w + x1) * 4
+            let best = tile_cost(last, px, stride, from, to, rows, step)
+            let mode = last
+            for m in 1..14u32 {
+                if m == last { continue }
+                let c = tile_cost(m, px, stride, from, to, rows, step)
+                if c < best { best = c; mode = m }
+            }
+            last = mode
+            let sampled = (rows + step - 1) / step * (x1 - x0)
+            // A channel costs about its bit length, plus a little to say which length it is.
+            let bits = (best.to_u64() * 256 + sampled * 256 * 2) * area / sampled
+            if bits < raw[t] {
+                modes[t] = mode.to_u8()
+                picked += 1
+            }
+        }
+    }
+    picked
+}
+
+/// The predicted picture.
+@overflow(wrap)
+priv fn residuals(px: [u8], w: u64, h: u64, modes: [u8], mut out: [u8]) {
+    let stride = w * 4
+    let side: u64 = 1 << TILE_BITS
+    let tw = (w + side - 1) >> TILE_BITS
+    // The first pixel is predicted as opaque black, the rest of its row from the left.
+    std.simd.u8x16.store(residual4(0, px, 0, stride), mut out, 0)
+    residual_span(1, px, stride, 4, stride, mut out)
+    for y in 1..h {
+        let row = y * stride
+        residual_span(2, px, stride, row, row + 4, mut out)
+        let tiles = (y >> TILE_BITS) * tw
+        let x: u64 = 1
+        while x < w {
+            let tx = x >> TILE_BITS
+            let mode = modes[tiles + tx]
+            let end = tx + 1
+            while end < tw && modes[tiles + end] == mode { end += 1 }
+            let x1 = if end * side < w { end * side } else { w }
+            residual_span(mode.to_u32(), px, stride, row + x * 4, row + x1 * 4, mut out)
+            x = x1
+        }
+    }
+}

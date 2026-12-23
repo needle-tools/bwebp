@@ -1,0 +1,433 @@
+namespace bwebp
+
+pub const MAX_SIDE: u64 = 16384
+
+/// One histogram or code table holds the five VP8L alphabets one after another.
+const GREEN: u64 = 0
+const RED: u64 = 1304
+const BLUE: u64 = 1560
+const ALPHA: u64 = 1816
+const DIST: u64 = 2072
+const TABLE: u64 = 2112
+/// Huffman groups are assigned to tiles of 64 pixels.
+const GROUP_BITS: u64 = 6
+const MAX_GROUPS: u64 = 16
+const FIRST_DEPTH: u64 = 8
+
+@derive(Copy)
+priv struct Prefix { symbol: u64, bits: u64, extra: u64 }
+
+/// VP8L's code for lengths and distances: a symbol for the range and extra bits within it.
+@inline(always)
+@overflow(wrap)
+priv fn prefix(value: u64) -> Prefix {
+    let v = value - 1
+    if v < 4 { return Prefix { symbol: v, bits: 0, extra: 0 } }
+    let bits = 62 - v.leading_zeros()
+    Prefix { symbol: bits * 2 + 2 + ((v >> bits) & 1) - 0, bits, extra: v & ((1 << bits) - 1) }
+}
+
+/// `log2` in 1/256 bits, for whole numbers.
+priv struct Logs { table: Vec<u32> }
+
+@overflow(wrap)
+priv fn logs_new() -> Logs {
+    // Squaring a number doubles its logarithm, which yields one binary digit at a time.
+    let table: Vec<u32> = Vec.filled(4096, 0u32)
+    for i in 2..4096u64 {
+        let top = 63 - i.leading_zeros()
+        let m = i << (30 - top)
+        let r = top
+        for _ in 0..8u32 {
+            m = (m * m) >> 30
+            r <<= 1
+            if m >= (1 << 31) { m >>= 1; r |= 1 }
+        }
+        table[i] = r.to_u32()
+    }
+    Logs { table }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn log2(logs: [u32], v: u32) -> u32 {
+    if v < 4096 { return logs[v.to_u64()] }
+    let down = 20 - v.leading_zeros()
+    logs[(v >> down).to_u64()] + (down << 8)
+}
+
+/// What every symbol of a histogram costs, in 1/256 bits.
+@overflow(wrap)
+priv fn prices(logs: [u32], counts: [u32], mut out: [u32]) {
+    let bounds = [GREEN, RED, BLUE, ALPHA, DIST, TABLE]
+    for a in 0..5u64 {
+        let sum: u32 = 0
+        for i in bounds[a]..bounds[a + 1] { sum += counts[i] }
+        let whole = log2(logs, sum)
+        for i in bounds[a]..bounds[a + 1] {
+            // A symbol this group never saw would have to be added to its code.
+            out[i] = if counts[i] == 0 { whole + 2048 } else { whole - log2(logs, counts[i]) }
+        }
+    }
+}
+
+/// The size of everything a histogram describes, with its code, in 1/256 bits.
+@overflow(wrap)
+priv fn size_of(logs: [u32], counts: [u32]) -> u64 {
+    let bounds = [GREEN, RED, BLUE, ALPHA, DIST, TABLE]
+    let total: u64 = 0
+    for a in 0..5u64 {
+        let sum: u32 = 0
+        let own: u64 = 0
+        let used: u64 = 0
+        for i in bounds[a]..bounds[a + 1] {
+            let c = counts[i]
+            if c > 0 {
+                sum += c
+                own += c.to_u64() * log2(logs, c).to_u64()
+                used += 1
+            }
+        }
+        total += sum.to_u64() * log2(logs, sum).to_u64() - own + used * 5 * 256
+    }
+    total
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn count_token(token: u64, mut h: [u32]) {
+    if token >= COPY {
+        h[256 + prefix((token >> 32) & 0xffff).symbol] += 1
+        h[DIST + prefix(token & 0xffffffff).symbol] += 1
+    } else if token >= CACHED {
+        h[280 + ((token >> 32) & 0xffff)] += 1
+    } else {
+        h[(token >> 8) & 255] += 1
+        h[RED + ((token >> 16) & 255)] += 1
+        h[BLUE + (token & 255)] += 1
+        h[ALPHA + ((token >> 24) & 255)] += 1
+    }
+}
+
+/// Where each token starts, one square tile at a time.
+@derive(Copy)
+priv struct Spot { x: u64, y: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn step(s: Spot, token: u64, w: u64) -> Spot {
+    let x = s.x + (if token >= COPY { (token >> 32) & 0xffff } else { 1u64 })
+    if x < w { return Spot { x, y: s.y } }
+    Spot { x: x % w, y: s.y + x / w }
+}
+
+/// What the tokens starting in each prediction tile cost, in 1/256 bits.
+@overflow(wrap)
+priv fn tile_prices(logs: [u32], tokens: [u64], w: u64, h: u64, mut price: [u32]) -> Vec<u64> {
+    let side: u64 = 1 << TILE_BITS
+    let tw = (w + side - 1) >> TILE_BITS
+    let th = (h + side - 1) >> TILE_BITS
+    let counts = [0u32; 2112]
+    for t in tokens { count_token(t, mut counts) }
+    prices(logs, counts, mut price)
+    let out: Vec<u64> = Vec.filled(tw * th, 0u64)
+    let s = Spot { x: 0, y: 0 }
+    for t in tokens {
+        let at = (s.y >> TILE_BITS) * tw + (s.x >> TILE_BITS)
+        let c = if t >= COPY {
+            let l = prefix((t >> 32) & 0xffff)
+            let d = prefix(t & 0xffffffff)
+            (price[256 + l.symbol] + price[DIST + d.symbol]).to_u64() + (l.bits + d.bits) * 256
+        } else if t >= CACHED {
+            price[280 + ((t >> 32) & 0xffff)].to_u64()
+        } else {
+            (price[(t >> 8) & 255] + price[RED + ((t >> 16) & 255)] + price[BLUE + (t & 255)] + price[ALPHA + ((t >> 24) & 255)]).to_u64()
+        }
+        out[at] += c
+        s = step(s, t, w)
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn add_table(from: [u32], mut to: [u32]) {
+    let n = to.len()
+    let f = from[0..n]
+    for i in 0..n { to[i] += f[i] }
+}
+
+@overflow(wrap)
+priv fn dot(a: [u32], b: [u32]) -> u32 {
+    let n = a.len()
+    let c = b[0..n]
+    let sum: u32 = 0
+    for i in 0..n { sum += a[i] * c[i] }
+    sum
+}
+
+/// Sort tiles into groups that share Huffman codes: spread them by how busy they are, move each
+/// to the group that codes it best, then join groups whose codes don't pay for themselves.
+/// Returns the number of groups; `group[t]` is the group of tile `t`.
+@overflow(wrap)
+priv fn cluster(logs: [u32], hists: [u32], tiles: u64, mut group: [u8], mut merged: Vec<u32>) -> u64 {
+    merged.clear()
+    let order: Vec<u64> = Vec.with_capacity(tiles)
+    let whole = [0u32; 2112]
+    for t in 0..tiles { add_table(hists[t * TABLE..(t + 1) * TABLE], mut whole) }
+    let price: Vec<u32> = Vec.filled(TABLE * MAX_GROUPS, 0u32)
+    let costs = price.view_of_mut()
+    prices(logs, whole, mut costs[0..TABLE])
+    for t in 0..tiles {
+        let h = hists[t * TABLE..(t + 1) * TABLE]
+        let n: u32 = 0
+        for i in 0..RED { n += h[i] }
+        if n > 0 { order.push(((dot(h, costs[0..TABLE]) / n).to_u64() << 32) | t) }
+    }
+    order.sort()
+    let used = order.len()
+    let groups = if used / 8 + 1 < MAX_GROUPS { used / 8 + 1 } else { MAX_GROUPS }
+    for i in 0..used { group[order[i] & 0xffffffff] = (i * groups / used).to_u8() }
+    let sums: Vec<u32> = Vec.filled(TABLE * groups, 0u32)
+    for round in 0..3u32 {
+        let all = sums.view_of_mut()
+        for i in 0..all.len() { all[i] = 0 }
+        for o in order {
+            let t = o & 0xffffffff
+            let g = group[t].to_u64()
+            add_table(hists[t * TABLE..(t + 1) * TABLE], mut all[g * TABLE..(g + 1) * TABLE])
+        }
+        if round == 2 { break }
+        for g in 0..groups { prices(logs, all[g * TABLE..(g + 1) * TABLE], mut costs[g * TABLE..(g + 1) * TABLE]) }
+        for o in order {
+            let t = o & 0xffffffff
+            let h = hists[t * TABLE..(t + 1) * TABLE]
+            let best: u32 = 0xffffffff
+            for g in 0..groups {
+                let c = dot(h, costs[g * TABLE..(g + 1) * TABLE])
+                if c < best { best = c; group[t] = g.to_u8() }
+            }
+        }
+    }
+    // Join the pair that saves most, until none does.
+    let into: Vec<u64> = []
+    let size: Vec<u64> = []
+    for g in 0..groups { into.push(g); size.push(size_of(logs, sums.view_of()[g * TABLE..(g + 1) * TABLE])) }
+    let joined: Vec<u64> = Vec.filled(groups * groups, 0u64)
+    let both = [0u32; 2112]
+    for a in 0..groups { for b in 0..a {
+        for i in 0..TABLE { both[i] = sums[a * TABLE + i] + sums[b * TABLE + i] }
+        joined[a * groups + b] = size_of(logs, both)
+    } }
+    loop {
+        let save: u64 = 0
+        let pa: u64 = 0
+        let pb: u64 = 0
+        for a in 0..groups {
+            if into[a] != a { continue }
+            for b in 0..a {
+                if into[b] != b { continue }
+                let apart = size[a] + size[b]
+                let one = joined[a * groups + b]
+                if apart > one && apart - one > save { save = apart - one; pa = a; pb = b }
+            }
+        }
+        if save == 0 { break }
+        for i in 0..TABLE { let v = sums[pa * TABLE + i]; sums[pb * TABLE + i] += v }
+        for g in 0..groups { if into[g] == pa { into[g] = pb } }
+        size[pb] = joined[pa * groups + pb]
+        for g in 0..groups {
+            if into[g] != g || g == pb { continue }
+            for i in 0..TABLE { both[i] = sums[g * TABLE + i] + sums[pb * TABLE + i] }
+            let s = size_of(logs, both)
+            if g > pb { joined[g * groups + pb] = s } else { joined[pb * groups + g] = s }
+        }
+    }
+    let named: Vec<u64> = Vec.filled(groups, 0u64)
+    let count: u64 = 0
+    // A group no tile ended up in must not be written: the decoder counts groups by their use.
+    let kept: Vec<bool> = Vec.filled(groups, false)
+    for o in order { kept[into[group[o & 0xffffffff].to_u64()]] = true }
+    for g in 0..groups {
+        if into[g] == g && kept[g] {
+            named[g] = count
+            count += 1
+            for i in 0..TABLE { merged.push(sums[g * TABLE + i]) }
+        }
+    }
+    for t in 0..tiles { group[t] = named[into[group[t].to_u64()]].to_u8() }
+    count
+}
+
+@overflow(wrap)
+priv fn write_codes(mut b: Bits, counts: [u32], cache: u64, mut codes: [u32]) {
+    let green = 280 + (if cache > 0 { 1u64 << cache } else { 0u64 })
+    write_code(mut b, counts[0..green], mut codes[0..green])
+    write_code(mut b, counts[RED..BLUE], mut codes[RED..BLUE])
+    write_code(mut b, counts[BLUE..ALPHA], mut codes[BLUE..ALPHA])
+    write_code(mut b, counts[ALPHA..DIST], mut codes[ALPHA..DIST])
+    write_code(mut b, counts[DIST..TABLE], mut codes[DIST..TABLE])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_token(mut b: Bits, codes: [u32], token: u64) {
+    if token >= COPY {
+        let l = prefix((token >> 32) & 0xffff)
+        let d = prefix(token & 0xffffffff)
+        let lc = codes[256 + l.symbol].to_u64()
+        bits_put(mut b, (lc & 0xffff) | (l.extra << (lc >> 16)), (lc >> 16) + l.bits)
+        let dc = codes[DIST + d.symbol].to_u64()
+        bits_put(mut b, dc & 0xffff, dc >> 16)
+        bits_put(mut b, d.extra, d.bits)
+    } else if token >= CACHED {
+        let c = codes[280 + ((token >> 32) & 0xffff)].to_u64()
+        bits_put(mut b, c & 0xffff, c >> 16)
+    } else {
+        let g = codes[(token >> 8) & 255].to_u64()
+        let r = codes[RED + ((token >> 16) & 255)].to_u64()
+        bits_put(mut b, (g & 0xffff) | ((r & 0xffff) << (g >> 16)), (g >> 16) + (r >> 16))
+        let l = codes[BLUE + (token & 255)].to_u64()
+        let a = codes[ALPHA + ((token >> 24) & 255)].to_u64()
+        bits_put(mut b, (l & 0xffff) | ((a & 0xffff) << (l >> 16)), (l >> 16) + (a >> 16))
+    }
+}
+
+/// A small helper picture, such as the predictor of every tile, with `values` as green.
+@overflow(wrap)
+priv fn write_small(mut b: Bits, values: [u8], w: u64) {
+    let n = values.len()
+    let px: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
+    for i in 0..n { px[i * 4 + 1] = values[i] }
+    let tokens: Vec<u64> = []
+    let flat = [512u32; 2112]
+    let none: Vec<u32> = []
+    let empty = none.view_of_mut()
+    matches(px.view_of(), n, w, flat, DEPTH, mut empty, mut tokens)
+    bits_put(mut b, 0, 1)
+    let counts = [0u32; 2112]
+    for t in tokens { count_token(t, mut counts) }
+    let codes = [0u32; 2112]
+    write_codes(mut b, counts, 0, mut codes)
+    bits_reserve(mut b, tokens.len() * 8)
+    for t in tokens { put_token(mut b, codes, t) }
+}
+
+/// The picture itself: cache size, Huffman groups, then every token.
+@overflow(wrap)
+priv fn write_picture(mut b: Bits, logs: [u32], tokens: [u64], w: u64, h: u64, cache: u64) {
+    bits_put(mut b, if cache > 0 { 1 } else { 0 }, 1)
+    if cache > 0 { bits_put(mut b, cache, 4) }
+    let shift = GROUP_BITS
+    while ((w >> shift) + 1) * ((h >> shift) + 1) > 2048 { shift += 1 }
+    let side: u64 = 1 << shift
+    let tw = (w + side - 1) >> shift
+    let tiles = tw * ((h + side - 1) >> shift)
+    let hists: Vec<u32> = Vec.filled(tiles * TABLE, 0u32)
+    let all = hists.view_of_mut()
+    let s = Spot { x: 0, y: 0 }
+    for t in tokens {
+        let at = ((s.y >> shift) * tw + (s.x >> shift)) * TABLE
+        count_token(t, mut all[at..at + TABLE])
+        s = step(s, t, w)
+    }
+    let group: Vec<u8> = Vec.filled(tiles, 0u8)
+    let merged: Vec<u32> = []
+    let groups = cluster(logs, hists.view_of(), tiles, mut group.view_of_mut(), mut merged)
+    if groups > 1 {
+        bits_put(mut b, 1, 1)
+        bits_put(mut b, shift - 2, 3)
+        write_small(mut b, group.view_of(), tw)
+    } else {
+        bits_put(mut b, 0, 1)
+    }
+    bits_reserve(mut b, groups * 4096 + tokens.len() * 8)
+    let codes: Vec<u32> = Vec.filled(groups * TABLE, 0u32)
+    let made = codes.view_of_mut()
+    for g in 0..groups {
+        write_codes(mut b, merged.view_of()[g * TABLE..(g + 1) * TABLE], cache, mut made[g * TABLE..(g + 1) * TABLE])
+    }
+    let table = codes.view_of()
+    s = Spot { x: 0, y: 0 }
+    for t in tokens {
+        let at = group[(s.y >> shift) * tw + (s.x >> shift)].to_u64() * TABLE
+        put_token(mut b, table[at..at + TABLE], t)
+        s = step(s, t, w)
+    }
+}
+
+/// First guesses at what every symbol costs, with literals judged from every eighth row.
+@overflow(wrap)
+priv fn guess_prices(logs: [u32], px: [u8], w: u64, h: u64, mut price: [u32]) {
+    let counts = [0u32; 2112]
+    let seen: u32 = 0
+    let y: u64 = 0
+    while y < h {
+        let last: u32 = 0
+        for i in y * w..(y + 1) * w {
+            let p = pixel(px, i)
+            // Flat stretches become copies, so they say nothing about literals.
+            if p == last { continue }
+            last = p
+            seen += 1
+            count_token(p.to_u64(), mut counts)
+        }
+        y += 8
+    }
+    let whole = log2(logs, seen + 1)
+    for i in 0..TABLE { price[i] = whole - log2(logs, counts[i] + 1) }
+    // Green shares its alphabet with lengths and cached pixels.
+    for i in 0..256u64 { price[i] += 384 }
+    for i in 256..280u64 { price[i] = 1152 }
+    for i in 280..RED { price[i] = 2432 }
+    for i in DIST..TABLE { price[i] = 1152 }
+}
+
+/// Encode RGBA pixels as a VP8L bitstream, the payload of a `VP8L` chunk. `exact` keeps the colour
+/// of fully transparent pixels.
+@overflow(wrap)
+pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8>
+    requires w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && rgba.len() == w * h * 4 {
+    let n = w * h
+    let held: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
+    let opaque = to_bgra(rgba, exact, mut held.view_of_mut())
+    let px = held.view_of()
+    let made = logs_new()
+    let logs = made.table.view_of()
+
+    let b = bits_new(n / 2 + 4096)
+    bits_put(mut b, 0x2f, 8)
+    bits_put(mut b, w - 1, 14)
+    bits_put(mut b, h - 1, 14)
+    bits_put(mut b, if opaque { 0 } else { 1 }, 1)
+    bits_put(mut b, 0, 3)
+
+    let tokens: Vec<u64> = Vec.with_capacity(n / 8 + 16)
+    let price = [0u32; 2112]
+    let cache = [0u32; 1024]
+    guess_prices(logs, px, w, h, mut price)
+    matches(px, n, w, price, FIRST_DEPTH, mut cache, mut tokens)
+    let raw = tile_prices(logs, tokens.view_of(), w, h, mut price)
+    let modes: Vec<u8> = Vec.filled(raw.len(), 0u8)
+    if choose_modes(px, w, h, raw.view_of(), mut modes.view_of_mut()) == 0 {
+        if tokens.len() < n / 16 { best_matches(px, n, w, price, DEPTH, mut cache, mut tokens) }
+    } else {
+        let rest: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
+        residuals(px, w, h, modes.view_of(), mut rest.view_of_mut())
+        if tokens.len() < n / 16 {
+            best_matches(rest.view_of(), n, w, price, DEPTH, mut cache, mut tokens)
+        } else {
+            guess_prices(logs, rest.view_of(), w, h, mut price)
+            matches(rest.view_of(), n, w, price, DEPTH, mut cache, mut tokens)
+        }
+        let side: u64 = 1 << TILE_BITS
+        bits_put(mut b, 1, 1)
+        bits_put(mut b, 0, 2)
+        bits_put(mut b, TILE_BITS - 2, 3)
+        write_small(mut b, modes.view_of(), (w + side - 1) >> TILE_BITS)
+        bits_put(mut b, 1, 1)
+        bits_put(mut b, 2, 2)
+    }
+    bits_put(mut b, 0, 1)
+    write_picture(mut b, logs, tokens.view_of(), w, h, CACHE_BITS.to_u64())
+    bits_finish(move b)
+}

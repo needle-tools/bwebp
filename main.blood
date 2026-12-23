@@ -1,0 +1,43 @@
+namespace bwebp
+
+/// Wrap a VP8L bitstream as a WebP file.
+@overflow(wrap)
+pub fn file(stream: [u8]) -> Vec<u8> {
+    let odd = stream.len() & 1
+    let out = std.bytes.Bytes.with_capacity(stream.len() + 24)
+    out.push_str("RIFF")
+    out.push_u32_le((stream.len() + odd + 12).to_u32())
+    out.push_str("WEBPVP8L")
+    out.push_u32_le(stream.len().to_u32())
+    out.push_bytes(stream)
+    if odd > 0 { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.eprintln("usage: bwebp WIDTH HEIGHT IN.rgba OUT.webp [RUNS]")
+        return
+    }
+    let w = std.num.parse_u64(args[0])?
+    let h = std.num.parse_u64(args[1])?
+    let rgba = std.sys.Fs.read(args[2])?
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || rgba.len() != w * h * 4 {
+        std.sys.Stdio.eprintln("bwebp: the file doesn't hold WIDTH x HEIGHT RGBA pixels")
+        return
+    }
+    let runs = if args.len() > 4 { std.num.parse_u64(args[4])? } else { 1u64 }
+    let best: u64 = 0xffffffffffff
+    let out: Vec<u8> = []
+    for _ in 0..runs {
+        let start = std.perf.now_ns()
+        out = encode(rgba.view_of(), w, h, true)
+        let took = std.perf.now_ns() - start
+        if took < best { best = took }
+    }
+    let us = best / 1000
+    let size = out.len()
+    std.sys.Fs.write(args[3], file(out.view_of()))?
+    std.sys.Stdio.eprintln("$us us, $size bytes")
+}
