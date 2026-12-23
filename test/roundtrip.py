@@ -34,6 +34,9 @@ def picture(kind, w, h, r):
                 row += r.choice(marks) if r.random() < .3 else [b'\xff\xff\xff\xff'] * r.randrange(1, 90)
             rows.append(b''.join(row[:w]))
         return b''.join(rows)
+    if kind == 'mixed':  # blocks of one colour, then noise that rows picked from the picture may miss
+        colours = [r.randbytes(4) for _ in range(5)]
+        return b''.join(colours[(x // 5 + y // 7) % 5] if y * 3 < h or y % 8 < 5 else r.randbytes(4) for y in range(h) for x in range(w))
     # sparse: small changes on a transparent ground that still carries colour
     return b''.join(r.randbytes(3) + b'\xff' if r.random() < .05 else b'\x01\x02\x03\x00' for _ in range(n))
 
@@ -63,8 +66,8 @@ def check(job):
         return f'{name}: larger than the promised bound'
 
 
-kinds = ['noise', 'flat', 'few', 'smooth', 'text', 'sparse']
-sizes = [(w, h) for w in (1, 2, 3, 4, 5, 7, 8, 9, 33) for h in (1, 2, 3, 5, 9, 33)]
+kinds = ['noise', 'flat', 'few', 'smooth', 'text', 'mixed', 'sparse']
+sizes = [(w, h) for w in (1, 2, 3, 4, 5, 6, 7, 8, 9, 33) for h in (1, 2, 3, 5, 9, 33)]
 sizes += [(64, 64), (65, 63), (300, 200), (257, 700), (16384, 2), (2, 16384), (16384, 1), (1, 16384)]
 with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(6) as pool:
     jobs = [(k, w, h, b, e, w * 7 + h, folder) for k in kinds for w, h in sizes for b in (False, True) for e in (0, 0.5, 1, 2)]

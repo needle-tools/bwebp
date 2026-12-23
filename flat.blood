@@ -31,7 +31,7 @@ priv fn paints_of(rgba: [u8], n: u64, w: u64) -> Paints {
                 i += 8
                 continue
             }
-            if i >= w && (v == std.simd.u32x8.load(rgba, (i - w) * 4)).bitmask() == 255 {
+            if w >= 8 && i >= w && (v == std.simd.u32x8.load(rgba, (i - w) * 4)).bitmask() == 255 {
                 std.bytes.store_u64_le_slice(mut to, i, std.bytes.load_u64_le(to, i - w))
                 i += 8
                 place = to[i - 1]
