@@ -101,9 +101,8 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
     let chroma = (KEPT + 1) * 16 * stride + 32
     let px_: Vec<u8> = Vec.filled((KEPT + 1) * 24 * stride, 127u8)
     let px = px_.view_of_mut()
-    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
-    let top: Vec<u8> = Vec.filled(w * 4 + 132, 0u8)
-    let low: Vec<u8> = Vec.filled(w * 4 + 132, 0u8)
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let spare: Vec<u8> = Vec.filled(256, 0u8)
     let up_some: Vec<u32> = Vec.filled(across, 0u32)
     let up_small: Vec<u8> = Vec.filled(across * 4, 0u8)
     // For each macroblock the strength of its filter, plus 64 if its inside is filtered too.
@@ -199,10 +198,8 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
                 px[c - 1] = px[c]
                 px[c + last + 1] = px[c + last]
             }
-            convert_rows(px, first, if pair { first + stride } else { first }, one, two, apart, w, mut top.view_of_mut(), mut low.view_of_mut())
-            out.push_bytes(top[4..4 + w * 4])
-            done += 1
-            if pair { out.push_bytes(low[4..4 + w * 4]); done += 1 }
+            convert_rows(px, first, one, two, apart, stride, w, pair, mut out.view_of_mut(), done * w * 4, mut spare.view_of_mut())
+            done += if pair { 2 } else { 1 }
         }
         slot += 1
         if slot > KEPT {

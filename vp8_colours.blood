@@ -84,22 +84,48 @@ priv fn between(px: [u8], one: u64, two: u64) -> [simd<u8, 16>; 4] {
     [zip_low(p, q), zip_high(p, q), zip_low(r, s), zip_high(r, s)]
 }
 
-/// Convert two rows of `w` pixels, whose luma starts at `first` and `second` and which lie between the
-/// chroma rows at `one` and `two`. V lies `apart` further than U. The chroma rows go on for a pixel on
-/// each side. Pixel x goes to byte x * 4 + 4 of `top` and `low`.
+/// Convert the row of luma at `first`, and the next one too if `pair`, to RGBA at `at`. They lie between
+/// the rows of chroma at `one` and `two`, and V lies `apart` further than U. `spare` has room for 256 bytes.
 @overflow(wrap)
-priv fn convert_rows(px: [u8], first: u64, second: u64, one: u64, two: u64, apart: u64, w: u64, mut top: [u8], mut low: [u8]) {
+priv fn convert_rows(px: [u8], first: u64, one: u64, two: u64, apart: u64, stride: u64, w: u64, pair: bool, mut to: [u8], at: u64, mut spare: [u8]) {
     // Between two chroma pixels lie an odd pixel and the even one after it, so all of this starts at pixel -1.
     let f = colour_factors()
+    let row = w * 4
     let k: u64 = 0
     while k <= w {
         let c = k / 2
         let u = between(px, one - 1 + c, two - 1 + c)
         let v = between(px, one + apart - 1 + c, two + apart - 1 + c)
-        convert16(f, load(px, first - 1 + k), u[0], v[0], mut top, k * 4)
-        convert16(f, load(px, first + 15 + k), u[1], v[1], mut top, k * 4 + 64)
-        convert16(f, load(px, second - 1 + k), u[2], v[2], mut low, k * 4)
-        convert16(f, load(px, second + 15 + k), u[3], v[3], mut low, k * 4 + 64)
+        if k > 0 && k + 31 <= w {
+            let i = at + k * 4 - 4
+            convert16(f, load(px, first - 1 + k), u[0], v[0], mut to, i)
+            convert16(f, load(px, first + 15 + k), u[1], v[1], mut to, i + 64)
+            if pair {
+                convert16(f, load(px, first + stride - 1 + k), u[2], v[2], mut to, i + row)
+                convert16(f, load(px, first + stride + 15 + k), u[3], v[3], mut to, i + row + 64)
+            }
+        } else {
+            // What lies outside the row must not end up in others.
+            let from: u64 = if k == 0 { 4 } else { 0 }
+            let count = (if row + 4 - k * 4 < 128 { row + 4 - k * 4 } else { 128 }) - from
+            let i = at + k * 4 + from - 4
+            convert16(f, load(px, first - 1 + k), u[0], v[0], mut spare, 0)
+            convert16(f, load(px, first + 15 + k), u[1], v[1], mut spare, 64)
+            copy_pixels(spare, from, mut to, i, count)
+            if pair {
+                convert16(f, load(px, first + stride - 1 + k), u[2], v[2], mut spare, 128)
+                convert16(f, load(px, first + stride + 15 + k), u[3], v[3], mut spare, 192)
+                copy_pixels(spare, from + 128, mut to, i + row, count)
+            }
+        }
         k += 32
     }
+}
+
+/// Copy `count` bytes, which make up whole pixels.
+@inline(always)
+@overflow(wrap)
+priv fn copy_pixels(px: [u8], from: u64, mut to: [u8], at: u64, count: u64) {
+    let i: u64 = 0
+    while i < count { std.bytes.store_u32_le_slice(mut to, at + i, std.bytes.load_u32_le(px, from + i)); i += 4 }
 }
