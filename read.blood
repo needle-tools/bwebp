@@ -1,0 +1,131 @@
+namespace bwebp
+
+/// A decoded file: the RGBA pixels of every frame, one after the other, and how long each is shown in
+/// milliseconds. Stills have one frame that lasts 0.
+pub struct Film { w: u64, h: u64, loops: u32, pixels: Vec<u8>, times: Vec<u32> }
+
+@overflow(wrap)
+priv fn u24(data: [u8], at: u64) -> u64 { data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) }
+
+/// Decode the payload of an `ALPH` chunk into the alpha of `rgba`.
+@overflow(wrap)
+priv fn read_alpha(data: [u8], w: u64, h: u64, mut rgba: [u8]) fails { Broken } {
+    if data.len() < 2 { fail Broken { at: 0 } }
+    let how = data[0].to_u32()
+    let n = w * h
+    if how & 3 == 0 {
+        if data.len() < n + 1 { fail Broken { at: data.len() } }
+        for i in 0..n { rgba[i * 4 + 3] = data[i + 1] }
+    } else if how & 3 == 1 {
+        let s = Source { at: 1, held: 0, count: 0, missing: 0 }
+        let px = read_stream(mut s, data, w, h)?
+        for i in 0..n { rgba[i * 4 + 3] = ((px[i] >> 8) & 255).to_u8() }
+    } else { fail Broken { at: 0 } }
+    let filter = (how >> 2) & 3
+    if filter == 0 { return }
+    for y in 0..h { for x in 0..w {
+        let i = (y * w + x) * 4 + 3
+        let l = if x > 0 { rgba[i - 4] } else { 0u8 }
+        let t = if y > 0 { rgba[i - w * 4] } else { 0u8 }
+        let g = if x == 0 && y == 0 { 0u8 } else if y == 0 { l } else if x == 0 { t }
+            else if filter == 1 { l } else if filter == 2 { t } else { clip(l.to_i32() + t.to_i32() - rgba[i - w * 4 - 4].to_i32()) }
+        rgba[i] = rgba[i] + g
+    } }
+}
+
+/// Decode the picture chunks in `data`.
+@overflow(wrap)
+priv fn read_picture(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+    let at: u64 = 0
+    let alpha = [0u64; 2]
+    while at + 8 <= data.len() {
+        let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let from = at + 8
+        // The last chunk may be cut short; its decoder finds out.
+        let to = if from + size > data.len() { data.len() } else { from + size }
+        let name = std.bytes.load_u32_le(data, at)
+        if name == 0x4c385056 { return read_lossless(data[from..to], w, h)? }
+        if name == 0x20385056 {
+            let planes = read_planes(data[from..to], w, h)?
+            let out = colours_of(planes, w, h)
+            if alpha[1] > 0 { read_alpha(data[alpha[0]..alpha[1]], w, h, mut out.view_of_mut())? }
+            return out
+        }
+        if name == 0x48504c41 && alpha[1] == 0 { alpha = [from, to] }
+        at = from + size + (size & 1)
+    }
+    fail Broken { at }
+}
+
+/// Lay `top` over `below`, both RGBA.
+@inline(always)
+@overflow(wrap)
+priv fn lay(top: [u8], i: u64, mut below: [u8], k: u64) {
+    let a = top[i + 3].to_u32()
+    if a == 0 { return }
+    if a == 255 { for c in 0..4u64 { below[k + c] = top[i + c] }; return }
+    let rest = (below[k + 3].to_u32() * (256 - a)) >> 8
+    let all = a + rest
+    let scale = (1u32 << 24) / all
+    for c in 0..3u64 { below[k + c] = (((top[i + c].to_u32() * a + below[k + c].to_u32() * rest) * scale) >> 24).to_u8() }
+    below[k + 3] = all.to_u8()
+}
+
+/// Decode a WebP file.
+@overflow(wrap)
+pub fn decode(data: [u8]) -> Film fails { Broken } {
+    if data.len() < 25 || std.bytes.load_u32_le(data, 0) != 0x46464952 || std.bytes.load_u32_le(data, 8) != 0x50424557 { fail Broken { at: 0 } }
+    let name = std.bytes.load_u32_le(data, 12)
+    let w: u64 = 0
+    let h: u64 = 0
+    let flags: u32 = 0
+    if name == 0x4c385056 {
+        let bits = std.bytes.load_u32_le(data, 21)
+        w = (bits & 0x3fff).to_u64() + 1
+        h = ((bits >> 14) & 0x3fff).to_u64() + 1
+    } else if data.len() < 30 { fail Broken { at: data.len() } }
+    else if name == 0x20385056 {
+        w = (data[26].to_u64() | (data[27].to_u64() << 8)) & 0x3fff
+        h = (data[28].to_u64() | (data[29].to_u64() << 8)) & 0x3fff
+    } else if name == 0x58385056 {
+        flags = data[20].to_u32()
+        w = u24(data, 24) + 1
+        h = u24(data, 27) + 1
+    } else { fail Broken { at: 12 } }
+    if w == 0 || h == 0 || w * h > 1 << 30 { fail Broken { at: 20 } }
+    if flags & 2 == 0 {
+        let px = read_picture(data[12..data.len()], w, h)?
+        return Film { w, h, loops: 0, pixels: move px, times: [0u32] }
+    }
+    let film = Film { w, h, loops: 0, pixels: [], times: [] }
+    let canvas: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let at: u64 = 12
+    while at + 8 <= data.len() {
+        let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let from = at + 8
+        let to = if from + size > data.len() { data.len() } else { from + size }
+        let kind = std.bytes.load_u32_le(data, at)
+        at = from + size + (size & 1)
+        if kind == 0x4d494e41 && to >= from + 6 { film.loops = data[from + 4].to_u32() | (data[from + 5].to_u32() << 8) }
+        if kind != 0x464d4e41 { continue }
+        if to < from + 16 { fail Broken { at: from } }
+        let x0 = u24(data, from) * 2
+        let y0 = u24(data, from + 3) * 2
+        let fw = u24(data, from + 6) + 1
+        let fh = u24(data, from + 9) + 1
+        if x0 + fw > w || y0 + fh > h { fail Broken { at: from } }
+        let px = read_picture(data[from + 16..to], fw, fh)?
+        let how = data[from + 15].to_u32()
+        for y in 0..fh { for x in 0..fw {
+            let i = (y * fw + x) * 4
+            let k = ((y0 + y) * w + x0 + x) * 4
+            if how & 2 != 0 { for c in 0..4u64 { canvas[k + c] = px[i + c] } }
+            else { lay(px.view_of(), i, mut canvas.view_of_mut(), k) }
+        } }
+        film.pixels.push_bytes(canvas.view_of())
+        film.times.push(u24(data, from + 12).to_u32())
+        if how & 1 != 0 { for y in 0..fh { for x in 0..fw { for c in 0..4u64 { canvas[((y0 + y) * w + x0 + x) * 4 + c] = 0u8 } } } }
+    }
+    if film.times.len() == 0 { fail Broken { at } }
+    film
+}

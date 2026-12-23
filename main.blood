@@ -1,7 +1,7 @@
 namespace bwebp
 
 priv fn usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bwebp [--quality=0..100] [--effort=0|1|2] [--blend] [--frames=COUNT] [--ms=TIME] WIDTH HEIGHT IN.rgba OUT.webp")
+    std.sys.Stdio.eprintln("usage: bwebp [--quality=0..100] [--effort=0|1|2] [--blend] [--frames=COUNT] [--ms=TIME] WIDTH HEIGHT IN.rgba OUT.webp\n       bwebp decode IN.webp OUT.rgba")
 }
 
 priv fn number(arg: str, skip: u64) -> u32 fails { std.Malformed, std.Overflow } {
@@ -10,7 +10,7 @@ priv fn number(arg: str, skip: u64) -> u32 fails { std.Malformed, std.Overflow }
     if v > 0xffffff { 0xffffff } else { v.to_u32() }
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow, Broken } {
     let args = std.os.args()
     let how = Options { quality: LOSSLESS, effort: 1, exact: true }
     let frames: u64 = 1
@@ -24,6 +24,18 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
         else if arg.starts_with("--ms=") { ms = number(arg, 5)? }
         else { usage(); return }
         let _ = try args.remove(0)
+    }
+    if args.len() == 3 && args[0] == "decode" {
+        let data = std.sys.Fs.read(args[1])?
+        let start = std.perf.now_ns()
+        let film = decode(data.view_of())?
+        let us = (std.perf.now_ns() - start) / 1000
+        let w = film.w
+        let h = film.h
+        let n = film.times.len()
+        std.sys.Fs.write(args[2], film.pixels)?
+        std.sys.Stdio.eprintln("$us us, $w $h, $n frames")
+        return
     }
     if args.len() < 4 || frames == 0 {
         usage()

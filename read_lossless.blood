@@ -1,0 +1,405 @@
+namespace bwebp
+
+/// The file isn't a WebP this can read. `at` is about where that showed.
+pub struct Broken { at: u64 }
+
+/// Reads bits, lowest first. Past the end it finds zeros and counts them.
+priv struct Source { at: u64, held: u64, count: u64, missing: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn fill(mut s: Source, data: [u8]) {
+    if s.count >= 32 { return }
+    if s.at + 4 <= data.len() {
+        s.held |= std.bytes.load_u32_le(data, s.at).to_u64() << s.count
+        s.at += 4
+        s.count += 32
+        return
+    }
+    while s.count < 32 {
+        if s.at < data.len() { s.held |= data[s.at].to_u64() << s.count; s.at += 1 } else { s.missing += 8 }
+        s.count += 8
+    }
+}
+
+/// The next `n` bits, at most 24.
+@inline(always)
+@overflow(wrap)
+priv fn take(mut s: Source, data: [u8], n: u64) -> u32 {
+    fill(mut s, data)
+    let v = s.held & ((1 << n) - 1)
+    s.held >>= n
+    s.count -= n
+    v.to_u32()
+}
+
+/// Whether bits were used that aren't there.
+@overflow(wrap)
+priv fn ran_out(s: Source) -> bool { s.missing > s.count }
+
+/// Bits of the first lookup of a Huffman code. Longer codes go on in a table of their own.
+const FIRST: u64 = 8
+
+/// Add the tables for code `lengths` to `tables`: the symbol in the low half of each entry, the bits it
+/// takes in the high one. In the first table, entries for longer codes hold how far their table is and
+/// `FIRST` plus its bits.
+@overflow(wrap)
+priv fn read_tables(lengths: [u8], mut tables: Vec<u32>) -> bool {
+    let start = tables.len()
+    let count = [0u32; 17]
+    let used: u64 = 0
+    let only: u64 = 0
+    for i in 0..lengths.len() { if lengths[i] > 0u8 { count[lengths[i].to_u64()] += 1; used += 1; only = i } }
+    for _ in 0..1u64 << FIRST { tables.push(0) }
+    if used == 0 { return false }
+    if used == 1 {
+        for i in 0..1u64 << FIRST { tables[start + i] = only.to_u32() }
+        return true
+    }
+    // First code of every length, and whether they fill the space exactly.
+    let next = [0u32; 17]
+    let code: u32 = 0
+    for l in 1..16u64 { code = (code + count[l - 1]) << 1; next[l] = code; if code + count[l] > 1u32 << l.to_u32() { return false } }
+    if next[15] + count[15] != 1u32 << 15 { return false }
+    // How long the codes with the same first bits get.
+    let longest = [0u8; 256]
+    let codes: Vec<u32> = Vec.filled(lengths.len(), 0u32)
+    for i in 0..lengths.len() {
+        let l = lengths[i].to_u64()
+        if l == 0 { continue }
+        let c = next[l]
+        next[l] += 1
+        let turned: u32 = 0
+        for b in 0..l.to_u32() { turned |= ((c >> b) & 1) << (l.to_u32() - 1 - b) }
+        codes[i] = turned
+        if l > FIRST { let k = (turned & 255).to_u64(); if lengths[i] > longest[k] { longest[k] = lengths[i] } }
+    }
+    for k in 0..256u64 {
+        if longest[k] == 0u8 { continue }
+        let more = longest[k].to_u64() - FIRST
+        tables[start + k] = ((FIRST + more) << 24).to_u32() | (tables.len() - start).to_u32()
+        for _ in 0..1u64 << more { tables.push(0) }
+    }
+    for i in 0..lengths.len() {
+        let l = lengths[i].to_u64()
+        if l == 0 { continue }
+        let c = codes[i].to_u64()
+        if l <= FIRST {
+            let at = c
+            while at < 1 << FIRST { tables[start + at] = (l << 24).to_u32() | i.to_u32(); at += 1 << l }
+        } else {
+            let head = tables[start + (c & 255)].to_u64()
+            let size: u64 = 1 << ((head >> 24) - FIRST)
+            let at = c >> FIRST
+            while at < size { tables[start + (head & 0xffffff) + at] = (l << 24).to_u32() | i.to_u32(); at += 1 << (l - FIRST) }
+        }
+    }
+    true
+}
+
+/// Read a symbol. The caller has filled `s` with at least 15 bits.
+@inline(always)
+@overflow(wrap)
+priv fn symbol(mut s: Source, tables: [u32], table: u64) -> u64 {
+    let e = tables[table + (s.held & 255)].to_u64()
+    let l = e >> 24
+    if l > FIRST {
+        e = tables[table + (e & 0xffffff) + ((s.held >> FIRST) & ((1 << (l - FIRST)) - 1))].to_u64()
+        l = e >> 24
+    }
+    s.held >>= l
+    s.count -= l
+    e & 0xffffff
+}
+
+
+/// Read a Huffman code over `size` symbols and add its tables.
+@overflow(wrap)
+priv fn read_code(mut s: Source, data: [u8], size: u64, mut tables: Vec<u32>) -> bool {
+    let lengths: Vec<u8> = Vec.filled(if size < 256 { 256 } else { size }, 0u8)
+    if take(mut s, data, 1) == 1 {
+        let two = take(mut s, data, 1) == 1
+        let wide = take(mut s, data, 1) == 1
+        let a = take(mut s, data, if wide { 8 } else { 1 }).to_u64()
+        lengths[a] = 1u8
+        if two { lengths[take(mut s, data, 8).to_u64()] = 1u8 }
+        return read_tables(lengths.view_of()[0..size], mut tables)
+    }
+    let small = [0u8; 19]
+    let n = 4 + take(mut s, data, 4).to_u64()
+    for i in 0..n { small[LENGTH_ORDER[i].to_u64()] = take(mut s, data, 3).to_u8() }
+    let left = size
+    if take(mut s, data, 1) == 1 {
+        let bits = 2 + 2 * take(mut s, data, 3).to_u64()
+        left = 2 + take(mut s, data, bits).to_u64()
+        if left > size { return false }
+    }
+    let code: Vec<u32> = []
+    if !read_tables(small, mut code) { return false }
+    let before = 8u8
+    let i: u64 = 0
+    while i < size && left > 0 {
+        left -= 1
+        fill(mut s, data)
+        let v = symbol(mut s, code.view_of(), 0)
+        if v < 16 { lengths[i] = v.to_u8(); i += 1; if v != 0 { before = v.to_u8() }; continue }
+        let times = if v == 16 { 3 + take(mut s, data, 2) } else if v == 17 { 3 + take(mut s, data, 3) } else { 11 + take(mut s, data, 7) }
+        if i + times.to_u64() > size { return false }
+        for _ in 0..times { lengths[i] = if v == 16 { before } else { 0u8 }; i += 1 }
+    }
+    read_tables(lengths.view_of()[0..size], mut tables)
+}
+
+/// The value of a length or distance symbol.
+@inline(always)
+@overflow(wrap)
+priv fn stretch(mut s: Source, data: [u8], v: u64) -> u64 {
+    if v < 4 { return v + 1 }
+    let more = (v - 2) >> 1
+    ((2 + (v & 1)) << more) + take(mut s, data, more).to_u64() + 1
+}
+
+/// Where the short distance codes point: rows up times 16, plus columns to the left plus 8.
+priv fn near_places() -> [u8; 120] {
+    let out = [0u8; 120]
+    for i in 0..128u64 { if PLANE[i] != 255u8 { out[PLANE[i].to_u64()] = i.to_u8() } }
+    out
+}
+
+/// Read `w` x `h` pixels. `main` is set for the picture itself, which may use several groups of codes.
+@overflow(wrap)
+priv fn read_pixels(mut s: Source, data: [u8], w: u64, h: u64, main: bool) -> Vec<u32> fails { Broken } {
+    let cache_bits: u64 = 0
+    if take(mut s, data, 1) == 1 {
+        cache_bits = take(mut s, data, 4).to_u64()
+        if cache_bits < 1 || cache_bits > 11 { fail Broken { at: s.at } }
+    }
+    let tile: u64 = 0
+    let across: u64 = 1
+    let which: Vec<u32> = []
+    let groups: u64 = 1
+    if main && take(mut s, data, 1) == 1 {
+        tile = take(mut s, data, 3).to_u64() + 2
+        across = (w + (1 << tile) - 1) >> tile
+        which = read_pixels(mut s, data, across, (h + (1 << tile) - 1) >> tile, false)?
+        for i in 0..which.len() {
+            let g = (which[i] >> 8) & 0xffff
+            which[i] = g
+            if g.to_u64() >= groups { groups = g.to_u64() + 1 }
+        }
+    }
+    let tables: Vec<u32> = []
+    let starts: Vec<u64> = Vec.with_capacity(groups * 5)
+    let green = 280 + (if cache_bits > 0 { 1u64 << cache_bits } else { 0 })
+    for _ in 0..groups { for k in 0..5u64 {
+        starts.push(tables.len())
+        if !read_code(mut s, data, if k == 0 { green } else if k == 4 { 40 } else { 256 }, mut tables) || ran_out(s) { fail Broken { at: s.at } }
+    } }
+    let cache: Vec<u32> = Vec.filled(1 << cache_bits, 0u32)
+    let places = near_places()
+    let n = w * h
+    let px: Vec<u32> = Vec.filled(n, 0u32)
+    let out = px.view_of_mut()
+    let t = tables.view_of()
+    let i: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    let cached: u64 = 0
+    let g: u64 = 0
+    let mask: u64 = if tile > 0 { (1 << tile) - 1 } else { 0xffffffffffffffff }
+    while i < n {
+        if (x & mask) == 0 && which.len() > 0 { g = which[(y >> tile) * across + (x >> tile)].to_u64() * 5 }
+        fill(mut s, data)
+        let v = symbol(mut s, t, starts[g])
+        if v < 256 {
+            let r = symbol(mut s, t, starts[g + 1])
+            fill(mut s, data)
+            let b = symbol(mut s, t, starts[g + 2])
+            let a = symbol(mut s, t, starts[g + 3])
+            out[i] = ((a << 24) | (r << 16) | (v << 8) | b).to_u32()
+            i += 1
+            x += 1
+            if x == w { x = 0; y += 1; if ran_out(s) { fail Broken { at: s.at } } }
+            continue
+        }
+        if v >= 280 || cache_bits > 0 {
+            // The cache only has to be up to date when it is read.
+            while cached < i { let p = out[cached]; cache[((p * 0x1e35a7bd) >> (32 - cache_bits.to_u32())).to_u64()] = p; cached += 1 }
+        }
+        if v >= 280 {
+            out[i] = cache[v - 280]
+            i += 1
+            x += 1
+            if x == w { x = 0; y += 1; if ran_out(s) { fail Broken { at: s.at } } }
+            continue
+        }
+        let length = stretch(mut s, data, v - 256)
+        fill(mut s, data)
+        let code = stretch(mut s, data, symbol(mut s, t, starts[g + 4]))
+        let far = code - 120
+        if code <= 120 {
+            let p = places[code - 1].to_u64()
+            let d = (p >> 4) * w + 8
+            far = if d > (p & 15) { d - (p & 15) } else { 1 }
+        }
+        if far > i || length > n - i { fail Broken { at: s.at } }
+        for k in i..i + length { out[k] = out[k - far] }
+        i += length
+        x += length
+        while x >= w { x -= w; y += 1 }
+        if i < n && which.len() > 0 { g = which[(y >> tile) * across + (x >> tile)].to_u64() * 5 }
+    }
+    if ran_out(s) { fail Broken { at: s.at } }
+    px
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn plus(a: u32, b: u32) -> u32 { (((a & 0xff00ff00) + (b & 0xff00ff00)) & 0xff00ff00) | (((a & 0xff00ff) + (b & 0xff00ff)) & 0xff00ff) }
+@inline(always)
+@overflow(wrap)
+priv fn mean(a: u32, b: u32) -> u32 { (((a ^ b) & 0xfefefefe) >> 1) + (a & b) }
+
+@inline(always)
+@overflow(wrap)
+priv fn part(p: u32, shift: u32) -> i32 { ((p >> shift) & 255).to_i32() }
+
+@overflow(wrap)
+priv fn guess(mode: u32, l: u32, t: u32, tr: u32, tl: u32) -> u32 {
+    if mode == 1 { return l }
+    if mode == 2 { return t }
+    if mode == 3 { return tr }
+    if mode == 4 { return tl }
+    if mode == 5 { return mean(mean(l, tr), t) }
+    if mode == 6 { return mean(l, tl) }
+    if mode == 7 { return mean(l, t) }
+    if mode == 8 { return mean(tl, t) }
+    if mode == 9 { return mean(t, tr) }
+    if mode == 10 { return mean(mean(l, tl), mean(t, tr)) }
+    if mode == 11 {
+        let d: i32 = 0
+        for k in 0..4u32 {
+            let c = part(tl, k * 8)
+            let a = part(t, k * 8) - c
+            let b = part(l, k * 8) - c
+            d += (if a < 0 { 0 - a } else { a }) - (if b < 0 { 0 - b } else { b })
+        }
+        // The pixel above left tells which way the colours change less.
+        return if d < 0 { l } else { t }
+    }
+    let out: u32 = 0
+    if mode == 12 {
+        for k in 0..4u32 { out |= clip(part(l, k * 8) + part(t, k * 8) - part(tl, k * 8)).to_u32() << (k * 8) }
+        return out
+    }
+    if mode == 13 {
+        let m = mean(l, t)
+        for k in 0..4u32 { let v = part(m, k * 8); out |= clip(v + (v - part(tl, k * 8)) / 2).to_u32() << (k * 8) }
+        return out
+    }
+    0xff000000
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mixed(factor: u32, colour: u32) -> u32 {
+    let f = ((factor & 255) ^ 128).to_i32() - 128
+    let c = ((colour & 255) ^ 128).to_i32() - 128
+    ((f * c) >> 5).to_u32() & 255
+}
+
+priv struct Change { kind: u32, bits: u64, w: u64, data: Vec<u32> }
+
+/// Decode the payload of a `VP8L` chunk, from its transforms on, to pixels with alpha in the top byte,
+/// then red, green and blue.
+@overflow(wrap)
+priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64) -> Vec<u32> fails { Broken } {
+    let changes: Vec<Change> = []
+    let seen: u32 = 0
+    let now = w
+    while take(mut s, data, 1) == 1 {
+        let kind = take(mut s, data, 2)
+        if seen & (1u32 << kind) != 0 { fail Broken { at: s.at } }
+        seen |= 1u32 << kind
+        if kind == 2 { changes.push(Change { kind, bits: 0, w: now, data: [] }); continue }
+        if kind < 2 {
+            let bits = take(mut s, data, 3).to_u64() + 2
+            let size: u64 = 1 << bits
+            let tiles = read_pixels(mut s, data, (now + size - 1) >> bits, (h + size - 1) >> bits, false)?
+            changes.push(Change { kind, bits, w: now, data: move tiles })
+            continue
+        }
+        let size = take(mut s, data, 8).to_u64() + 1
+        let read = read_pixels(mut s, data, size, 1, false)?
+        let colours: Vec<u32> = Vec.filled(256, 0u32)
+        let last: u32 = 0
+        for i in 0..size { last = plus(last, read[i]); colours[i] = last }
+        let bits: u64 = if size <= 2 { 3 } else if size <= 4 { 2 } else if size <= 16 { 1 } else { 0 }
+        changes.push(Change { kind, bits, w: now, data: move colours })
+        now = (now + (1 << bits) - 1) >> bits
+    }
+    let px = read_pixels(mut s, data, now, h, true)?
+    let k = changes.len()
+    while k > 0 {
+        k -= 1
+        let c = changes[k].data.view_of()
+        let kind = changes[k].kind
+        let bits = changes[k].bits
+        let cw = changes[k].w
+        if kind == 2 {
+            for i in 0..px.len() { let p = px[i]; let g = (p >> 8) & 255; px[i] = (p & 0xff00ff00) | (((p & 0xff00ff) + (g << 16 | g)) & 0xff00ff) }
+        } else if kind == 1 {
+            let across = (cw + (1 << bits) - 1) >> bits
+            let out = px.view_of_mut()
+            for y in 0..h { for x in 0..cw {
+                let m = c[(y >> bits) * across + (x >> bits)]
+                let p = out[y * cw + x]
+                let r = ((p >> 16) + mixed(m, p >> 8)) & 255
+                let b = (p + mixed(m >> 8, p >> 8) + mixed(m >> 16, r)) & 255
+                out[y * cw + x] = (p & 0xff00ff00) | (r << 16) | b
+            } }
+        } else if kind == 0 {
+            let across = (cw + (1 << bits) - 1) >> bits
+            let out = px.view_of_mut()
+            for y in 0..h { for x in 0..cw {
+                let i = y * cw + x
+                let g = if y == 0 { if x == 0 { 0xff000000u32 } else { out[i - 1] } } else if x == 0 { out[i - cw] }
+                    else { guess((c[(y >> bits) * across + (x >> bits)] >> 8) & 15, out[i - 1], out[i - cw], out[i - cw + 1], out[i - cw - 1]) }
+                out[i] = plus(out[i], g)
+            } }
+        } else {
+            let from = (cw + (1 << bits) - 1) >> bits
+            let each: u64 = 8 >> bits
+            let wide: Vec<u32> = Vec.filled(cw * h, 0u32)
+            let to = wide.view_of_mut()
+            for y in 0..h { for x in 0..cw {
+                let v = (px[y * from + (x >> bits)] >> 8) & 255
+                to[y * cw + x] = c[((v.to_u64() >> ((x & ((1 << bits) - 1)) * each)) & ((1 << each) - 1))]
+            } }
+            px = move wide
+        }
+    }
+    px
+}
+
+/// Decode a whole `VP8L` payload to RGBA.
+@overflow(wrap)
+priv fn read_lossless(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+    let s = Source { at: 0, held: 0, count: 0, missing: 0 }
+    if take(mut s, data, 8) != 0x2f { fail Broken { at: 0 } }
+    if take(mut s, data, 14).to_u64() + 1 != w || take(mut s, data, 14).to_u64() + 1 != h { fail Broken { at: 1 } }
+    // Whether there's any transparency; the pixels say so themselves.
+    let _ = take(mut s, data, 1)
+    if take(mut s, data, 3) != 0 { fail Broken { at: 4 } }
+    let px = read_stream(mut s, data, w, h)?
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let to = out.view_of_mut()
+    for i in 0..w * h {
+        let p = px[i]
+        to[i * 4] = ((p >> 16) & 255).to_u8()
+        to[i * 4 + 1] = ((p >> 8) & 255).to_u8()
+        to[i * 4 + 2] = (p & 255).to_u8()
+        to[i * 4 + 3] = (p >> 24).to_u8()
+    }
+    out
+}

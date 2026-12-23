@@ -1,0 +1,457 @@
+namespace bwebp
+
+/// Reads what `Coder` writes. `value` holds `bits` + 8 bits that count.
+priv struct Reader { at: u64, end: u64, value: u64, range: u32, bits: i64, missing: u64 }
+
+@overflow(wrap)
+priv fn reader_new(from: u64, end: u64) -> Reader { Reader { at: from, end, value: 0, range: 255, bits: 0 - 8, missing: 0 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn bit(mut r: Reader, data: [u8], prob: u32) -> bool {
+    while r.bits < 0 {
+        if r.at < r.end { r.value = (r.value << 8) | data[r.at].to_u64(); r.at += 1 } else { r.value <<= 8; r.missing += 1 }
+        r.bits += 8
+    }
+    let split = 1 + (((r.range - 1) * prob) >> 8)
+    let top = split.to_u64() << r.bits.to_u64()
+    let one = r.value >= top
+    if one { r.value -= top; r.range -= split } else { r.range = split }
+    let shift = r.range.leading_zeros() - 24
+    r.range <<= shift
+    r.bits -= shift.to_i64()
+    one
+}
+
+@overflow(wrap)
+priv fn number_of(mut r: Reader, data: [u8], count: u64) -> u32 {
+    let v: u32 = 0
+    for _ in 0..count { v = (v << 1) | (if bit(mut r, data, 128) { 1u32 } else { 0 }) }
+    v
+}
+
+@overflow(wrap)
+priv fn signed_of(mut r: Reader, data: [u8], count: u64) -> i32 {
+    let v = number_of(mut r, data, count).to_i32()
+    if bit(mut r, data, 128) { 0 - v } else { v }
+}
+
+/// A number that is only there if a bit says so.
+priv fn maybe(mut r: Reader, data: [u8], count: u64) -> i32 { if bit(mut r, data, 128) { signed_of(mut r, data, count) } else { 0 } }
+
+priv fn pinned(v: i32, top: i32) -> u64 { (if v < 0 { 0i32 } else if v > top { top } else { v }).to_u64() }
+
+/// Read the levels of a block into `c`, already multiplied by their steps. Returns whether there were any.
+@overflow(wrap)
+priv fn read_levels(mut r: Reader, data: [u8], probs: [u8], kind: u64, first: u64, near: u64, dc: i32, ac: i32, mut c: [i32]) -> bool {
+    let n = first
+    let p = ((kind * 8 + first) * 3 + near) * 11
+    if !bit(mut r, data, probs[p].to_u32()) { return false }
+    loop {
+        while !bit(mut r, data, probs[p + 1].to_u32()) {
+            n += 1
+            if n == 16 { return true }
+            p = (kind * 8 + BANDS[n].to_u64()) * 33
+        }
+        let next = (kind * 8 + BANDS[n + 1].to_u64()) * 33
+        let v: u32 = 1
+        if !bit(mut r, data, probs[p + 2].to_u32()) { next += 11 }
+        else {
+            next += 22
+            if !bit(mut r, data, probs[p + 3].to_u32()) {
+                v = 2
+                if bit(mut r, data, probs[p + 4].to_u32()) { v = if bit(mut r, data, probs[p + 5].to_u32()) { 4 } else { 3 } }
+            } else if !bit(mut r, data, probs[p + 6].to_u32()) {
+                if !bit(mut r, data, probs[p + 7].to_u32()) { v = if bit(mut r, data, 159) { 6 } else { 5 } }
+                else {
+                    v = if bit(mut r, data, 165) { 9 } else { 7 }
+                    if bit(mut r, data, 145) { v += 1 }
+                }
+            } else {
+                let high = bit(mut r, data, probs[p + 8].to_u32())
+                let low = bit(mut r, data, probs[p + (if high { 10u64 } else { 9 })].to_u32())
+                let k: u64 = (if high { 2u64 } else { 0 }) + (if low { 1u64 } else { 0 })
+                let rest: u32 = 0
+                for i in 0..EXTRA_BITS[k].to_u64() { rest = rest * 2 + (if bit(mut r, data, EXTRA_PROB[k * 11 + i].to_u32()) { 1u32 } else { 0 }) }
+                v = EXTRA_AT[k] + rest
+            }
+        }
+        let l = v.to_i32() * (if n == 0 { dc } else { ac })
+        c[ZIGZAG[n].to_u64()] = if bit(mut r, data, 128) { 0 - l } else { l }
+        n += 1
+        if n == 16 { return true }
+        p = next
+        if !bit(mut r, data, probs[p].to_u32()) { return true }
+    }
+}
+
+@overflow(wrap)
+priv fn read_small(mut r: Reader, data: [u8], above: u8, beside: u8) -> u8 {
+    let at = above.to_u64() * 90 + beside.to_u64() * 9
+    let p = SUBMODE_PROB[at..at + 9]
+    if !bit(mut r, data, p[0].to_u32()) { return 0u8 }
+    if !bit(mut r, data, p[1].to_u32()) { return 1u8 }
+    if !bit(mut r, data, p[2].to_u32()) { return 2u8 }
+    if !bit(mut r, data, p[3].to_u32()) {
+        if !bit(mut r, data, p[4].to_u32()) { return 3u8 }
+        return if bit(mut r, data, p[5].to_u32()) { 5u8 } else { 4u8 }
+    }
+    if !bit(mut r, data, p[6].to_u32()) { return 6u8 }
+    if !bit(mut r, data, p[7].to_u32()) { return 7u8 }
+    if bit(mut r, data, p[8].to_u32()) { 9u8 } else { 8u8 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn size_of_(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
+@inline(always)
+@overflow(wrap)
+priv fn narrow8(v: i32) -> i32 { if v < 0 - 128 { 0i32 - 128 } else if v > 127 { 127i32 } else { v } }
+@inline(always)
+@overflow(wrap)
+priv fn narrow5(v: i32) -> i32 { if v < 0 - 16 { 0i32 - 16 } else if v > 15 { 15i32 } else { v } }
+
+/// Smooth `count` places along an edge. `step` leads across the edge and `along` to the next place.
+/// `kind` is 0 for the simple filter, 1 for edges inside a macroblock and 2 for those between two.
+@overflow(wrap)
+priv fn smooth(mut px: [u8], at: u64, step: u64, along: u64, count: u64, limit: i32, inner: i32, busy: i32, kind: u32) {
+    let i = at
+    for _ in 0..count {
+        let p1 = px[i - 2 * step].to_i32()
+        let p0 = px[i - step].to_i32()
+        let q0 = px[i].to_i32()
+        let q1 = px[i + step].to_i32()
+        let k = i
+        i += along
+        if 4 * size_of_(p0 - q0) + size_of_(p1 - q1) > 2 * limit + 1 { continue }
+        if kind == 0 {
+            let a = 3 * (q0 - p0) + narrow8(p1 - q1)
+            px[k - step] = clip(p0 + narrow5((a + 3) >> 3))
+            px[k] = clip(q0 - narrow5((a + 4) >> 3))
+            continue
+        }
+        let p3 = px[k - 4 * step].to_i32()
+        let p2 = px[k - 3 * step].to_i32()
+        let q2 = px[k + 2 * step].to_i32()
+        let q3 = px[k + 3 * step].to_i32()
+        if size_of_(p3 - p2) > inner || size_of_(p2 - p1) > inner || size_of_(p1 - p0) > inner || size_of_(q3 - q2) > inner || size_of_(q2 - q1) > inner || size_of_(q1 - q0) > inner { continue }
+        if size_of_(p1 - p0) > busy || size_of_(q1 - q0) > busy {
+            let a = 3 * (q0 - p0) + narrow8(p1 - q1)
+            px[k - step] = clip(p0 + narrow5((a + 3) >> 3))
+            px[k] = clip(q0 - narrow5((a + 4) >> 3))
+        } else if kind == 1 {
+            let a = 3 * (q0 - p0)
+            let a1 = narrow5((a + 4) >> 3)
+            let a3 = (a1 + 1) >> 1
+            px[k - 2 * step] = clip(p1 + a3)
+            px[k - step] = clip(p0 + narrow5((a + 3) >> 3))
+            px[k] = clip(q0 - a1)
+            px[k + step] = clip(q1 - a3)
+        } else {
+            let a = narrow8(3 * (q0 - p0) + narrow8(p1 - q1))
+            let a1 = (27 * a + 63) >> 7
+            let a2 = (18 * a + 63) >> 7
+            let a3 = (9 * a + 63) >> 7
+            px[k - 3 * step] = clip(p2 + a3)
+            px[k - 2 * step] = clip(p1 + a2)
+            px[k - step] = clip(p0 + a1)
+            px[k] = clip(q0 - a1)
+            px[k + step] = clip(q1 - a2)
+            px[k + 2 * step] = clip(q2 - a3)
+        }
+    }
+}
+
+/// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels.
+@overflow(wrap)
+priv fn read_planes(data: [u8], w: u64, h: u64) -> Planes fails { Broken } {
+    if data.len() < 10 { fail Broken { at: data.len() } }
+    let tag = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16)
+    if tag & 1 != 0 || (tag >> 4) & 1 == 0 || data[3] != 0x9du8 || data[4] != 1u8 || data[5] != 0x2au8 { fail Broken { at: 0 } }
+    if (data[6].to_u64() | (data[7].to_u64() << 8)) & 0x3fff != w || (data[8].to_u64() | (data[9].to_u64() << 8)) & 0x3fff != h { fail Broken { at: 6 } }
+    let head = 10 + (tag >> 5).to_u64()
+    if head > data.len() { fail Broken { at: data.len() } }
+    let r = reader_new(10, head)
+    number_of(mut r, data, 2)
+    // Segments.
+    let parts = bit(mut r, data, 128)
+    let mapped = false
+    let absolute = true
+    let index = [0i32; 4]
+    let level = [0i32; 4]
+    let tree = [255u32; 3]
+    if parts {
+        mapped = bit(mut r, data, 128)
+        if bit(mut r, data, 128) {
+            absolute = bit(mut r, data, 128)
+            for k in 0..4u64 { index[k] = maybe(mut r, data, 7) }
+            for k in 0..4u64 { level[k] = maybe(mut r, data, 6) }
+        }
+        if mapped { for k in 0..3u64 { if bit(mut r, data, 128) { tree[k] = number_of(mut r, data, 8) } } }
+    }
+    // The loop filter.
+    let simple = bit(mut r, data, 128)
+    let strength = number_of(mut r, data, 6).to_i32()
+    let sharp = number_of(mut r, data, 3).to_i32()
+    let by_ref = [0i32; 4]
+    let by_mode = [0i32; 4]
+    if bit(mut r, data, 128) && bit(mut r, data, 128) {
+        for k in 0..4u64 { by_ref[k] = maybe(mut r, data, 6) }
+        for k in 0..4u64 { by_mode[k] = maybe(mut r, data, 6) }
+    } 
+    let count: u64 = 1 << number_of(mut r, data, 2).to_u64()
+    let readers: Vec<Reader> = []
+    let from = head + 3 * (count - 1)
+    if from > data.len() { fail Broken { at: head } }
+    for k in 0..count {
+        let end = data.len()
+        if k + 1 < count {
+            let i = head + 3 * k
+            end = from + (data[i].to_u64() | (data[i + 1].to_u64() << 8) | (data[i + 2].to_u64() << 16))
+            if end > data.len() { end = data.len() }
+        }
+        readers.push(reader_new(from, end))
+        from = end
+    }
+    // Steps.
+    let base = number_of(mut r, data, 7).to_i32()
+    let by = [0i32; 5]
+    for k in 0..5u64 { by[k] = maybe(mut r, data, 4) }
+    let steps = [[0i32; 6]; 4]
+    let levels = [0i32; 4]
+    for k in 0..4u64 {
+        let q = if !parts { base } else if absolute { index[k] } else { base + index[k] }
+        let means = STEP_AC[pinned(q + by[2], 127)].to_i32() * 101581 >> 16
+        steps[k] = [STEP_DC[pinned(q + by[0], 127)].to_i32(), STEP_AC[pinned(q, 127)].to_i32(), STEP_DC[pinned(q + by[1], 127)].to_i32() * 2,
+            if means < 8 { 8 } else { means }, STEP_DC[pinned(q + by[3], 117)].to_i32(), STEP_AC[pinned(q + by[4], 127)].to_i32()]
+        levels[k] = if !parts { strength } else if absolute { level[k] } else { strength + level[k] }
+    }
+    number_of(mut r, data, 1)
+    let probs = TOKEN_PROB
+    for i in 0..PROBS { if bit(mut r, data, UPDATE_PROB[i].to_u32()) { probs[i] = number_of(mut r, data, 8).to_u8() } }
+    let skips = bit(mut r, data, 128)
+    let skip_prob = if skips { number_of(mut r, data, 8) } else { 0u32 }
+
+    let across = (w + 15) >> 4
+    let down = (h + 15) >> 4
+    let stride = across * 16
+    let half = across * 8
+    let y_: Vec<u8> = Vec.filled(stride * down * 16, 0u8)
+    let u_: Vec<u8> = Vec.filled(half * down * 8, 0u8)
+    let v_: Vec<u8> = Vec.filled(half * down * 8, 0u8)
+    let luma = y_.view_of_mut()
+    let blue = u_.view_of_mut()
+    let red = v_.view_of_mut()
+    let up_near: Vec<Near> = Vec.filled(across, Near { flags: [0u8; 9] })
+    let up_small: Vec<u8> = Vec.filled(across * 4, 0u8)
+    // For each macroblock the strength of its filter and whether its inside is filtered too.
+    let filters: Vec<u8> = Vec.with_capacity(across * down)
+    let insides: Vec<u8> = Vec.with_capacity(across * down)
+    let px = [0u8; 864]
+    let coefs = [0i32; 400]
+    for my in 0..down {
+        let beside = Near { flags: [0u8; 9] }
+        let left = [0u8; 4]
+        for mx in 0..across {
+            // The predictors.
+            let part_ = if !mapped { 0u64 } else if bit(mut r, data, tree[0]) { if bit(mut r, data, tree[2]) { 3 } else { 2 } } else if bit(mut r, data, tree[1]) { 1 } else { 0 }
+            let empty = skips && bit(mut r, data, skip_prob)
+            let whole = bit(mut r, data, 145)
+            let mode: u32 = 0
+            let small = [0u8; 16]
+            if whole {
+                mode = if bit(mut r, data, 156) { if bit(mut r, data, 128) { BY_SLOPE } else { BY_LEFT } } else if bit(mut r, data, 163) { BY_TOP } else { BY_DC }
+                for x in 0..4u64 { up_small[mx * 4 + x] = mode.to_u8(); left[x] = mode.to_u8() }
+            } else {
+                for b in 0..16u64 {
+                    let v = read_small(mut r, data, up_small[mx * 4 + (b & 3)], left[b >> 2])
+                    small[b] = v
+                    up_small[mx * 4 + (b & 3)] = v
+                    left[b >> 2] = v
+                }
+            }
+            let colour = if !bit(mut r, data, 142) { BY_DC } else if !bit(mut r, data, 114) { BY_TOP } else if bit(mut r, data, 183) { BY_SLOPE } else { BY_LEFT }
+            if r.missing > 8 { fail Broken { at: r.at } }
+
+            // The levels.
+            let s = steps[part_]
+            let a = up_near[mx]
+            let some = false
+            for i in 0..400u64 { coefs[i] = 0 }
+            if empty {
+                for i in 0..8u64 { a.flags[i] = 0u8; beside.flags[i] = 0u8 }
+                if whole { a.flags[8] = 0u8; beside.flags[8] = 0u8 }
+            } else {
+                let k = my & (count - 1)
+                let first: u64 = 0
+                let kind = WHOLE
+                if whole {
+                    let means = [0i32; 16]
+                    let v = read_levels(mut readers[k], data, probs, MEANS, 0, (a.flags[8] + beside.flags[8]).to_u64(), s[2], s[3], mut means)
+                    a.flags[8] = if v { 1u8 } else { 0u8 }
+                    beside.flags[8] = a.flags[8]
+                    if v {
+                        let back = [0i32; 16]
+                        restore_means(means, mut back)
+                        for b in 0..16u64 { coefs[b * 16] = back[b] }
+                        some = true
+                    }
+                    first = 1
+                    kind = AFTER_MEAN
+                }
+                for b in 0..24u64 {
+                    let i = if b < 16 { b & 3 } else { 4 + ((b - 16) >> 2) * 2 + (b & 1) }
+                    let j = if b < 16 { b >> 2 } else { 4 + ((b - 16) >> 2) * 2 + ((b >> 1) & 1) }
+                    let near = (a.flags[i] + beside.flags[j]).to_u64()
+                    let v = if b < 16 { read_levels(mut readers[k], data, probs, kind, first, near, s[0], s[1], mut coefs[b * 16..b * 16 + 16]) }
+                        else { read_levels(mut readers[k], data, probs, COLOUR, 0, near, s[4], s[5], mut coefs[b * 16..b * 16 + 16]) }
+                    let f = if v { 1u8 } else { 0u8 }
+                    a.flags[i] = f
+                    beside.flags[j] = f
+                    some = some || v
+                }
+                if readers[k].missing > 8 { fail Broken { at: readers[k].at } }
+            }
+            up_near[mx] = a
+
+            // The pixels around, then those inside.
+            let at = my * 16 * stride + mx * 16
+            let small_at = my * 8 * half + mx * 8
+            for y in 0..16u64 { px[LUMA + y * SPAN8 - 1] = if mx > 0 { luma[at + y * stride - 1] } else { 129u8 } }
+            for y in 0..8u64 {
+                px[CHROMA_U + y * SPAN8 - 1] = if mx > 0 { blue[small_at + y * half - 1] } else { 129u8 }
+                px[CHROMA_V + y * SPAN8 - 1] = if mx > 0 { red[small_at + y * half - 1] } else { 129u8 }
+            }
+            for x in 0..16u64 { px[LUMA - SPAN8 + x] = if my > 0 { luma[at - stride + x] } else { 127u8 } }
+            for x in 0..8u64 {
+                px[CHROMA_U - SPAN8 + x] = if my > 0 { blue[small_at - half + x] } else { 127u8 }
+                px[CHROMA_V - SPAN8 + x] = if my > 0 { red[small_at - half + x] } else { 127u8 }
+            }
+            let inside = my > 0 && mx > 0
+            px[LUMA - SPAN8 - 1] = if inside { luma[at - stride - 1] } else if my > 0 { 129u8 } else { 127u8 }
+            px[CHROMA_U - SPAN8 - 1] = if inside { blue[small_at - half - 1] } else if my > 0 { 129u8 } else { 127u8 }
+            px[CHROMA_V - SPAN8 - 1] = if inside { red[small_at - half - 1] } else if my > 0 { 129u8 } else { 127u8 }
+            let c = [0i32; 16]
+            if whole {
+                let guess_ = [0u8; 864]
+                predict_square(mode, px, LUMA, 16, my > 0, mx > 0, mut guess_)
+                for b in 0..16u64 {
+                    let p = LUMA + (b >> 2) * 4 * SPAN8 + (b & 3) * 4
+                    for i in 0..16u64 { c[i] = coefs[b * 16 + i] }
+                    restore(c, guess_, p, SPAN8, mut px, p)
+                }
+            } else {
+                for x in 0..4u64 {
+                    let v = if my == 0 { 127u8 } else if mx + 1 < across { luma[at - stride + 16 + x] } else { luma[at - stride + 15] }
+                    for y in 0..4u64 { px[LUMA - SPAN8 + 16 + x + y * 4 * SPAN8] = v }
+                }
+                let all = [0u8; 256]
+                let used = [0u8; 16]
+                for b in 0..16u64 {
+                    let p = LUMA + (b >> 2) * 4 * SPAN8 + (b & 3) * 4
+                    predict_small(px, p, mut all)
+                    for i in 0..16u64 { used[i] = all[i * 16 + small[b].to_u64()]; c[i] = coefs[b * 16 + i] }
+                    restore(c, used, 0, 4, mut px, p)
+                }
+            }
+            let guess_ = [0u8; 864]
+            predict_square(colour, px, CHROMA_U, 8, my > 0, mx > 0, mut guess_)
+            predict_square(colour, px, CHROMA_V, 8, my > 0, mx > 0, mut guess_)
+            for b in 0..8u64 {
+                let p = (if b < 4 { CHROMA_U } else { CHROMA_V }) + ((b >> 1) & 1) * 4 * SPAN8 + (b & 1) * 4
+                for i in 0..16u64 { c[i] = coefs[(16 + b) * 16 + i] }
+                restore(c, guess_, p, SPAN8, mut px, p)
+            }
+            for y in 0..16u64 { for x in 0..16u64 { luma[at + y * stride + x] = px[LUMA + y * SPAN8 + x] } }
+            for y in 0..8u64 { for x in 0..8u64 {
+                blue[small_at + y * half + x] = px[CHROMA_U + y * SPAN8 + x]
+                red[small_at + y * half + x] = px[CHROMA_V + y * SPAN8 + x]
+            } }
+            let f = levels[part_] + by_ref[0] + (if whole { 0i32 } else { by_mode[0] })
+            filters.push(pinned(f, 63).to_u8())
+            insides.push(if some || !whole { 1u8 } else { 0u8 })
+        }
+    }
+
+    // Predictions use unfiltered pixels, so the filter comes last.
+    for my in 0..down { for mx in 0..across {
+        let l = filters[my * across + mx].to_i32()
+        if l == 0 || strength == 0 { continue }
+        let inner = l
+        if sharp > 0 {
+            inner = inner >> (if sharp > 4 { 2 } else { 1 })
+            if inner > 9 - sharp { inner = 9 - sharp }
+        }
+        if inner < 1 { inner = 1 }
+        let limit = 2 * l + inner
+        let busy: i32 = if l >= 40 { 2 } else if l >= 15 { 1 } else { 0 }
+        let inside = insides[my * across + mx] != 0u8
+        let at = my * 16 * stride + mx * 16
+        let small_at = my * 8 * half + mx * 8
+        let outer = if simple { 0u32 } else { 2 }
+        let own = if simple { 0u32 } else { 1 }
+        if mx > 0 {
+            smooth(mut luma, at, 1, stride, 16, limit + 4, inner, busy, outer)
+            if !simple { smooth(mut blue, small_at, 1, half, 8, limit + 4, inner, busy, 2); smooth(mut red, small_at, 1, half, 8, limit + 4, inner, busy, 2) }
+        }
+        if inside {
+            for k in 1..4u64 { smooth(mut luma, at + k * 4, 1, stride, 16, limit, inner, busy, own) }
+            if !simple { smooth(mut blue, small_at + 4, 1, half, 8, limit, inner, busy, 1); smooth(mut red, small_at + 4, 1, half, 8, limit, inner, busy, 1) }
+        }
+        if my > 0 {
+            smooth(mut luma, at, stride, 1, 16, limit + 4, inner, busy, outer)
+            if !simple { smooth(mut blue, small_at, half, 1, 8, limit + 4, inner, busy, 2); smooth(mut red, small_at, half, 1, 8, limit + 4, inner, busy, 2) }
+        }
+        if inside {
+            for k in 1..4u64 { smooth(mut luma, at + k * 4 * stride, stride, 1, 16, limit, inner, busy, own) }
+            if !simple { smooth(mut blue, small_at + 4 * half, half, 1, 8, limit, inner, busy, 1); smooth(mut red, small_at + 4 * half, half, 1, 8, limit, inner, busy, 1) }
+        }
+    } }
+    Planes { y: move y_, u: move u_, v: move v_, across, down }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn to_byte(v: i32) -> u8 { if v < 0 { 0u8 } else if v > 16383 { 255u8 } else { (v >> 6).to_u8() } }
+
+/// Planes as RGBA. Chroma is interpolated the way libwebp does it by default, so the pixels are the same.
+@overflow(wrap)
+priv fn colours_of(planes: Planes, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let to = out.view_of_mut()
+    let stride = planes.across * 16
+    let half = planes.across * 8
+    let luma = planes.y.view_of()
+    let blue = planes.u.view_of()
+    let red = planes.v.view_of()
+    let last = (w + 1) / 2 - 1
+    let rows = (h + 1) / 2
+    for y in 0..h {
+        // The row of chroma this one is closest to, and the other one it lies between.
+        let near = y / 2
+        let far = if y & 1 == 0 { if near > 0 { near - 1 } else { 0 } } else if near + 1 < rows { near + 1 } else { near }
+        for x in 0..w {
+            let a = x / 2
+            let b = if x & 1 == 0 { if a > 0 { a - 1 } else { 0 } } else if a < last { a + 1 } else { a }
+            let uv = [0i32; 2]
+            for k in 0..2u64 {
+                let c = if k == 0 { blue } else { red }
+                let nn = c[near * half + a].to_i32()
+                let fn_ = c[far * half + a].to_i32()
+                let nb = c[near * half + b].to_i32()
+                let fb = c[far * half + b].to_i32()
+                if a == b { uv[k] = (3 * nn + fn_ + 2) >> 2 }
+                else {
+                    let diagonal = (nn + fn_ + nb + fb + 8 + 2 * (fn_ + nb)) >> 3
+                    uv[k] = (diagonal + nn) >> 1
+                }
+            }
+            let l = (luma[y * stride + x].to_i32() * 19077) >> 8
+            let i = (y * w + x) * 4
+            to[i] = to_byte(l + ((uv[1] * 26149) >> 8) - 14234)
+            to[i + 1] = to_byte(l - ((uv[0] * 6419) >> 8) - ((uv[1] * 13320) >> 8) + 8708)
+            to[i + 2] = to_byte(l + ((uv[0] * 33050) >> 8) - 17685)
+        }
+    }
+    out
+}
