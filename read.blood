@@ -13,41 +13,30 @@ priv fn read_alpha(data: [u8], w: u64, h: u64, mut rgba: [u8]) fails { Broken } 
     if data.len() < 2 { fail Broken { at: 0 } }
     let how = data[0].to_u32()
     let n = w * h
+    // It's the green of these pixels.
+    let px: Vec<u8> = []
     if how & 3 == 0 {
         if data.len() < n + 1 { fail Broken { at: data.len() } }
-        for i in 0..n { rgba[i * 4 + 3] = data[i + 1] }
+        px = Vec.filled(n * 4, 0u8)
+        for i in 0..n { px[i * 4 + 1] = data[i + 1] }
     } else if how & 3 == 1 {
         let s = Source { at: 1, held: 0, count: 0, missing: 0 }
-        let px = read_stream(mut s, data, w, h, false)?
-        for i in 0..n { rgba[i * 4 + 3] = px[i * 4 + 1] }
+        px = read_stream(mut s, data, w, h, false)?
     } else { fail Broken { at: 0 } }
     let filter = (how >> 2) & 3
-    if filter == 0 { return }
-    // The first row goes by the pixel to the left, the first column by the one above.
-    let left = rgba[3]
-    for x in 1..w { left = left + rgba[x * 4 + 3]; rgba[x * 4 + 3] = left }
-    let row = w * 4
-    for y in 1..h {
-        let i = y * row + 3
-        let end = i + row
-        let v = rgba[i] + rgba[i - row]
-        rgba[i] = v
-        i += 4
-        if filter == 1 { while i < end { v = v + rgba[i]; rgba[i] = v; i += 4 } }
-        else if filter == 2 { while i < end { rgba[i] = rgba[i] + rgba[i - row]; i += 4 } }
-        else {
-            let corner = rgba[i - row - 4].to_i32()
-            while i < end {
-                let t = rgba[i - row].to_i32()
-                // Flat alpha is common.
-                if t == corner { v = v + rgba[i]; rgba[i] = v; i += 4; continue }
-                v = rgba[i] + clip(v.to_i32() + t - corner)
-                rgba[i] = v
-                corner = t
-                i += 4
-            }
-        }
+    if filter > 0 {
+        // The filters are predictors too: what's to the left, above, or both without what's above left.
+        let mode = if filter == 1 { 1u8 } else if filter == 2 { 2u8 } else { 12u8 }
+        undo_changes([Change { kind: 0, bits: 14, w, data: [0u8, mode, 0u8, 0u8] }], 0, 1, mut px.view_of_mut(), w, h)
     }
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = std.simd.u32x4.load(px, i * 4) << std.simd.u32x4.splat(16)
+        let c = std.simd.u32x4.load(rgba, i * 4) & std.simd.u32x4.splat(0xffffff)
+        std.simd.u32x4.store(c | (a & std.simd.u32x4.splat(0xff000000)), mut rgba, i * 4)
+        i += 4
+    }
+    while i < n { rgba[i * 4 + 3] = px[i * 4 + 1]; i += 1 }
 }
 
 /// The chunks of a picture, from and to where they go: which kind it is, the picture itself, and its alpha if
