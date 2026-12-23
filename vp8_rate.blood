@@ -106,9 +106,13 @@ priv fn rate_of(r: Rates, kind: u64, levels: [i16; 16], first: u64, end: u64, ne
     sum
 }
 
+/// What an error in each coefficient counts, in sending order.
+const SEEN: [i64; 16] = [30, 27, 27, 19, 24, 19, 11, 17, 17, 11, 10, 12, 10, 8, 8, 6]
+const SEEN_BY: i64 = 24
+
 /// Quantize `c` like `quantize`, but choose each level by what it costs to send against the error it
 /// leaves: the cheapest path through the levels just below and above every coefficient. `weight` is
-/// what a squared error counts, `worth` a bit.
+/// what a squared error counts, `worth` a bit. Errors in fine detail show less, so they count less.
 @overflow(wrap)
 priv fn refine(mut c: [i32; 16], s: Steps, r: Rates, kind: u64, first: u64, near: u64, weight: i64, worth: i64, mut levels: [i16; 16]) -> u64 {
     let level = r.level.view_of()
@@ -153,7 +157,7 @@ priv fn refine(mut c: [i32; 16], s: Steps, r: Rates, kind: u64, first: u64, near
                 if b < a { a = b; pick = 1u8 }
             }
             let miss = (size - l * step).to_i64()
-            a += (miss * miss - size.to_i64() * size.to_i64()) * weight + fixed[q].to_i64() * worth
+            a += (miss * miss - size.to_i64() * size.to_i64()) * weight * (if kind == MEANS { SEEN_BY } else { SEEN[n] }) / SEEN_BY + fixed[q].to_i64() * worth
             next[k] = a
             place[k] = (kind * 8 + BANDS[n + 1].to_u64()) * 3 + (if q > 2 { 2u64 } else { q })
             from[n * 2 + k] = pick
