@@ -292,6 +292,9 @@ priv fn quotient(a: i64, b: i64) -> i64 {
     if q > 127 { 127 } else if q < -128 { -128 } else { q }
 }
 
+/// A tile's colours are mixed when that saves at least 1 / 2^MIX_GAIN of its bits.
+const MIX_GAIN: u32 = 6
+
 /// Decorrelate the colours of every predicted tile of `px`, which holds residuals. The factors come
 /// from a least-squares fit and are kept only where they save bits. `mixes` receives the
 /// transform's own picture. Returns how many tiles use it.
@@ -347,7 +350,7 @@ priv fn mix_colours(mut px: [u8], w: u64, h: u64, modes: [u8], mut mixes: [u8]) 
                 }
                 y += 4
             }
-            if after.reduce_add() + 8 >= before.reduce_add() { continue }
+            if after.reduce_add() + (before.reduce_add() >> MIX_GAIN) + 8 >= before.reduce_add() { continue }
             for row in y0..y1 {
                 let at = (row * w + x0) * 4
                 let end = (row * w + x1) * 4

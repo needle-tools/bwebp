@@ -450,6 +450,26 @@ priv fn split(logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effor
     }
 }
 
+/// Turn cached pixels back into literals if the picture is smaller without a cache.
+@overflow(wrap)
+priv fn drop_cache(logs: [u32], mut tokens: [u64]) -> bool {
+    let with = [0u32; 2112]
+    let without = [0u32; 2112]
+    let cached: u64 = 0
+    for t in tokens {
+        count_token(t, mut with)
+        if t >= CACHED && t < COPY { count_token(t & 0xffffffff, mut without); cached += 1 }
+        else { count_token(t, mut without) }
+    }
+    if cached == 0 { return true }
+    if size_of(logs, without) >= size_of(logs, with) * 101 / 100 { return false }
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t >= CACHED && t < COPY { tokens[i] = t & 0xffffffff }
+    }
+    true
+}
+
 /// The picture itself: cache size, Huffman groups, then every token.
 @overflow(wrap)
 priv fn write_picture(mut b: Bits, logs: [u32], tokens: [u64], w: u64, h: u64, cache: u64, effort: Effort) {
@@ -603,6 +623,8 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
         }
     }
     bits_put(mut b, 0, 1)
-    write_picture(mut b, logs, tokens.view_of(), w, h, CACHE_BITS.to_u64(), effort)
+    let bits = CACHE_BITS.to_u64()
+    if drop_cache(logs, mut tokens.view_of_mut()) { bits = 0 }
+    write_picture(mut b, logs, tokens.view_of(), w, h, bits, effort)
     bits_finish(move b)
 }
