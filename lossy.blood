@@ -199,7 +199,7 @@ priv fn tuning_of(index: u64, effort: u32) -> Tuning {
         seen: weights_of(64, worth, false)
         seen_means: weights_of(16, worth, true)
         light: (ac / 4 + 1).to_u32()
-        tries: if effort == 0 { 1 } else if effort == 1 { 3 } else { 4 }
+        tries: if effort == 0 { 1 } else if effort == 1 { 2 } else { 3 }
         thorough: effort > 1
         refined: effort > 0
     }
@@ -232,7 +232,10 @@ const SMALL_RATE: u32 = 211
 /// Effort 0 leaves luma that costs less than this whole, in 1/256 bits, and only tries small blocks
 /// where the best whole predictor is rougher than this many steps.
 const CHEAP: u64 = 24000
+const CHEAP_REFINED: u64 = 18000
 const ROUGH: u32 = 64
+/// Effort 2 tries every whole predictor that is rougher than the best by up to this shift of it.
+const CLOSE: u32 = 3
 
 /// A macroblock's pixels, 16 bytes for each 4x4 block: luma, then U and V. And the Hadamard transforms
 /// of luma's.
@@ -864,27 +867,29 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
                 choice.levels = [0i16; 400]
                 choice.ends = [0u64; 25]
             } else if simple > 1 { try_whole(BY_DC, own, around, t, r, above, beside, mut choice) }
-            else if t.thorough {
-                for m in 0..4u32 {
-                    try_whole(m, own, around, t, r, above, beside, mut other)
-                    if other.score < choice.score { choice.levels = other.levels; choice.coefs = other.coefs; choice.ends = other.ends; choice.mode = m; choice.whole = true; choice.score = other.score }
-                }
-            } else {
+            else {
                 spread_all(own.luma, 16, mut own.spreads)
                 let mode: u32 = 0
                 let least: u32 = 0xffffffff
                 let rough = guess_whole(own.spreads, around, true)
                 for m in 0..4u32 {
-                    let c = rough[m.to_u64()] * 128 + WHOLE_RATE[m.to_u64()] * t.light
-                    if c < least { least = c; mode = m }
+                    rough[m.to_u64()] = rough[m.to_u64()] * 128 + WHOLE_RATE[m.to_u64()] * t.light
+                    if rough[m.to_u64()] < least { least = rough[m.to_u64()]; mode = m }
+                }
+                if t.thorough {
+                    for m in 0..4u32 {
+                        if rough[m.to_u64()] > least + (least >> CLOSE) { continue }
+                        try_whole(m, own, around, t, r, above, beside, mut other)
+                        if other.score < choice.score { choice.levels = other.levels; choice.coefs = other.coefs; choice.ends = other.ends; choice.mode = m; choice.whole = true; choice.score = other.score }
+                    }
                 }
                 // Effort 0 leaves rough blocks to the small predictors, unless they are flat and just far off.
-                if t.refined || simple > 0 || rough[mode.to_u64()] < t.luma.ac.to_u32() * ROUGH || contrast(own.luma) < t.luma.ac { try_whole(mode, own, around, t, r, above, beside, mut choice) }
+                else if t.refined || simple > 0 || least - WHOLE_RATE[mode.to_u64()] * t.light < t.luma.ac.to_u32() * ROUGH * 128 || contrast(own.luma) < t.luma.ac { try_whole(mode, own, around, t, r, above, beside, mut choice) }
             }
             // Luma in small blocks.
             other.score = 0xffffffffffffffff
             let made = rim
-            if !unseen && simple == 0 && (t.refined || choice.score > t.worth.to_u64() * CHEAP) {
+            if !unseen && simple == 0 && (t.thorough || choice.score > t.worth.to_u64() * (if t.refined { CHEAP_REFINED } else { CHEAP })) {
                 try_small(own, over, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, small, part, choice.score, mut made, mut other)
             }
             if other.score < choice.score {
@@ -912,20 +917,22 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
             let around_ = Around { above: std.simd.u8x16.load(over_, 4), left: std.simd.u8x16.load(rim_colour.right, 0), corner: std.simd.u8x16.load(corners, 0), mean: std.simd.u8x16.load(means, 0) }
             let mode: u32 = 0
             if unseen || simple > 1 { mode = BY_DC }
-            else if t.thorough {
-                let least: u64 = 0xffffffffffffffff
-                for m in 0..4u32 {
-                    let c = try_colour(m, own, around_, t, r, above, beside, true, mut other)
-                    if c < least { least = c; mode = m }
-                }
-            } else {
+            else {
                 let least: u32 = 0xffffffff
                 let spreads = [0i16; 256]
                 spread_all(own.colour, 8, mut spreads)
                 let rough = guess_whole(spreads, around_, false)
                 for m in 0..4u32 {
-                    let c = rough[m.to_u64()] * 128 + COLOUR_RATE[m.to_u64()] * t.light
-                    if c < least { least = c; mode = m }
+                    rough[m.to_u64()] = rough[m.to_u64()] * 128 + COLOUR_RATE[m.to_u64()] * t.light
+                    if rough[m.to_u64()] < least { least = rough[m.to_u64()]; mode = m }
+                }
+                if t.thorough {
+                    let best: u64 = 0xffffffffffffffff
+                    for m in 0..4u32 {
+                        if rough[m.to_u64()] > least + (least >> CLOSE) { continue }
+                        let c = try_colour(m, own, around_, t, r, above, beside, true, mut other)
+                        if c < best { best = c; mode = m }
+                    }
                 }
             }
             if unseen { choice.colour = mode } else { let _ = try_colour(mode, own, around_, t, r, above, beside, false, mut choice) }
