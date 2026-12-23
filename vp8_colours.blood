@@ -49,10 +49,49 @@ priv fn convert16(f: Factors, y: simd<u8, 16>, u: simd<u8, 16>, v: simd<u8, 16>,
     let red = least_byte(std.simd.u16x16.sat_sub(add_times(l, vv, f.red), std.simd.u16x16.splat(14234u16)))
     let green = least_byte(std.simd.u16x16.sat_sub(l + std.simd.u16x16.splat(8708u16), add_times(add_times(none, uu, f.green_u), vv, f.green_v)))
     let blue = least_byte(std.simd.u16x16.sat_sub(add_times(l, uu, f.blue), std.simd.u16x16.splat(17685u16)))
+    store_colours(red, green, blue, mut to, at)
+}
+
+/// What U and V add to and take from each channel where they are the same for all pixels.
+@derive(Copy)
+priv struct Tint { red: simd<u16, 16>, green: simd<u16, 16>, blue: simd<u16, 16> }
+
+@inline(always)
+priv fn tint(f: Factors, u: u8, v: u8) -> Tint {
+    let none = std.simd.u16x16.splat(0u16)
+    let uu = std.simd.u16x16.splat(u.to_u16())
+    let vv = std.simd.u16x16.splat(v.to_u16())
+    Tint { red: add_times(none, vv, f.red), green: add_times(add_times(none, uu, f.green_u), vv, f.green_v), blue: add_times(none, uu, f.blue) }
+}
+
+/// `convert16` where all pixels have the same U and V.
+@inline(always)
+@overflow(wrap)
+priv fn convert_tinted(f: Factors, y: simd<u8, 16>, t: Tint, mut to: [u8], at: u64) {
+    let l = add_times(std.simd.u16x16.splat(0u16), wide16(y), f.luma)
+    let red = least_byte(std.simd.u16x16.sat_sub(l + t.red, std.simd.u16x16.splat(14234u16)))
+    let green = least_byte(std.simd.u16x16.sat_sub(l + std.simd.u16x16.splat(8708u16), t.green))
+    let blue = least_byte(std.simd.u16x16.sat_sub(l + t.blue, std.simd.u16x16.splat(17685u16)))
+    store_colours(red, green, blue, mut to, at)
+}
+
+/// Write 16 pixels. Green may have more than its low byte set, as that falls out.
+@inline(always)
+priv fn store_colours(red: simd<u16, 16>, green: simd<u16, 16>, blue: simd<u16, 16>, mut to: [u8], at: u64) {
     let a = std.simd.u16x16.to_array((red & std.simd.u16x16.splat(255u16)) | (green << std.simd.u16x16.splat(8u16)))
     let b = std.simd.u16x16.to_array(blue | std.simd.u16x16.splat(0xff00u16))
     std.simd.u16x16.store(std.simd.u16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]]), mut to, at)
     std.simd.u16x16.store(std.simd.u16x16.from_array([a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]]), mut to, at + 32)
+}
+
+/// Whether the 17 pixels at `one` and those at `two` are all the same.
+@inline(always)
+@overflow(wrap)
+priv fn even17(px: [u8], one: u64, two: u64) -> bool {
+    let a = std.bytes.load_u64_le(px, one)
+    if a != std.bytes.load_u64_le(px, two + 9) || a != a.rotate_left(8) { return false }
+    let v = splat(px[one])
+    ((load(px, one) ^ v) | (load(px, one + 1) ^ v) | (load(px, two) ^ v) | (load(px, two + 1) ^ v) == splat(0u8)).bitmask() == 0xffff
 }
 
 /// The average of `a` and `b`, rounded up.
@@ -94,6 +133,18 @@ priv fn convert_rows(px: [u8], first: u64, one: u64, two: u64, apart: u64, strid
     let k: u64 = 0
     while k <= w {
         let c = k / 2
+        if k > 0 && k + 31 <= w && even17(px, one - 1 + c, two - 1 + c) && even17(px, one + apart - 1 + c, two + apart - 1 + c) {
+            let t = tint(f, px[one - 1 + c], px[one + apart - 1 + c])
+            let i = at + k * 4 - 4
+            convert_tinted(f, load(px, first - 1 + k), t, mut to, i)
+            convert_tinted(f, load(px, first + 15 + k), t, mut to, i + 64)
+            if pair {
+                convert_tinted(f, load(px, first + stride - 1 + k), t, mut to, i + row)
+                convert_tinted(f, load(px, first + stride + 15 + k), t, mut to, i + row + 64)
+            }
+            k += 32
+            continue
+        }
         let u = between(px, one - 1 + c, two - 1 + c)
         let v = between(px, one + apart - 1 + c, two + apart - 1 + c)
         if k > 0 && k + 31 <= w {
