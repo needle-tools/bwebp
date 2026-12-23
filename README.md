@@ -163,7 +163,7 @@ find images -name '*.png' | ./lossless > results.tsv && python3 bench/lossless.p
 
 **Animation.** Each frame is cut to the rectangle that changed. Inside it, bwebp either leaves unchanged pixels alone or stores them again, whichever is smaller.
 
-There's no decoder here yet. One is taking shape on the [`decoder`](https://github.com/needle-tools/bwebp/tree/decoder) branch.
+**Decoding.** `bwebp decode IN.webp OUT.rgba` reads lossless, lossy, alpha and animated files. All of libwebp's 131 test files come out pixel for pixel like libwebp's own, and 3,000 deliberately damaged files were decoded or refused without a crash (`test/decode.py`, `test/fuzz.py`). It isn't tuned yet: on one 1,200-pixel photo, a lossy file takes 31 ms against dwebp's 11, a lossless one 33 against 28.
 
 ## Before you bet the company on it
 
