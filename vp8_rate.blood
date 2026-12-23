@@ -1,6 +1,9 @@
 namespace bwebp
 
 const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+/// Where the levels of a place's band start in `Rates.level`.
+const BAND_AT: [u16; 17] = [0, 204, 408, 612, 1224, 816, 1020, 1224, 1224, 1224, 1224, 1224, 1224, 1224, 1224, 1428, 0]
+const PER_KIND: u64 = 1632
 /// What blocks hold: luma without its mean, the means, chroma, and whole luma.
 const AFTER_MEAN: u64 = 0
 const MEANS: u64 = 1
@@ -25,20 +28,21 @@ const EXTRA_PROB: [u8; 44] = [
 /// What things cost in 1/256 bits.
 priv struct Rates {
     /// A 0 at each probability; a 1 costs `zero[256 - p]`.
-    zero: Vec<u32>
-    /// Sign and extra bits of each level.
-    fixed: Vec<u32>
-    /// Every level up to `TOP_LEVEL` in every context, and the end of a block there.
-    level: Vec<u32>
-    end: Vec<u32>, more: Vec<u32>
+    zero: [u32; 257]
+    /// Sign and extra bits of each level up to `TOP_LEVEL`, which stands for all from there on.
+    fixed: [u32; 68]
+    /// Every level up to `TOP_LEVEL` in every context, with all its bits.
+    level: [i32; 6528]
+    /// The end of a block in every context, at the same places as level 0, and going on.
+    end: [i32; 6528], more: [i32; 96]
 }
 
 @overflow(wrap)
 priv fn rates_new(logs: [u32]) -> Rates {
-    let zero: Vec<u32> = Vec.filled(257, 0u32)
+    let zero = [0u32; 257]
     for p in 0..257u32 { zero[p.to_u64()] = 2048 - log2(logs, if p == 0 { 1 } else { p }) }
-    let fixed: Vec<u32> = Vec.filled(2048, 256u32)
-    for v in 5..2048u32 {
+    let fixed = [256u32; 68]
+    for v in 5..68u32 {
         let sum: u32 = 256
         if v < 7 { sum += zero[if v == 6 { 97u64 } else { 159 }] }
         else if v < 11 { sum += zero[if v >= 9 { 91u64 } else { 165 }] + zero[if v & 1 == 0 { 111u64 } else { 145 }] }
@@ -53,7 +57,7 @@ priv fn rates_new(logs: [u32]) -> Rates {
         fixed[v.to_u64()] = sum
     }
     fixed[0] = 0
-    Rates { zero, fixed, level: Vec.filled(96 * PER_CONTEXT, 0u32), end: Vec.filled(96, 0u32), more: Vec.filled(96, 0u32) }
+    Rates { zero, fixed, level: [0i32; 6528], end: [0i32; 6528], more: [0i32; 96] }
 }
 
 /// Work out the rates for `probs`.
@@ -61,10 +65,9 @@ priv fn rates_new(logs: [u32]) -> Rates {
 priv fn rates_update(mut r: Rates, probs: [u8]) {
     for c in 0..96u64 {
         let p = probs[c * 11..c * 11 + 11]
-        let zero = r.zero.view_of()
         let n = [0u32; 11]
         let y = [0u32; 11]
-        for i in 0..11u64 { n[i] = zero[p[i].to_u64()]; y[i] = zero[256 - p[i].to_u64()] }
+        for i in 0..11u64 { n[i] = r.zero[p[i].to_u64()]; y[i] = r.zero[256 - p[i].to_u64()] }
         // After a zero a block can't end, so nothing is sent about it.
         let go = if c % 3 > 0 { y[0] } else { 0u32 }
         let small = y[1] + go
@@ -78,9 +81,9 @@ priv fn rates_update(mut r: Rates, probs: [u8]) {
             to[v] = small + y[2] + y[3] + (if v < 7 { n[6] + n[7] } else if v < 11 { n[6] + y[7] } else if v < 19 { y[6] + n[8] + n[9] }
                 else if v < 35 { y[6] + n[8] + y[9] } else if v < 67 { y[6] + y[8] + n[10] } else { y[6] + y[8] + y[10] })
         }
-        r.end[c] = n[0]
-        r.more[c] = y[0]
-        for v in 0..68u64 { r.level[c * PER_CONTEXT + v] = to[v] }
+        r.end[c * PER_CONTEXT] = n[0].to_i32()
+        r.more[c] = y[0].to_i32()
+        for v in 0..68u64 { r.level[c * PER_CONTEXT + v] = (to[v] + r.fixed[v]).to_i32() }
     }
 }
 
@@ -89,103 +92,124 @@ priv fn rates_update(mut r: Rates, probs: [u8]) {
 @overflow(wrap)
 priv fn rate_of(r: Rates, kind: u64, levels: [i16; 16], first: u64, end: u64, near: u64) -> u32 {
     let c = (kind * 8 + first) * 3 + near
-    if end <= first { return r.end[c] }
-    let level = r.level.view_of()
-    let fixed = r.fixed.view_of()
+    let at = c * PER_CONTEXT
+    if end <= first { return r.end[at].to_u32() }
     // Whether the block goes on is only part of the level's rate in later contexts.
-    let sum = if near == 0 { r.more[c] } else { 0u32 }
+    let sum = if near == 0 { r.more[c] } else { 0i32 }
     let n = first
     while n < end {
         let l = levels[n].to_i32()
         let v = (if l < 0 { 0 - l } else { l }).to_u64()
-        sum += fixed[v] + level[c * PER_CONTEXT + (if v > TOP_LEVEL { TOP_LEVEL } else { v })]
+        sum += r.level[at + (if v > TOP_LEVEL { TOP_LEVEL } else { v })]
         n += 1
-        c = (kind * 8 + BANDS[n].to_u64()) * 3 + (if v > 2 { 2u64 } else { v })
+        at = kind * PER_KIND + BAND_AT[n].to_u64() + (if v > 2 { 2 * PER_CONTEXT } else { v * PER_CONTEXT })
     }
-    if n < 16 { sum += r.end[c] }
-    sum
+    if n < 16 { sum += r.end[at] }
+    sum.to_u32()
 }
 
-/// What an error in each coefficient counts, in sending order.
-const SEEN: [i64; 16] = [34, 29, 29, 18, 22, 18, 9, 14, 14, 9, 7, 9, 7, 5, 5, 4]
-const SEEN_BY: i64 = 24
+/// What an error in each coefficient counts, in sending order, in 1/24.
+const SEEN: [i32; 16] = [34, 29, 29, 18, 22, 18, 9, 14, 14, 9, 7, 9, 7, 5, 5, 4]
 
-/// Quantize `c` like `quantize`, but choose each level by what it costs to send against the error it
-/// leaves: the cheapest path through the levels just below and above every coefficient. `weight` is
-/// what a squared error counts, `worth` a bit. Errors in fine detail show less, so they count less.
+/// What a squared error in each coefficient is worth in 1/256 bits, 4 at a time.
+@derive(Copy)
+priv struct Weights { a: simd<f32, 8>, b: simd<f32, 8> }
+
+/// `weight` is what a squared error counts, `worth` a bit. Errors in fine detail show less, so they
+/// count less.
+priv fn weights_of(weight: i32, worth: u32, plain: bool) -> Weights {
+    let w = [0.0f32; 16]
+    for n in 0..16u64 { w[n] = (weight * (if plain { 24i32 } else { SEEN[n] })).to_f32() / 24.0 / worth.to_f32() }
+    let a = [0.0f32; 8]
+    let b = [0.0f32; 8]
+    for n in 0..8u64 { a[n] = w[n]; b[n] = w[8 + n] }
+    Weights { a: std.simd.f32x8.from_array(a), b: std.simd.f32x8.from_array(b) }
+}
+
+/// What it's worth to have coefficients of `size` restored as `made` rather than as nothing.
+@inline(always)
 @overflow(wrap)
-priv fn refine(mut c: [i32; 16], s: Steps, r: Rates, kind: u64, first: u64, near: u64, weight: i64, worth: i64, mut levels: [i16; 16]) -> u64 {
-    let level = r.level.view_of()
-    let fixed = r.fixed.view_of()
-    let stop: u64 = 0
-    for n in first..16u64 {
-        let v = c[ZIGZAG[n].to_u64()]
-        let step = if n == 0 { s.dc } else { s.ac }
-        if (if v < 0 { 0 - v } else { v }) * 2 > step { stop = n + 1 }
-    }
+priv fn gains(size: simd<i16, 16>, made: simd<i16, 16>, w: Weights, mut out: [i32; 16]) {
+    let m = halves(made)
+    let d = halves(size + size - made)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.a) * std.simd.i32x8.widen_i16(d.a)) * w.a), mut out, 0)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.b) * std.simd.i32x8.widen_i16(d.b)) * w.b), mut out, 8)
+}
+
+/// More than any score.
+const DEAR: i32 = 1 << 30
+
+/// Quantize `c` like `levels_of`, but choose each level by what it costs to send against the error it
+/// leaves: the cheapest path through the levels just below and above every coefficient. Returns how
+/// many levels have to be sent.
+@overflow(wrap)
+priv fn refine(c: simd<i16, 16>, s: Steps, w: Weights, r: Rates, kind: u64, first: u64, near: u64, mut levels: [i16; 16]) -> u64 {
+    let size = sizes(c)
+    let none = std.simd.i16x16.splat(0i16)
+    std.simd.i16x16.store_slice(none, mut levels, 0)
+    let stop = (32 - std.simd.boolx16.bitmask(size + size > s.step).leading_zeros()).to_u64()
+    if stop <= first { return 0 }
+    let one = std.simd.i16x16.splat(1i16)
+    let under = std.simd.i16x16.min(times16(size, s.by), std.simd.i16x16.splat(2046i16))
+    let made = under * s.step
+    let two = std.simd.boolx16.bitmask(size - made > (s.step >> std.simd.i16x16.splat(2i16)))
+    let low = std.simd.i16x16.to_array(under)
+    let gain = [0i32; 16]
+    let more = [0i32; 16]
+    gains(size, made, w, mut gain)
+    gains(size, made + s.step, w, mut more)
     // For the lower and the upper level of every place: the best score, the context it leads to and
     // which of the two levels before it came from.
-    let from = [0u8; 32]
-    let value = [0i32; 32]
-    let score = [0i64; 2]
-    let at = [0u64; 2]
     let begin = (kind * 8 + first) * 3 + near
-    let ready: u64 = 1
-    at[0] = begin
-    score[0] = if near == 0 { r.more[begin].to_i64() * worth } else { 0i64 }
+    let from0: u32 = 0
+    let from1: u32 = 0
+    let at0 = begin * PER_CONTEXT
+    let at1 = at0
+    let score0 = if near == 0 { r.more[begin] } else { 0i32 }
+    let score1 = DEAR
     // Scores are relative to sending nothing, whose only cost is saying so.
-    let best = r.end[begin].to_i64() * worth
+    let best = r.end[at0]
     let best_n: u64 = 16
-    let best_k: u64 = 0
-    for n in first..stop {
-        let v = c[ZIGZAG[n].to_u64()]
-        let size = if v < 0 { 0 - v } else { v }
-        let step = if n == 0 { s.dc } else { s.ac }
-        let low = size * (if n == 0 { s.dc_by } else { s.ac_by }) >> 17
-        let next = [0i64; 2]
-        let place = [0u64; 2]
-        let count: u64 = if size - low * step > step / 4 { 2 } else { 1 }
-        for k in 0..count {
-            let l = low + k.to_i32()
-            if l > 2047 { l = 2047 }
-            let q = l.to_u64()
-            let row = if q > TOP_LEVEL { TOP_LEVEL } else { q }
-            let a = score[0] + level[at[0] * PER_CONTEXT + row].to_i64() * worth
-            let pick = 0u8
-            if ready > 1 {
-                let b = score[1] + level[at[1] * PER_CONTEXT + row].to_i64() * worth
-                if b < a { a = b; pick = 1u8 }
-            }
-            let miss = (size - l * step).to_i64()
-            a += (miss * miss - size.to_i64() * size.to_i64()) * weight * (if kind == MEANS { SEEN_BY } else { SEEN[n] }) / SEEN_BY + fixed[q].to_i64() * worth
-            next[k] = a
-            place[k] = (kind * 8 + BANDS[n + 1].to_u64()) * 3 + (if q > 2 { 2u64 } else { q })
-            from[n * 2 + k] = pick
-            value[n * 2 + k] = l
-            if l > 0 {
-                let whole = a + (if n < 15 { r.end[place[k]].to_i64() * worth } else { 0i64 })
-                if whole < best { best = whole; best_n = n; best_k = k }
-            }
+    let best_k: u32 = 0
+    let n = first
+    while n < stop {
+        let l = low[n].to_i32().to_u64()
+        let band = kind * PER_KIND + BAND_AT[n + 1].to_u64()
+        let q = if l > TOP_LEVEL { TOP_LEVEL } else { l }
+        let a = score0 + r.level[at0 + q]
+        let b = score1 + r.level[at1 + q]
+        let next = (if b < a { b } else { a }) - gain[n]
+        from0 |= (if b < a { 1u32 } else { 0 }) << n.to_u32()
+        let to = band + (if l > 2 { 2 * PER_CONTEXT } else { l * PER_CONTEXT })
+        if l > 0 {
+            let all = next + (if n < 15 { r.end[to] } else { 0i32 })
+            if all < best { best = all; best_n = n; best_k = 0 }
         }
-        score = next
-        at = place
-        ready = count
+        if (two >> n.to_u32()) & 1 != 0 {
+            let p = if l + 1 > TOP_LEVEL { TOP_LEVEL } else { l + 1 }
+            let e = score0 + r.level[at0 + p]
+            let f = score1 + r.level[at1 + p]
+            score1 = (if f < e { f } else { e }) - more[n]
+            from1 |= (if f < e { 1u32 } else { 0 }) << n.to_u32()
+            at1 = band + (if l > 0 { 2 * PER_CONTEXT } else { PER_CONTEXT })
+            let all = score1 + (if n < 15 { r.end[at1] } else { 0i32 })
+            if all < best { best = all; best_n = n; best_k = 1 }
+        } else { score1 = DEAR; at1 = to }
+        score0 = next
+        at0 = to
+        n += 1
     }
-    for n in 0..16u64 { levels[n] = 0 }
-    let kept = c
-    for n in 0..16u64 { c[n] = 0 }
     if best_n == 16 { return 0 }
-    let n = best_n
+    let kept = [0i16; 16]
     let k = best_k
+    n = best_n
     loop {
-        let z = ZIGZAG[n].to_u64()
-        let l = if kept[z] < 0 { 0 - value[n * 2 + k] } else { value[n * 2 + k] }
-        levels[n] = l.to_i16()
-        c[z] = l * (if n == 0 { s.dc } else { s.ac })
+        kept[n] = low[n] + (if k != 0 { 1i16 } else { 0i16 })
         if n == first { break }
-        k = from[n * 2 + k].to_u64()
+        k = ((if k != 0 { from1 } else { from0 }) >> n.to_u32()) & 1
         n -= 1
     }
+    std.simd.i16x16.store_slice(signed_like(std.simd.i16x16.from_array(kept), c), mut levels, 0)
     best_n + 1
 }
 
@@ -407,9 +431,8 @@ priv fn fit_probs(r: Rates, seen: [u64], mut probs: [u8], mut changed: [u8]) {
         let old = TOKEN_PROB[i].to_u64()
         let new = if all == 0 { old } else { let v = 255 - ones * 255 / all; if v == 0 { 1u64 } else { v } }
         let flag = UPDATE_PROB[i].to_u64()
-        let zero = r.zero.view_of()
-        let stay = (all - ones) * zero[old].to_u64() + ones * zero[256 - old].to_u64() + zero[flag].to_u64()
-        let move_ = (all - ones) * zero[new].to_u64() + ones * zero[256 - new].to_u64() + zero[256 - flag].to_u64() + 8 * 256
+        let stay = (all - ones) * r.zero[old].to_u64() + ones * r.zero[256 - old].to_u64() + r.zero[flag].to_u64()
+        let move_ = (all - ones) * r.zero[new].to_u64() + ones * r.zero[256 - new].to_u64() + r.zero[256 - flag].to_u64() + 8 * 256
         let better = move_ < stay
         probs[i] = (if better { new } else { old }).to_u8()
         changed[i] = if better { 1u8 } else { 0u8 }

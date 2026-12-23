@@ -10,13 +10,20 @@ priv struct Planes { y: Vec<u8>, u: Vec<u8>, v: Vec<u8>, across: u64, down: u64 
 @derive(Copy)
 priv struct Tuning {
     luma: Steps, means: Steps, colour: Steps
-    /// What 1/256 bit is worth in 1/256 of a squared error.
+    /// What 1/256 bit is worth in 1/256 of a squared error, and errors in turn, for luma and the means.
     worth: u32
+    seen: Weights, seen_means: Weights
+    /// What a bit is worth against roughness rather than squared error. It grows with the step.
+    light: u32
     /// 4x4 predictors tried in full, and whether every predictor of whole blocks is.
     tries: u64, thorough: bool
     /// Whether to weigh what every level of the blocks that are kept costs.
     refined: bool
 }
+
+@inline(always)
+@overflow(wrap)
+priv fn clip(v: i32) -> u8 { (if v < 0 { 0i32 } else if v > 255 { 255i32 } else { v }).to_u8() }
 
 /// Eight values from 0 to 255 as bytes.
 @inline(always)
@@ -141,31 +148,19 @@ priv fn tuning_of(index: u64, effort: u32) -> Tuning {
     let finer = if index > COLOUR_FINER { index - COLOUR_FINER } else { 0u64 }
     let colour_dc = STEP_DC[finer].to_i32()
     let colour = if colour_dc > 132 { 132i32 } else { colour_dc }
+    let worth = (2 * ac * ac / 128 + 1).to_u32()
     Tuning {
         luma: steps_of(dc, ac, 90, 90)
         means: steps_of(dc * 2, if means < 8 { 8 } else { means }, 96, 108)
         colour: steps_of(colour, STEP_AC[finer].to_i32(), 110, 115)
-        worth: (2 * ac * ac / 128 + 1).to_u32()
+        worth
+        seen: weights_of(64, worth, false)
+        seen_means: weights_of(16, worth, true)
+        light: (ac / 4 + 1).to_u32()
         tries: if effort == 0 { 1 } else if effort == 1 { 3 } else { 4 }
         thorough: effort > 1
         refined: effort > 0
     }
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn squared(a: [i32; 16], b: [i32; 16]) -> u32 {
-    let sum: i32 = 0
-    for i in 0..16u64 { let d = a[i] - b[i]; sum += d * d }
-    sum.to_u32()
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn difference(a: [u8], at: u64, b: [u8], from: u64, stride: u64) -> [i32; 16] {
-    let d = [0i32; 16]
-    for y in 0..4u64 { for x in 0..4u64 { d[y * 4 + x] = a[at + y * SPAN8 + x].to_i32() - b[from + y * stride + x].to_i32() } }
-    d
 }
 
 /// What was decided for a macroblock: the levels of its 25 blocks (16 luma, the means, 4 U, 4 V), how
@@ -173,6 +168,8 @@ priv fn difference(a: [u8], at: u64, b: [u8], from: u64, stride: u64) -> [i32; 1
 priv struct Choice {
     levels: [i16; 400]
     ends: [u64; 25]
+    /// The coefficients of whole luma, and those of the means.
+    coefs: [i16; 272]
     /// Whether luma is predicted whole, and by which predictor.
     whole: bool, mode: u32
     small: [u8; 16]
@@ -180,7 +177,7 @@ priv struct Choice {
     score: u64
 }
 
-priv fn no_choice() -> Choice { Choice { levels: [0i16; 400], ends: [0u64; 25], whole: true, mode: 0, small: [0u8; 16], colour: 0, score: 0xffffffffffffffff } }
+priv fn no_choice() -> Choice { Choice { levels: [0i16; 400], ends: [0u64; 25], coefs: [0i16; 272], whole: true, mode: 0, small: [0u8; 16], colour: 0, score: 0xffffffffffffffff } }
 
 /// Which neighbours of a macroblock have anything to send: 4 luma columns or rows, 2 of U, 2 of V,
 /// and the means.
@@ -190,29 +187,69 @@ priv struct Near { flags: [u8; 9] }
 const WHOLE_RATE: [u32; 4] = [663, 919, 872, 919]
 const COLOUR_RATE: [u32; 4] = [302, 984, 439, 642]
 const SMALL_RATE: u32 = 211
-const EVERY_FOURTH: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
 /// Effort 0 leaves luma that costs less than this whole, in 1/256 bits, and only tries small blocks
 /// where the best whole predictor is rougher than this many steps.
 const CHEAP: u64 = 24000
 const ROUGH: u32 = 64
 
+/// A macroblock's pixels, 16 bytes for each 4x4 block: luma, then U and V. And the Hadamard transforms
+/// of luma's.
+priv struct Own { luma: [u8; 256], colour: [u8; 128], spreads: [i16; 256] }
+
+/// The bytes at the start of `a`, `b`, `c` and `d`, one of each in turn, and those that follow.
+@inline(always)
+priv fn in_columns(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, d: simd<u8, 16>, mut to: [u8], at: u64) {
+    let p = mesh_low8(a, c)
+    let q = mesh_low8(b, d)
+    let r = mesh_high8(a, c)
+    let s = mesh_high8(b, d)
+    std.simd.u8x16.store(mesh_low8(p, q), mut to, at)
+    std.simd.u8x16.store(mesh_high8(p, q), mut to, at + 16)
+    std.simd.u8x16.store(mesh_low8(r, s), mut to, at + 32)
+    std.simd.u8x16.store(mesh_high8(r, s), mut to, at + 48)
+}
+
+/// Eight bytes of `a` and then of `b`.
+@inline(always)
+priv fn eights(a: [u8], b: [u8], at: u64) -> simd<u8, 16> {
+    let v = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut v, 0, std.bytes.load_u64_le(a, at))
+    std.bytes.store_u64_le_slice(mut v, 8, std.bytes.load_u64_le(b, at))
+    std.simd.u8x16.load(v, 0)
+}
+
 @inline(always)
 @overflow(wrap)
-priv fn keep(mut c: Choice, block: u64, levels: [i16; 16], end: u64) {
-    for i in 0..16u64 { c.levels[block * 16 + i] = levels[i] }
-    c.ends[block] = end
+priv fn read_own(planes: Planes, mx: u64, my: u64, mut own: Own) {
+    let stride = planes.across * 16
+    let y = planes.y.view_of()
+    let u = planes.u.view_of()
+    let v = planes.v.view_of()
+    for k in 0..4u64 {
+        let at = (my * 16 + k * 4) * stride + mx * 16
+        in_columns(std.simd.u8x16.load(y, at), std.simd.u8x16.load(y, at + stride), std.simd.u8x16.load(y, at + 2 * stride), std.simd.u8x16.load(y, at + 3 * stride), mut own.luma, k * 64)
+    }
+    let half = stride / 2
+    for k in 0..2u64 {
+        let at = (my * 8 + k * 4) * half + mx * 8
+        let four = [0u8; 64]
+        in_columns(eights(u, v, at), eights(u, v, at + half), eights(u, v, at + 2 * half), eights(u, v, at + 3 * half), mut four, 0)
+        // Two blocks of U and two of V.
+        std.simd.u8x32.store(std.simd.u8x32.load(four, 0), mut own.colour, k * 32)
+        std.simd.u8x32.store(std.simd.u8x32.load(four, 32), mut own.colour, 64 + k * 32)
+    }
 }
 
 /// How far the darkest and the lightest luma of a macroblock are apart.
 @inline(always)
 @overflow(wrap)
-priv fn contrast(src: [u8]) -> i32 {
-    let low = std.simd.u8x16.load(src, LUMA)
+priv fn contrast(luma: [u8; 256]) -> i32 {
+    let low = std.simd.u8x16.load(luma, 0)
     let high = low
-    for y in 1..16u64 {
-        let row = std.simd.u8x16.load(src, LUMA + y * SPAN8)
-        low = std.simd.u8x16.min(low, row)
-        high = std.simd.u8x16.max(high, row)
+    for k in 1..16u64 {
+        let v = std.simd.u8x16.load(luma, k * 16)
+        low = std.simd.u8x16.min(low, v)
+        high = std.simd.u8x16.max(high, v)
     }
     let a = std.simd.u8x16.to_array(low)
     let b = std.simd.u8x16.to_array(high)
@@ -222,54 +259,116 @@ priv fn contrast(src: [u8]) -> i32 {
     most.to_i32() - least.to_i32()
 }
 
-/// Predict luma whole by `mode` into `out` and `choice`.
+/// Predict luma whole by `mode` and see what that costs. Only the coefficients and the levels of plain
+/// rounding are kept.
 @overflow(wrap)
-priv fn try_whole(mode: u32, src: [u8], pred: [u8], t: Tuning, r: Rates, above: Near, beside: Near, mut out: [u8], mut choice: Choice) {
-    let means = [0i32; 16]
-    let coefs = [0i32; 256]
+priv fn try_whole(mode: u32, own: Own, n: Around, t: Tuning, r: Rates, above: Near, beside: Near, mut choice: Choice) {
+    let means = [0i16; 16]
     let error: u64 = 0
     let rate = WHOLE_RATE[mode.to_u64()]
     let a = above
     let l = beside
-    for b in 0..16u64 {
-        let at = LUMA + (b >> 2) * 4 * SPAN8 + (b & 3) * 4
-        let c = [0i32; 16]
-        transform(difference(src, at, pred, at, SPAN8), mut c)
-        means[b] = c[0]
-        let was = c
-        let levels = [0i16; 16]
-        let near = (a.flags[b & 3] + l.flags[b >> 2]).to_u64()
-        let end = if t.refined { refine(mut c, t.luma, r, AFTER_MEAN, 1, near, 64, t.worth.to_i64(), mut levels) } else { quantize(mut c, t.luma, 1, mut levels) }
-        was[0] = 0
-        error += squared(was, c).to_u64() * 64
-        rate += rate_of(r, AFTER_MEAN, levels, 1, end, near)
-        let some = if end > 1 { 1u8 } else { 0u8 }
-        a.flags[b & 3] = some
-        l.flags[b >> 2] = some
-        keep(mut choice, b, levels, end)
-        for i in 1..16u64 { coefs[b * 16 + i] = c[i] }
+    let b: u64 = 0
+    while b < 16 {
+        let x = (b & 3) * 4
+        let y = b & 12
+        let c = transform(apart(std.simd.u8x16.load(own.luma, b * 16), whole_part(mode, n, x, y)), apart(std.simd.u8x16.load(own.luma, b * 16 + 16), whole_part(mode, n, x + 4, y)))
+        let both = [c.a, c.b]
+        for k in 0..2u64 {
+            // The means are sent apart.
+            let v = std.simd.i16x16.to_array(both[k])
+            means[b] = v[0]
+            v[0] = 0i16
+            let z = std.simd.i16x16.from_array(v)
+            std.simd.i16x16.store_slice(z, mut choice.coefs, b * 16)
+            let q = levels_of(z, t.luma)
+            let end = end_of(q)
+            error += squared(z - q * t.luma.step).to_u64() * 64
+            rate += rate_of(r, AFTER_MEAN, std.simd.i16x16.to_array(q), 1, end, (a.flags[b & 3] + l.flags[b >> 2]).to_u64())
+            let some = if end > 0 { 1u8 } else { 0u8 }
+            a.flags[b & 3] = some
+            l.flags[b >> 2] = some
+            std.simd.i16x16.store_slice(q, mut choice.levels, b * 16)
+            choice.ends[b] = end
+            b += 1
+        }
     }
-    let m = [0i32; 16]
-    transform_means(means, mut m)
-    let was = m
-    let levels = [0i16; 16]
-    let near = (a.flags[8] + l.flags[8]).to_u64()
-    let end = if t.refined { refine(mut m, t.means, r, MEANS, 0, near, 16, t.worth.to_i64(), mut levels) } else { quantize(mut m, t.means, 0, mut levels) }
-    error += squared(was, m).to_u64() * 16
-    rate += rate_of(r, MEANS, levels, 0, end, near)
-    keep(mut choice, 16, levels, end)
-    let back = [0i32; 16]
-    restore_means(m, mut back)
-    for b in 0..16u64 {
-        let at = LUMA + (b >> 2) * 4 * SPAN8 + (b & 3) * 4
-        let c = [0i32; 16]
-        for i in 1..16u64 { c[i] = coefs[b * 16 + i] }
-        c[0] = back[b]
-        restore(c, pred, at, SPAN8, mut out, at)
-    }
+    let m = transform_means(means)
+    std.simd.i16x16.store_slice(m, mut choice.coefs, 256)
+    let q = levels_of(m, t.means)
+    let end = end_of(q)
+    error += squared(m - q * t.means.step).to_u64() * 16
+    rate += rate_of(r, MEANS, std.simd.i16x16.to_array(q), 0, end, (a.flags[8] + l.flags[8]).to_u64())
+    std.simd.i16x16.store_slice(q, mut choice.levels, 256)
+    choice.ends[16] = end
     choice.whole = true
     choice.mode = mode
     choice.score = error + rate.to_u64() * t.worth.to_u64()
+}
+
+/// Weigh every level of whole luma.
+@overflow(wrap)
+priv fn refine_whole(t: Tuning, r: Rates, above: Near, beside: Near, mut choice: Choice) {
+    let a = above
+    let l = beside
+    for b in 0..16u64 {
+        let levels = [0i16; 16]
+        let end = refine(std.simd.i16x16.load_slice(choice.coefs, b * 16), t.luma, t.seen, r, AFTER_MEAN, 1, (a.flags[b & 3] + l.flags[b >> 2]).to_u64(), mut levels)
+        let some = if end > 0 { 1u8 } else { 0u8 }
+        a.flags[b & 3] = some
+        l.flags[b >> 2] = some
+        std.simd.i16x16.store_slice(std.simd.i16x16.from_array(levels), mut choice.levels, b * 16)
+        choice.ends[b] = end
+    }
+    let levels = [0i16; 16]
+    choice.ends[16] = refine(std.simd.i16x16.load_slice(choice.coefs, 256), t.means, t.seen_means, r, MEANS, 0, (a.flags[8] + l.flags[8]).to_u64(), mut levels)
+    std.simd.i16x16.store_slice(std.simd.i16x16.from_array(levels), mut choice.levels, 256)
+}
+
+/// The pixels along the right and the lower edge of a macroblock.
+@derive(Copy)
+priv struct Rim { right: [u8; 16], below: [u8; 16] }
+
+/// The last row of a block, whose columns `v` holds.
+@inline(always)
+priv fn last_row(v: simd<u8, 16>) -> u32 {
+    let a = std.simd.u8x16.to_array(v)
+    let b = [a[3], a[7], a[11], a[15]]
+    std.bytes.load_u32_le(b, 0)
+}
+
+@inline(always)
+priv fn last_column(v: simd<u8, 16>) -> u32 {
+    let a = std.simd.u8x16.to_array(v)
+    let b = [a[12], a[13], a[14], a[15]]
+    std.bytes.load_u32_le(b, 0)
+}
+
+/// The blocks along the right and the lower edge, the only ones that later predictions look at.
+const LAST: [u8; 8] = [3, 7, 11, 15, 12, 13, 14, 15]
+
+/// What a decoder makes of whole luma, along the edges.
+@overflow(wrap)
+priv fn finish_whole(n: Around, t: Tuning, choice: Choice, mut rim: Rim) {
+    let means = restore_means(std.simd.i16x16.load_slice(choice.levels, 256) * t.means.step)
+    let k: u64 = 0
+    while k < 8 {
+        let i = LAST[k].to_u64()
+        let j = LAST[k + 1].to_u64()
+        let c = std.simd.i16x16.to_array(std.simd.i16x16.load_slice(choice.levels, i * 16) * t.luma.step)
+        let d = std.simd.i16x16.to_array(std.simd.i16x16.load_slice(choice.levels, j * 16) * t.luma.step)
+        c[0] = means[i]
+        d[0] = means[j]
+        let made = restore(Both { a: std.simd.i16x16.from_array(c), b: std.simd.i16x16.from_array(d) }, whole_part(choice.mode, n, (i & 3) * 4, i & 12), whole_part(choice.mode, n, (j & 3) * 4, j & 12))
+        if k < 4 {
+            std.bytes.store_u32_le_slice(mut rim.right, k * 4, last_column(made.a))
+            std.bytes.store_u32_le_slice(mut rim.right, k * 4 + 4, last_column(made.b))
+        } else {
+            std.bytes.store_u32_le_slice(mut rim.below, k * 4 - 16, last_row(made.a))
+            std.bytes.store_u32_le_slice(mut rim.below, k * 4 - 12, last_row(made.b))
+        }
+        k += 2
+    }
 }
 
 /// The rate of a 4x4 predictor next to `above` and `beside`.
@@ -277,130 +376,238 @@ priv fn try_whole(mode: u32, src: [u8], pred: [u8], t: Tuning, r: Rates, above: 
 @overflow(wrap)
 priv fn small_rates(r: Rates, above: u8, beside: u8) -> [u32; 10] {
     let at = above.to_u64() * 90 + beside.to_u64() * 9
-    let zero = r.zero.view_of()
     let n = [0u32; 9]
     let y = [0u32; 9]
-    for i in 0..9u64 { let p = SUBMODE_PROB[at + i].to_u64(); n[i] = zero[p]; y[i] = zero[256 - p] }
+    for i in 0..9u64 { let p = SUBMODE_PROB[at + i].to_u64(); n[i] = r.zero[p]; y[i] = r.zero[256 - p] }
     let far = y[0] + y[1] + y[2]
     [n[0], y[0] + n[1], y[0] + y[1] + n[2], far + n[3] + n[4], far + n[3] + y[4] + n[5], far + n[3] + y[4] + y[5],
         far + y[3] + n[6], far + y[3] + y[6] + n[7], far + y[3] + y[6] + y[7] + n[8], far + y[3] + y[6] + y[7] + y[8]]
 }
 
-/// The difference of block `b` in `sides` and predictor `m` in `preds`.
-@inline(always)
+/// What each 4x4 predictor costs to name next to any two others: in 1/256 bits, and against roughness
+/// for the steps of each segment.
+priv struct Names { rate: [u32; 1000], light: [i16; 6400] }
+
 @overflow(wrap)
-priv fn left_by(sides: [u8; 256], b: u64, preds: [u8; 256], m: u64) -> [i32; 16] {
-    let d = [0i32; 16]
-    for p in 0..16u64 { d[p] = sides[p * 16 + b].to_i32() - preds[p * 16 + m].to_i32() }
-    d
+priv fn names_of(r: Rates, tunings: [Tuning; 4]) -> Names {
+    let out = Names { rate: [0u32; 1000], light: [0i16; 6400] }
+    for k in 0..100u64 {
+        let v = small_rates(r, (k / 10).to_u8(), (k % 10).to_u8())
+        for m in 0..10u64 {
+            out.rate[k * 10 + m] = v[m]
+            for s in 0..4u64 { out.light[(s * 100 + k) * 16 + m] = (v[m] * tunings[s].light / 256).to_i16() }
+        }
+    }
+    move out
 }
 
-/// Predict luma in 4x4 blocks, working in `px`, which starts out with the neighbours. Gives up once
-/// the score passes `limit`. `sides` holds the pixels of `src` with those of each block in a lane.
+/// The order in which 4x4 blocks can be done two at a time.
+const ORDER: [u8; 20] = [0, 0, 1, 1, 2, 4, 3, 5, 6, 8, 7, 9, 10, 12, 11, 13, 14, 14, 15, 15]
+
+/// What the 4x4 predictors do to one block.
+@derive(Copy)
+priv struct Guess { made: [u8; 160], rough: [i16; 16], cost: [i16; 16] }
+
+@inline(always)
 @overflow(wrap)
-priv fn try_small(src: [u8], sides: [u8; 256], mut px: [u8], t: Tuning, r: Rates, above: Near, beside: Near, up: [u8], left: [u8; 4], small: [u32], limit: u64, mut choice: Choice) {
+priv fn guess_small(own: simd<u8, 16>, e: Edge, light: [i16], mut g: Guess) {
+    let made = [e.mean, e.slope, picked(e, 2), picked(e, 3), picked(e, 4), picked(e, 5), picked(e, 6), picked(e, 7), picked(e, 8), picked(e, 9)]
+    let r = [fill(0i16); 10]
+    for m in 0..10u64 {
+        std.simd.u8x16.store(made[m], mut g.made, m * 16)
+        r[m] = rough_lanes(apart(own, made[m]))
+    }
+    let none = fill(0i16)
+    let a = fold(fold(fold(r[0], r[1]), fold(r[2], r[3])), fold(fold(r[4], r[5]), fold(r[6], r[7])))
+    let b = fold(fold(fold(r[8], r[9]), none), none)
+    std.simd.i16x8.store_slice(a, mut g.rough, 0)
+    std.simd.i16x8.store_slice(b, mut g.rough, 8)
+    std.simd.i16x8.store_slice(a + std.simd.i16x8.load_slice(light, 0), mut g.cost, 0)
+    std.simd.i16x8.store_slice(b + std.simd.i16x8.load_slice(light, 8), mut g.cost, 8)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn least_of(cost: [i16; 16]) -> u64 {
+    let least: u32 = 0xffffffff
+    for m in 0..10u32 { let v = (cost[m.to_u64()].to_i32().to_u32() << 4) | m; if v < least { least = v } }
+    (least & 15).to_u64()
+}
+
+/// Predict luma in 4x4 blocks. `over` holds the corner, the 16 pixels above and the 4 after them, and
+/// `rim` the pixels to the left; `rim` receives the edges. Gives up once the score passes `limit`.
+@overflow(wrap)
+priv fn try_small(own: Own, over: [u8; 24], t: Tuning, r: Rates, above: Near, beside: Near, up: [u8], left: [u8; 4], names: Names, segment: u64, limit: u64, mut rim: Rim, mut choice: Choice) {
     let a = above
     let l = beside
     let worth = t.worth.to_u64()
     let total = SMALL_RATE.to_u64() * worth
-    let preds = [0u8; 256]
-    // What a bit is worth against roughness rather than squared error grows with the step.
-    let light = (t.luma.ac / 4 + 1).to_u32()
     // With one try and nothing to beat, the score doesn't matter.
-    let only = t.tries == 1 && limit == 0xffffffffffffffff
-    let d = [0i16; 256]
-    for b in 0..16u64 {
-        let x = b & 3
-        let y = b >> 2
-        let at = LUMA + y * 4 * SPAN8 + x * 4
-        predict_small(px, at, mut preds)
-        let over = if y == 0 { up[x] } else { choice.small[b - 4] }
-        let next = if x == 0 { left[y] } else { choice.small[b - 1] }
-        let row = (over.to_u64() * 10 + next.to_u64()) * 10
-        let rates = small[row..row + 10]
-        let guess = [0u32; 10]
-        for p in 0..16u64 {
-            let s = std.simd.i16x16.splat(sides[p * 16 + b].to_i16())
-            std.simd.i16x16.store_slice(s - std.simd.i16x16.widen_u8(std.simd.u8x16.load(preds, p * 16)), mut d, p * 16)
+    let only = !t.refined && limit == 0xffffffffffffffff
+    let row = over
+    let corners = [over[3].to_u32(), rim.right[3].to_u32(), rim.right[7].to_u32(), rim.right[11].to_u32()]
+    let guesses = [Guess { made: [0u8; 160], rough: [0i16; 16], cost: [0i16; 16] }; 2]
+    let kept = [std.simd.i16x16.splat(0i16); 2]
+    let step: u64 = 0
+    while step < 20 {
+        let count: u64 = if ORDER[step] == ORDER[step + 1] { 1 } else { 2 }
+        let modes = [0u64; 2]
+        // For both blocks the place of their neighbours' predictors in `names`, and how many of the
+        // neighbours have levels.
+        let named = [0u64; 2]
+        let near = [0u64; 2]
+        for k in 0..count {
+            let b = ORDER[step + k].to_u64()
+            let x = b & 3
+            let y = b >> 2
+            named[k] = (if y == 0 { up[x] } else { choice.small[b - 4] }).to_u64() * 10 + (if x == 0 { left[y] } else { choice.small[b - 1] }).to_u64()
+            near[k] = (a.flags[x] + l.flags[y]).to_u64()
+            let e = edge_of(std.bytes.load_u32_le(rim.right, y * 4), corners[y], std.bytes.load_u32_le(row, 4 + x * 4), if x == 3 { std.bytes.load_u32_le(over, 20) } else { std.bytes.load_u32_le(row, 8 + x * 4) })
+            let at = segment * 1600 + named[k] * 16
+            guess_small(std.simd.u8x16.load(own.luma, b * 16), e, names.light[at..at + 16], mut guesses[k])
         }
-        let rough = roughness(d)
-        for m in 0..10u64 { guess[m] = rough[m].to_u32() * 256 + rates[m] * light }
-        let near = (a.flags[x] + l.flags[y]).to_u64()
-        let best: u64 = 0xffffffffffffffff
-        let cost: u64 = 0
-        let kept = [0i32; 16]
-        let mode: u64 = 0
-        for _ in 0..t.tries {
-            let m: u64 = 0
-            for k in 1..10u64 { if guess[k] < guess[m] { m = k } }
-            guess[m] = 0xffffffff
-            let c = [0i32; 16]
-            transform(left_by(sides, b, preds, m), mut c)
-            let was = c
-            let levels = [0i16; 16]
-            let end = quantize(mut c, t.luma, 0, mut levels)
-            // Squared errors alone would favour blurry predictions.
-            let full = if only { 0u64 } else { squared(was, c).to_u64() * 64 + (rates[m] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth }
-            let score = full + rough[m].to_u64() * t.luma.ac.to_u64() * 16
-            if score < best {
-                best = score
-                cost = full
-                kept = c
-                mode = m
-                keep(mut choice, b, levels, end)
+        let src = [std.simd.u8x16.load(own.luma, ORDER[step].to_u64() * 16), std.simd.u8x16.load(own.luma, ORDER[step + 1].to_u64() * 16)]
+        if t.tries == 1 {
+            for k in 0..count { modes[k] = least_of(guesses[k].cost) }
+            let p = std.simd.u8x16.load(guesses[0].made, modes[0] * 16)
+            let q = if count > 1 { std.simd.u8x16.load(guesses[1].made, modes[1] * 16) } else { p }
+            let c = transform(apart(src[0], p), apart(src[1], q))
+            let both = [c.a, c.b]
+            for k in 0..count {
+                let b = ORDER[step + k].to_u64()
+                let v = levels_of(both[k], t.luma)
+                let end = end_of(v)
+                kept[k] = v * t.luma.step
+                std.simd.i16x16.store_slice(v, mut choice.levels, b * 16)
+                choice.ends[b] = end
+                if !only { total += squared(both[k] - kept[k]).to_u64() * 64 + (names.rate[named[k] * 10 + modes[k]] + rate_of(r, WHOLE, std.simd.i16x16.to_array(v), 0, end, near[k])).to_u64() * worth }
+            }
+        } else {
+            for k in 0..count {
+                let b = ORDER[step + k].to_u64()
+                let best: u64 = 0xffffffffffffffff
+                let coefs = std.simd.i16x16.splat(0i16)
+                let tried: u64 = 0
+                while tried < t.tries {
+                    let m = least_of(guesses[k].cost)
+                    guesses[k].cost[m] = 32767i16
+                    let o = least_of(guesses[k].cost)
+                    guesses[k].cost[o] = 32767i16
+                    let c = transform(apart(src[k], std.simd.u8x16.load(guesses[k].made, m * 16)), apart(src[k], std.simd.u8x16.load(guesses[k].made, o * 16)))
+                    let both = [c.a, c.b]
+                    let two = [m, o]
+                    for h in 0..(if t.tries - tried > 1 { 2u64 } else { 1 }) {
+                        let v = levels_of(both[h], t.luma)
+                        // Squared errors alone would favour blurry predictions.
+                        let score = squared(both[h] - v * t.luma.step).to_u64() * 64 + (names.rate[named[k] * 10 + two[h]] + rate_of(r, WHOLE, std.simd.i16x16.to_array(v), 0, end_of(v), near[k])).to_u64() * worth
+                            + guesses[k].rough[two[h]].to_i32().to_u64() * t.luma.ac.to_u64() * 16
+                        if score < best { best = score; coefs = both[h]; modes[k] = two[h] }
+                    }
+                    tried += 2
+                }
+                let levels = [0i16; 16]
+                let end = refine(coefs, t.luma, t.seen, r, WHOLE, 0, near[k], mut levels)
+                let v = std.simd.i16x16.from_array(levels)
+                kept[k] = v * t.luma.step
+                std.simd.i16x16.store_slice(v, mut choice.levels, b * 16)
+                choice.ends[b] = end
+                total += squared(coefs - kept[k]).to_u64() * 64 + (names.rate[named[k] * 10 + modes[k]] + rate_of(r, WHOLE, levels, 0, end, near[k])).to_u64() * worth
             }
         }
-        if t.refined {
-            transform(left_by(sides, b, preds, mode), mut kept)
-            let was = kept
-            let levels = [0i16; 16]
-            let end = refine(mut kept, t.luma, r, WHOLE, 0, near, 64, worth.to_i64(), mut levels)
-            keep(mut choice, b, levels, end)
-            cost = squared(was, kept).to_u64() * 64 + (rates[mode] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth
-        }
-        total += cost
-        choice.small[b] = mode.to_u8()
         if total >= limit { choice.score = 0xffffffffffffffff; return }
-        let used = [0u8; 16]
-        for p in 0..16u64 { used[p] = preds[p * 16 + mode] }
-        restore(kept, used, 0, 4, mut px, at)
-        let some = if choice.ends[b] > 0 { 1u8 } else { 0u8 }
-        a.flags[x] = some
-        l.flags[y] = some
+        let p = std.simd.u8x16.load(guesses[0].made, modes[0] * 16)
+        let made = restore(Both { a: kept[0], b: kept[1] }, p, if count > 1 { std.simd.u8x16.load(guesses[1].made, modes[1] * 16) } else { p })
+        let two = [made.a, made.b]
+        for k in 0..count {
+            let b = ORDER[step + k].to_u64()
+            let x = b & 3
+            let y = b >> 2
+            corners[y] = row[7 + x * 4].to_u32()
+            std.bytes.store_u32_le_slice(mut rim.right, y * 4, last_column(two[k]))
+            std.bytes.store_u32_le_slice(mut row, 4 + x * 4, last_row(two[k]))
+            choice.small[b] = modes[k].to_u8()
+            let some = if choice.ends[b] > 0 { 1u8 } else { 0u8 }
+            a.flags[x] = some
+            l.flags[y] = some
+        }
+        step += 2
     }
+    for i in 0..16u64 { rim.below[i] = row[4 + i] }
     choice.whole = false
     choice.score = total
 }
 
-/// Predict chroma by `mode` into `out`. Returns the score.
+/// Predict chroma by `mode`. Returns the score, if anybody asks.
 @overflow(wrap)
-priv fn try_colour(mode: u32, src: [u8], pred: [u8], t: Tuning, r: Rates, above: Near, beside: Near, mut out: [u8], mut choice: Choice) -> u64 {
+priv fn try_colour(mode: u32, own: Own, n: Around, t: Tuning, r: Rates, above: Near, beside: Near, asked: bool, mut choice: Choice) -> u64 {
     let error: u64 = 0
     let rate = COLOUR_RATE[mode.to_u64()]
     let a = above
     let l = beside
-    for b in 0..8u64 {
-        let side = b >> 2
-        let x = b & 1
-        let y = (b >> 1) & 1
-        let at = (if side == 0 { CHROMA_U } else { CHROMA_V }) + y * 4 * SPAN8 + x * 4
-        let c = [0i32; 16]
-        transform(difference(src, at, pred, at, SPAN8), mut c)
-        let was = c
-        let levels = [0i16; 16]
-        let i = 4 + side * 2
-        let near = (a.flags[i + x] + l.flags[i + y]).to_u64()
-        let end = quantize(mut c, t.colour, 0, mut levels)
-        error += squared(was, c).to_u64() * 64
-        rate += rate_of(r, COLOUR, levels, 0, end, near)
-        let some = if end > 0 { 1u8 } else { 0u8 }
-        a.flags[i + x] = some
-        l.flags[i + y] = some
-        keep(mut choice, 17 + b, levels, end)
-        restore(c, pred, at, SPAN8, mut out, at)
+    let b: u64 = 0
+    while b < 8 {
+        let x = (b >> 2) * 8
+        let y = x + (b & 2) * 2
+        let c = transform(apart(std.simd.u8x16.load(own.colour, b * 16), whole_part(mode, n, x, y)), apart(std.simd.u8x16.load(own.colour, b * 16 + 16), whole_part(mode, n, x + 4, y)))
+        let both = [c.a, c.b]
+        for k in 0..2u64 {
+            let q = levels_of(both[k], t.colour)
+            let end = end_of(q)
+            std.simd.i16x16.store_slice(q, mut choice.levels, (17 + b) * 16)
+            choice.ends[17 + b] = end
+            if asked {
+                let i = 4 + (b >> 2) * 2 + k
+                let j = 4 + (b >> 2) * 2 + ((b >> 1) & 1)
+                error += squared(both[k] - q * t.colour.step).to_u64() * 64
+                rate += rate_of(r, COLOUR, std.simd.i16x16.to_array(q), 0, end, (a.flags[i] + l.flags[j]).to_u64())
+                let some = if end > 0 { 1u8 } else { 0u8 }
+                a.flags[i] = some
+                l.flags[j] = some
+            }
+            b += 1
+        }
     }
     choice.colour = mode
     error + rate.to_u64() * t.worth.to_u64()
+}
+
+/// What a decoder makes of chroma, along the edges.
+@overflow(wrap)
+priv fn finish_colour(n: Around, t: Tuning, choice: Choice, mut rim: Rim) {
+    let b: u64 = 0
+    while b < 8 {
+        let side = (b >> 2) * 8
+        let y = side + (b & 2) * 2
+        let made = restore(Both { a: std.simd.i16x16.load_slice(choice.levels, (17 + b) * 16) * t.colour.step, b: std.simd.i16x16.load_slice(choice.levels, (18 + b) * 16) * t.colour.step },
+            whole_part(choice.colour, n, side, y), whole_part(choice.colour, n, side + 4, y))
+        std.bytes.store_u32_le_slice(mut rim.right, y, last_column(made.b))
+        if b & 2 != 0 {
+            std.bytes.store_u32_le_slice(mut rim.below, side, last_row(made.a))
+            std.bytes.store_u32_le_slice(mut rim.below, side + 4, last_row(made.b))
+        }
+        b += 2
+    }
+}
+
+/// The average of the neighbours of a square of `size` pixels, if there are any.
+@inline(always)
+@overflow(wrap)
+priv fn mean_of(over: [u8; 24], left: [u8; 16], at: u64, size: u64, above: bool, beside: bool) -> u8 {
+    let sum: u32 = 0
+    if above { for i in 0..size { sum += over[4 + at + i].to_u32() } }
+    if beside { for i in 0..size { sum += left[at + i].to_u32() } }
+    let n = size.to_u32()
+    (if above && beside { (sum + n) / (2 * n) } else if above || beside { (sum + n / 2) / n } else { 128u32 }).to_u8()
+}
+
+/// The Hadamard transforms of `count` blocks.
+@inline(always)
+priv fn spread_all(own: [u8], count: u64, mut to: [i16; 256]) {
+    for b in 0..count {
+        let v = spread(halves(std.simd.i16x16.widen_u8(std.simd.u8x16.load(own, b * 16))))
+        std.simd.i16x8.store_slice(v.a, mut to, b * 16)
+        std.simd.i16x8.store_slice(v.b, mut to, b * 16 + 8)
+    }
 }
 
 /// The tokens that name each 4x4 predictor, with the places for neighbours that are both 0.
@@ -527,19 +734,13 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     let indexes = segment(planes, hidden, made.table.view_of(), index, mut which.view_of_mut())
     let tunings = [tuning_of(indexes[0], effort), tuning_of(indexes[1], effort), tuning_of(indexes[2], effort), tuning_of(indexes[3], effort)]
     let r = rates_new(made.table.view_of())
-    // What each 4x4 predictor costs to name next to any two others.
-    let small: Vec<u32> = Vec.with_capacity(1000)
-    for k in 0..100u8 { for v in small_rates(r, k / 10, k % 10) { small.push(v) } }
+    let small = names_of(r, tunings)
     let probs = TOKEN_PROB
     let changed = [0u8; 1056]
     rates_update(mut r, probs)
     let across = planes.across
     let down = planes.down
     let stride = across * 16
-    let half = across * 8
-    let luma = planes.y.view_of()
-    let blue = planes.u.view_of()
-    let red = planes.v.view_of()
 
     let tokens = tokens_new(across * down * 100 + 12000)
     // Where the tokens of each row start.
@@ -547,16 +748,12 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     // The predictors of all macroblocks go into the first partition.
     let names = tokens_new(across * down * 24 + 12000)
     let parts = indexes[0] != indexes[1] || indexes[1] != indexes[2] || indexes[2] != indexes[3]
-    // The last rows of the macroblocks above.
-    let up_y: Vec<u8> = Vec.filled(stride + 8, 127u8)
-    let up_u: Vec<u8> = Vec.filled(half, 127u8)
-    let up_v: Vec<u8> = Vec.filled(half, 127u8)
+    // The last rows of the macroblocks above: luma, and U and V in turns of 8.
+    let up_luma: Vec<u8> = Vec.filled(stride + 32, 127u8)
+    let up_colour: Vec<u8> = Vec.filled(stride + 16, 127u8)
     let up_near: Vec<Near> = Vec.filled(across, Near { flags: [0u8; 9] })
     let up_small: Vec<u8> = Vec.filled(across * 4, 0u8)
-    let src = [0u8; 864]
-    let px = [0u8; 864]
-    let pred = [0u8; 864]
-    let whole = [0u8; 864]
+    let own = Own { luma: [0u8; 256], colour: [0u8; 128], spreads: [0i16; 256] }
     let choice = no_choice()
     let other = no_choice()
     let skipped: u64 = 0
@@ -569,117 +766,103 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
         let left = [0u8; 4]
         // What the pixels left of the picture and in the corner above count as.
         let corner = [if my > 0 { 129u8 } else { 127u8 }; 3]
-        for y in 0..16u64 { px[LUMA + y * SPAN8 - 1] = 129u8 }
-        for y in 0..8u64 { px[CHROMA_U + y * SPAN8 - 1] = 129u8; px[CHROMA_V + y * SPAN8 - 1] = 129u8 }
+        let rim = Rim { right: [129u8; 16], below: [0u8; 16] }
+        let rim_colour = Rim { right: [129u8; 16], below: [0u8; 16] }
         for mx in 0..across {
-            for y in 0..16u64 {
-                let from = (my * 16 + y) * stride + mx * 16
-                for x in 0..16u64 { src[LUMA + y * SPAN8 + x] = luma[from + x] }
-            }
-            for y in 0..8u64 {
-                let from = (my * 8 + y) * half + mx * 8
-                for x in 0..8u64 { src[CHROMA_U + y * SPAN8 + x] = blue[from + x]; src[CHROMA_V + y * SPAN8 + x] = red[from + x] }
-            }
-            px[LUMA - SPAN8 - 1] = corner[0]
-            px[CHROMA_U - SPAN8 - 1] = corner[1]
-            px[CHROMA_V - SPAN8 - 1] = corner[2]
-            for x in 0..16u64 { px[LUMA - SPAN8 + x] = up_y[mx * 16 + x] }
-            for x in 0..8u64 { px[CHROMA_U - SPAN8 + x] = up_u[mx * 8 + x]; px[CHROMA_V - SPAN8 + x] = up_v[mx * 8 + x] }
+            read_own(planes, mx, my, mut own)
+            let over = [0u8; 24]
+            for x in 0..20u64 { over[4 + x] = up_luma[mx * 16 + x] }
+            over[3] = corner[0]
             // The blocks in the last column all look at the same four pixels above to the right.
-            for x in 0..4u64 {
-                let v = if my == 0 { 127u8 } else if mx + 1 < across { up_y[mx * 16 + 16 + x] } else { up_y[mx * 16 + 15] }
-                for y in 0..4u64 { px[LUMA - SPAN8 + 16 + x + y * 4 * SPAN8] = v }
-            }
+            if my > 0 && mx + 1 == across { for x in 0..4u64 { over[20 + x] = over[19] } }
             let above = up_near[mx]
-            let t = tunings[which[my * across + mx].to_u64()]
-
-            // The same luma with the pixels of each 4x4 block in a lane.
-            let sides = [0u8; 256]
-            for y in 0..16u64 {
-                let row = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, LUMA + y * SPAN8), std.simd.u8x16.load(EVERY_FOURTH, 0)))
-                for k in 0..4u64 { for x in 0..4u64 { sides[((y & 3) * 4 + k) * 16 + (y & 12) + x] = row[k * 4 + x] } }
+            let part = which[my * across + mx].to_u64()
+            let t = tunings[part]
+            let around = Around {
+                above: std.simd.u8x16.load(over, 4), left: std.simd.u8x16.load(rim.right, 0), corner: splat(corner[0])
+                mean: splat(mean_of(over, rim.right, 0, 16, my > 0, mx > 0))
             }
 
             // Luma, whole.
             choice.score = 0xffffffffffffffff
             let unseen = hidden.len() > 0 && hidden[my * across + mx] != 0u8
-            if unseen || simple > 1 {
-                predict_square(BY_DC, px, LUMA, 16, my > 0, mx > 0, mut pred)
-                if unseen { whole = pred; choice.whole = true; choice.mode = BY_DC; for i in 0..25u64 { choice.ends[i] = 0 } }
-                else { try_whole(BY_DC, src, pred, t, r, above, beside, mut whole, mut choice) }
-            } else if t.thorough {
-                let made_ = [0u8; 864]
+            if unseen {
+                choice.whole = true
+                choice.mode = BY_DC
+                choice.levels = [0i16; 400]
+                choice.ends = [0u64; 25]
+            } else if simple > 1 { try_whole(BY_DC, own, around, t, r, above, beside, mut choice) }
+            else if t.thorough {
                 for m in 0..4u32 {
-                    predict_square(m, px, LUMA, 16, my > 0, mx > 0, mut pred)
-                    try_whole(m, src, pred, t, r, above, beside, mut made_, mut other)
-                    if other.score < choice.score { choice.levels = other.levels; choice.ends = other.ends; choice.mode = m; choice.whole = true; choice.score = other.score; whole = made_ }
+                    try_whole(m, own, around, t, r, above, beside, mut other)
+                    if other.score < choice.score { choice.levels = other.levels; choice.coefs = other.coefs; choice.ends = other.ends; choice.mode = m; choice.whole = true; choice.score = other.score }
                 }
             } else {
+                spread_all(own.luma, 16, mut own.spreads)
                 let mode: u32 = 0
                 let least: u32 = 0xffffffff
-                let rough = guess_whole(sides, px, true, my > 0, mx > 0)
+                let rough = guess_whole(own.spreads, around, true)
                 for m in 0..4u32 {
-                    let c = rough[m.to_u64()] * 128 + WHOLE_RATE[m.to_u64()] * (t.luma.ac / 4 + 1).to_u32()
+                    let c = rough[m.to_u64()] * 128 + WHOLE_RATE[m.to_u64()] * t.light
                     if c < least { least = c; mode = m }
                 }
                 // Effort 0 leaves rough blocks to the small predictors, unless they are flat and just far off.
-                if t.refined || simple > 0 || rough[mode.to_u64()] < t.luma.ac.to_u32() * ROUGH || contrast(src) < t.luma.ac {
-                    predict_square(mode, px, LUMA, 16, my > 0, mx > 0, mut pred)
-                    try_whole(mode, src, pred, t, r, above, beside, mut whole, mut choice)
-                }
+                if t.refined || simple > 0 || rough[mode.to_u64()] < t.luma.ac.to_u32() * ROUGH || contrast(own.luma) < t.luma.ac { try_whole(mode, own, around, t, r, above, beside, mut choice) }
             }
             // Luma in small blocks.
             other.score = 0xffffffffffffffff
-            if !unseen && simple == 0 && (t.refined || choice.score > t.worth.to_u64() * CHEAP) { try_small(src, sides, mut px, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, small.view_of(), choice.score, mut other) }
+            let made = rim
+            if !unseen && simple == 0 && (t.refined || choice.score > t.worth.to_u64() * CHEAP) {
+                try_small(own, over, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, small, part, choice.score, mut made, mut other)
+            }
             if other.score < choice.score {
                 for i in 0..256u64 { choice.levels[i] = other.levels[i] }
                 for i in 0..16u64 { choice.ends[i] = other.ends[i] }
                 choice.small = other.small
                 choice.whole = false
                 choice.ends[16] = 0
+                rim = made
             } else {
                 for i in 0..16u64 { choice.small[i] = choice.mode.to_u8() }
-                for y in 0..16u64 { for x in 0..16u64 { px[LUMA + y * SPAN8 + x] = whole[LUMA + y * SPAN8 + x] } }
+                if t.refined && !unseen { refine_whole(t, r, above, beside, mut choice) }
+                finish_whole(around, t, choice, mut rim)
             }
 
             // Chroma.
+            let over_ = [0u8; 24]
+            for x in 0..16u64 { over_[4 + x] = up_colour[mx * 16 + x] }
+            let means = [0u8; 16]
+            let corners = [0u8; 16]
+            for s in 0..2u64 {
+                let v = mean_of(over_, rim_colour.right, s * 8, 8, my > 0, mx > 0)
+                for x in 0..8u64 { means[s * 8 + x] = v; corners[s * 8 + x] = corner[1 + s] }
+            }
+            let around_ = Around { above: std.simd.u8x16.load(over_, 4), left: std.simd.u8x16.load(rim_colour.right, 0), corner: std.simd.u8x16.load(corners, 0), mean: std.simd.u8x16.load(means, 0) }
             let mode: u32 = 0
             if unseen || simple > 1 { mode = BY_DC }
             else if t.thorough {
                 let least: u64 = 0xffffffffffffffff
                 for m in 0..4u32 {
-                    predict_square(m, px, CHROMA_U, 8, my > 0, mx > 0, mut pred)
-                    predict_square(m, px, CHROMA_V, 8, my > 0, mx > 0, mut pred)
-                    let c = try_colour(m, src, pred, t, r, above, beside, mut whole, mut other)
+                    let c = try_colour(m, own, around_, t, r, above, beside, true, mut other)
                     if c < least { least = c; mode = m }
                 }
             } else {
                 let least: u32 = 0xffffffff
-                let colours = [0u8; 256]
-                for b in 0..8u64 { for p in 0..16u64 {
-                    let at = (if b < 4 { CHROMA_U } else { CHROMA_V }) + (((b >> 1) & 1) * 4 + (p >> 2)) * SPAN8 + (b & 1) * 4 + (p & 3)
-                    colours[p * 16 + b] = src[at]
-                } }
-                let rough = guess_whole(colours, px, false, my > 0, mx > 0)
+                let spreads = [0i16; 256]
+                spread_all(own.colour, 8, mut spreads)
+                let rough = guess_whole(spreads, around_, false)
                 for m in 0..4u32 {
-                    let c = rough[m.to_u64()] * 128 + COLOUR_RATE[m.to_u64()] * (t.luma.ac / 4 + 1).to_u32()
+                    let c = rough[m.to_u64()] * 128 + COLOUR_RATE[m.to_u64()] * t.light
                     if c < least { least = c; mode = m }
                 }
             }
-            predict_square(mode, px, CHROMA_U, 8, my > 0, mx > 0, mut pred)
-            predict_square(mode, px, CHROMA_V, 8, my > 0, mx > 0, mut pred)
-            if unseen {
-                choice.colour = mode
-                for y in 0..8u64 { for x in 0..8u64 {
-                    px[CHROMA_U + y * SPAN8 + x] = pred[CHROMA_U + y * SPAN8 + x]
-                    px[CHROMA_V + y * SPAN8 + x] = pred[CHROMA_V + y * SPAN8 + x]
-                } }
-            } else { try_colour(mode, src, pred, t, r, above, beside, mut px, mut choice) }
+            if unseen { choice.colour = mode } else { let _ = try_colour(mode, own, around_, t, r, above, beside, false, mut choice) }
+            finish_colour(around_, t, choice, mut rim_colour)
 
             // Send it.
             tokens_reserve(mut tokens)
             let some = false
-            for i in 0..25u64 { if choice.ends[i] > (if choice.whole && i < 16 { 1u64 } else { 0 }) { some = true } }
+            for i in 0..25u64 { if choice.ends[i] > 0 { some = true } }
             let a = above
             if some {
                 let first: u64 = 0
@@ -732,11 +915,8 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
             for i in 0..4u64 { up_small[mx * 4 + i] = choice.small[12 + i]; left[i] = choice.small[i * 4 + 3] }
 
             // The edges the next macroblocks see.
-            corner = [px[LUMA - SPAN8 + 15], px[CHROMA_U - SPAN8 + 7], px[CHROMA_V - SPAN8 + 7]]
-            for x in 0..16u64 { up_y[mx * 16 + x] = px[LUMA + 15 * SPAN8 + x] }
-            for x in 0..8u64 { up_u[mx * 8 + x] = px[CHROMA_U + 7 * SPAN8 + x]; up_v[mx * 8 + x] = px[CHROMA_V + 7 * SPAN8 + x] }
-            for y in 0..16u64 { px[LUMA + y * SPAN8 - 1] = px[LUMA + y * SPAN8 + 15] }
-            for y in 0..8u64 { px[CHROMA_U + y * SPAN8 - 1] = px[CHROMA_U + y * SPAN8 + 7]; px[CHROMA_V + y * SPAN8 - 1] = px[CHROMA_V + y * SPAN8 + 7] }
+            corner = [over[19], over_[11], over_[19]]
+            for x in 0..16u64 { up_luma[mx * 16 + x] = rim.below[x]; up_colour[mx * 16 + x] = rim_colour.below[x] }
         }
         rows.push(tokens.count)
     }
