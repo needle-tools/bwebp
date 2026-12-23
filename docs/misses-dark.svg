@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 262" width="860" height="262" role="img" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
 <title>Pictures that come out much larger than libwebp makes them</title>
 <rect width="860" height="262" fill="#0d1117"/>
-<text x="16.0" y="26.0" fill="#efefef" font-size="14" text-anchor="start" font-weight="600">How many of 3,723 pictures come out much larger than libwebp’s</text>
+<text x="16.0" y="26.0" fill="#efefef" font-size="14" text-anchor="start" font-weight="600">How many of 3,723 images come out much larger than libwebp’s</text>
 <text x="16.0" y="46.0" fill="#9c9c9c" font-size="12" text-anchor="start" font-weight="400">lossless, everyone at their default</text>
 <circle cx="605.0" cy="42.0" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
 <text x="615.0" y="46.0" fill="#9c9c9c" font-size="12" text-anchor="start" font-weight="400">bwebp</text>

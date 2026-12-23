@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draw how bwebp's lossless files compare with those of Blood's own `image` package. usage: docs/versus.py
 
-docs/versus.tsv  bytes per picture at each encoder's default, for the public suite and the pictures from elsewhere
+docs/versus.tsv  bytes per image at each encoder's default, for the public suite and the images from elsewhere
 docs/tiles.tsv   bytes for a crop of kodim03 at (200, 100), 64 to 200 pixels wide and high, repeated 3 x 3 times
 """
 import collections, csv, os
@@ -57,7 +57,7 @@ def kinds(t):
     assert sum(f[3] for f in found) == len(rows)
     found.sort(reverse=True)
     end = top + step * len(found)
-    out = [text(16, 26, 'Lossless file size by kind of picture', t['ink'], 14, weight=600), text(16, 46, 'libwebp’s default = 100%, further left is smaller', t['soft']), *legend(t, W - right - 215, 26)]
+    out = [text(16, 26, 'Lossless encoding: file size by image type', t['ink'], 14, weight=600), text(16, 46, 'libwebp’s default = 100%, further left is smaller', t['soft']), *legend(t, W - right - 215, 26)]
     for v in range(100, 191, 20): out += [line(x(v), top - 8, x(v), end - 8, t['grid']), text(x(v), end + 10, f'{v}%', t['soft'], 11, 'middle')]
     out.append(line(x(100), top - 8, x(100), end - 8, t['soft'], ' stroke-width="1.5" stroke-dasharray="5 4"'))
     for i, (theirs, ours, name, count) in enumerate(found):
@@ -72,7 +72,7 @@ def misses(t):
     limits = [(1.1, 'more than 10% larger'), (1.5, 'more than 50% larger'), (2, 'more than twice as large'), (3, 'more than 3× as large')]
     most = sum(r[3] > 1.1 * r[2] for r in rows)
     x = lambda v: left + (W - left - right) * v / most
-    out = [text(16, 26, f'How many of {len(rows):,} pictures come out much larger than libwebp’s', t['ink'], 14, weight=600), text(16, 46, 'lossless, everyone at their default', t['soft']), *legend(t, W - 255, 46)]
+    out = [text(16, 26, f'How many of {len(rows):,} images come out much larger than libwebp’s', t['ink'], 14, weight=600), text(16, 46, 'lossless, everyone at their default', t['soft']), *legend(t, W - 255, 46)]
     for i, (limit, name) in enumerate(limits):
         y = top + 46 * i
         out.append(text(left - 12, y + 21, name, t['ink'], 12, 'end'))
@@ -91,7 +91,7 @@ def tiles(t):
     out = [text(16, 26, 'The same photo, tiled 3 × 3, at 137 slightly different sizes', t['ink'], 14, weight=600), text(16, 46, 'lossless file size in KB, one dot per size', t['soft'])]
     for v in (0, 200, 400, 600): out += [line(left, y(v), W - right, y(v), t['grid']), text(left - 8, y(v) + 4, f'{v}', t['soft'], 11, 'end')]
     for v in (200, 300, 400, 500, 600): out.append(text(x(v), top + height + 18, f'{v} px', t['soft'], 11, 'middle'))
-    out.append(text((left + W - right) / 2, top + height + 38, 'width and height of the whole picture', t['soft'], 11, 'middle'))
+    out.append(text((left + W - right) / 2, top + height + 38, 'width and height of the whole image', t['soft'], 11, 'middle'))
     out.append('<polyline points="' + ' '.join(f'{x(a):.1f},{y(b):.1f}' for a, b, _ in made) + f'" fill="none" stroke="{t["theirs"]}" stroke-width="1" opacity="0.45"/>')
     out += [dot(x(a), y(b), t['theirs'], t, 4) for a, b, _ in made] + [dot(x(a), y(c), t['ours'], t, 4) for a, _, c in made]
     worst = max(made, key=lambda r: r[1])
@@ -100,6 +100,6 @@ def tiles(t):
 
 
 if __name__ == '__main__':
-    save('kinds', 74 + 25 * len(KINDS) + 24, 'Lossless file size by kind of picture, bwebp and the image package against libwebp', kinds)
+    save('kinds', 74 + 25 * len(KINDS) + 24, 'Lossless file size by kind of image, bwebp and the image package against libwebp', kinds)
     save('misses', 262, 'Pictures that come out much larger than libwebp makes them', misses)
     save('tiles', 366, 'File size of the same tiled photo at 137 sizes', tiles)

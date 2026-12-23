@@ -1,19 +1,19 @@
 # 🩸 bwebp
 
-**A WebP encoder and decoder written from scratch in [Blood](https://github.com/anomalyco/blood).** Lossless, lossy, alpha and animation, for the command line and the browser.
+bwebp is a WebP encoder and decoder written from scratch in [Blood](https://github.com/anomalyco/blood). The command-line tool reads and writes lossless, lossy and animated images with alpha. The encoder also runs in the browser as WebAssembly.
 
-At its default setting, bwebp makes lossless files as small as libwebp's and is 12× faster.
+At its default setting, lossless files are as small as libwebp's and encode 12× faster. Other settings trade file size for speed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/frontier-dark.svg">
   <img src="docs/frontier-light.svg" alt="Lossless speed against file size for the settings of bwebp, Blood’s image package and libwebp.">
 </picture>
 
-Yes, we rewrote a 15-year-old C library in a language that is at version 0.0.19.
+## Usage
 
-## Try it
+### Command line
 
-You need Blood 0.0.19 and, for WebAssembly, `wasm-ld`.
+Building requires Blood 0.0.19 and, for WebAssembly, `wasm-ld`.
 
 ```sh
 ./build.sh   # dist/bwebp, dist/bwebp.wasm and dist/bwebp.js
@@ -34,7 +34,7 @@ dist/bwebp decode IN.webp OUT.rgba
 | `--frames=20 --ms=100` | Number of frames, and the duration of each in milliseconds |
 | `--blend` | Discards the color of fully transparent pixels, for smaller lossless files |
 
-In JavaScript:
+### JavaScript
 
 ```js
 import { load } from './bwebp.js';
@@ -54,7 +54,7 @@ const animated = film.finish();
 
 Each result is a complete `.webp` file as a `Uint8Array`. WebAssembly memory never shrinks, so if you only encode now and then, drop the encoder afterwards and load it again.
 
-## How it works
+## Encoding techniques
 
 - **Lossless, fastest:** samples a few rows to choose a palette or one predictor for the whole image, then encodes in a single pass.
 - **Lossless, other settings:** palettes for up to 256 colors, a predictor per tile chosen with SIMD, and an LZ77 search that keeps all matches, so several parses can be compared without searching again. Tiles with similar statistics share Huffman codes.
@@ -66,7 +66,7 @@ Each result is a complete `.webp` file as a `Uint8Array`. WebAssembly memory nev
 
 Ran on Apple M2 Max, on one thread unless noted. Speed and size are relative to libwebp's default setting. Tables show totals, diagrams the average image.
 
-### Lossless
+### Lossless encoding
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/everyone-dark.svg">
@@ -108,6 +108,8 @@ The same diagram with one standard deviation in both directions, for bwebp, Bloo
   <img src="docs/frontier-ranges-light.svg" alt="Lossless speed against file size with one standard deviation in both directions.">
 </picture>
 
+#### File size by image type
+
 At its default setting, bwebp is tuned to match libwebp's file size on all kinds of images. Blood's `image` package trades file size for speed.
 
 <picture>
@@ -145,7 +147,7 @@ bwebp and libwebp, both at their default setting:
 
 The images are the [QOI benchmark suite](https://qoiformat.org/benchmark/) and the sets listed in [`bench/heldout.py`](bench/heldout.py).
 
-### Lossy
+### Lossy encoding
 
 Sizes are compared at the same visual quality, measured with [SSIMULACRA 2](https://github.com/cloudinary/ssimulacra2). The images are 69 photos, textures, game screenshots and web pages from the QOI suite.
 
@@ -173,9 +175,9 @@ Sizes are compared at the same visual quality, measured with [SSIMULACRA 2](http
 
 image-webp is compared on the images where it reaches the same quality. webp-rust 0.5.0 is not listed, because some of its lossy files are damaged. nativewebp and Blood's `image` package only write lossless files.
 
-### Animation
+### Animation encoding
 
-Lossless:
+#### Lossless animation
 
 | Encoder | Setting | GIFs, speed | GIFs, size | Scrolling, speed | Scrolling, size |
 | :-- | :-- | --: | --: | --: | --: |
@@ -194,7 +196,9 @@ Lossless:
 | ImageSharp | default | 0.25× | +34% | 0.72× | −8% |
 | nativewebp | default | 0.19× | +172% | 0.92× | +39% |
 
-Lossy, at the same visual quality:
+#### Lossy animation
+
+Sizes are compared at the same visual quality.
 
 | Encoder | Setting | GIFs, speed | GIFs, size | Scrolling, speed | Scrolling, size |
 | :-- | :-- | --: | --: | --: | --: |
@@ -212,7 +216,7 @@ Lossy, at the same visual quality:
 | oxideav-webp | default | 0.32× | +4% | 0.56× | −21% |
 | ImageSharp | default | 0.15× | +4% | 0.19× | −17% |
 
-### WebAssembly
+### WebAssembly encoding
 
 Compared with libwebp's WebAssembly build with SIMD, from `@jsquash/webp`, both at their default setting:
 
@@ -221,7 +225,7 @@ Compared with libwebp's WebAssembly build with SIMD, from `@jsquash/webp`, both 
 | Lossless | 9.8× | 10× |
 | Lossy, quality 75 | 4.2× | 4.5× |
 
-### Multithreading
+### Multithreaded encoding
 
 Wall-clock time compared with libwebp with its own threading enabled:
 
@@ -243,7 +247,7 @@ The fastest lossless setting always uses one thread for still images.
 | Lossless | 2.3× | 2.8× |
 | Lossy | 1.2× | 1.7× |
 
-### Adversarial cases
+### Adversarial images
 
 Synthetic images that are hard for an encoder's heuristics, including ours:
 
@@ -268,7 +272,7 @@ Blood's `image` package samples the image for repetition before it searches for 
 
 [`test/adversarial.py`](test/adversarial.py) has more of these. bwebp doesn't pass all of them yet.
 
-## How we got here
+## Development process
 
 Claude Opus 5.6 wrote bwebp in Claude Code in less than a day, directed by a person at Needle. For these diagrams, we rebuilt old versions from the git history and ran them all on the same images.
 
@@ -277,32 +281,32 @@ Claude Opus 5.6 wrote bwebp in Claude Code in less than a day, directed by a per
   <img src="docs/lossless-light.svg" alt="Speed and file size of the lossless encoder over tokens written.">
 </picture>
 
-1. **14 images.** The first version was tuned and tested on 14 of our own images, and compared with a libwebp build without SIMD. On a public benchmark, the results didn't hold up:
+1. **Initial version.** The first version was tuned and tested on 14 of our own images, and compared with a libwebp build without SIMD. On a public benchmark, the results didn't hold up:
 
    | | Our 14 images | Public benchmark |
    | :-- | --: | --: |
    | First version | 6×, +1% | 7.4×, +6.4% |
    | First README | 7×, −2% | 3.9×, +1.8% |
 
-2. **A public benchmark.** We switched to the QOI suite and native libwebp with SIMD. Icons, cut-outs, game textures and GIFs all needed fixes, and bwebp lost most of its early speed.
-3. **Polish.** Several rounds of optimization changed very little, and the agent reported that no large improvement was left.
-4. **"Make it 5× faster."** Four new subagents each got one part of the codec and this goal. They replaced the core data layouts, and most of today's speed comes from that round.
-5. **An adversarial agent.** Another subagent collected new images and generated patterns to break bwebp. It found oversized grey photos and emoji, and wrong transparency in animations.
-6. **Blood's own encoder.** It was faster than bwebp. A subagent studied it and wrote the setting that is now the fastest. After that, we added all the other encoders to the benchmark.
+2. **Public benchmark.** We switched to the QOI suite and native libwebp with SIMD. Icons, cut-outs, game textures and GIFs all needed fixes, and bwebp lost most of its early speed.
+3. **Incremental optimization.** Several rounds of optimization changed very little, and the agent reported that no large improvement was left.
+4. **Parallel subagents.** Four new subagents each got one part of the codec and the goal to make it 5× faster. They replaced the core data layouts, and most of today's speed comes from that round.
+5. **Adversarial testing.** Another subagent collected new images and generated patterns to break bwebp. It found oversized grey photos and emoji, and wrong transparency in animations.
+6. **Comparison with other encoders.** Blood's own encoder was faster than bwebp. A subagent studied it and wrote the setting that is now the fastest. After that, we added all the other encoders to the benchmark.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/others-dark.svg">
   <img src="docs/others-light.svg" alt="Speed of the lossy encoder and both decoders over tokens written.">
 </picture>
 
-Our advice for a project like this:
+### Recommendations
 
 - Find more test data, ideally a benchmark that others have built over years.
 - Don't trust the agent when it says it's done. Check what it compared against.
 - Don't trust your initial test data. The agent will tune for exactly that.
 - Let another agent find adversarial data.
 
-## Tests
+## Testing
 
 ```sh
 blood test
@@ -317,7 +321,7 @@ node test/js.mjs
 
 They need `dwebp`, `cwebp`, `webpinfo`, `ffmpeg`, Python with NumPy and Pillow, and Node.
 
-## Run the benchmarks
+## Running the benchmarks
 
 ```sh
 python3 -I bench/testdata.py fetch DIR   # all test images, about 2 GB
@@ -337,7 +341,7 @@ find DIR/qoi-suite -name '*.png' | ./frontier ./libbwebp.dylib:1 OUT/rs.dylib:10
 
 [`bench/gifs.tsv`](bench/gifs.tsv) credits the authors of the GIFs.
 
-## Status
+## Project status
 
 Blood is an early pre-release, and so is bwebp. Pin the compiler version, run the tests, and please open an issue for any image that comes out wrong or larger than it should.
 

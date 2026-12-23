@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 473" width="860" height="473" role="img" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
-<title>Lossless file size by kind of picture, bwebp and the image package against libwebp</title>
+<title>Lossless file size by kind of image, bwebp and the image package against libwebp</title>
 <rect width="860" height="473" fill="#ffffff"/>
-<text x="16.0" y="26.0" fill="#191919" font-size="14" text-anchor="start" font-weight="600">Lossless file size by kind of picture</text>
+<text x="16.0" y="26.0" fill="#191919" font-size="14" text-anchor="start" font-weight="600">Lossless encoding: file size by image type</text>
 <text x="16.0" y="46.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">libwebp’s default = 100%, further left is smaller</text>
 <circle cx="605.0" cy="22.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
 <text x="615.0" y="26.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">bwebp</text>

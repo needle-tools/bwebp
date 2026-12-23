@@ -3,13 +3,13 @@
 <rect width="860" height="330" fill="#ffffff"/>
 <text x="56.0" y="16.0" fill="#191919" font-size="14" text-anchor="start" font-weight="600">Everything else: times as fast as libwebp</text>
 <rect x="56.0" y="50" width="80.1" height="224" fill="#f6f6f6"/>
-<text x="96.1" y="42.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">14 pictures</text>
+<text x="96.1" y="42.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">14 images</text>
 <text x="170.8" y="42.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">public suite</text>
 <rect x="205.4" y="50" width="59.8" height="224" fill="#f6f6f6"/>
-<text x="235.4" y="42.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">polish</text>
+<text x="235.4" y="42.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">tuning</text>
 <text x="412.4" y="42.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">four subagents, “make it 5× faster”</text>
 <rect x="559.6" y="50" width="150.4" height="224" fill="#f6f6f6"/>
-<text x="634.8" y="42.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">a skeptic</text>
+<text x="634.8" y="42.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">adversarial agent</text>
 <line x1="56" x2="710" y1="274.0" y2="274.0" stroke="#e6e6e6"/>
 <text x="48.0" y="278.0" fill="#666666" font-size="11" text-anchor="end" font-weight="400">0×</text>
 <line x1="56" x2="710" y1="199.3" y2="199.3" stroke="#e6e6e6"/>

@@ -9,7 +9,7 @@ THEMES = {
     'dark': dict(back='#0d1117', ink='#efefef', soft='#9c9c9c', grid='#2a2f37', band='#151b23', lines=['#338ced', '#e76624', '#00a888']),
 }
 W, LEFT, RIGHT, MOST = 860, 56, 150, 2000
-PHASES = [(0, 245, '14 pictures'), (245, 457, 'public suite'), (457, 640, 'polish'), (640, 1540, 'four subagents, “make it 5× faster”'), (1540, MOST, 'a skeptic')]
+PHASES = [(0, 245, '14 images'), (245, 457, 'public suite'), (457, 640, 'tuning'), (640, 1540, 'four subagents, “make it 5× faster”'), (1540, MOST, 'adversarial agent')]
 
 
 def x(tokens): return LEFT + (W - LEFT - RIGHT) * tokens / MOST
