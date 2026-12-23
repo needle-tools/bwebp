@@ -39,7 +39,15 @@ priv fn put_header(mut out: std.bytes.Bytes, w: u64, h: u64, flags: u32) {
 
 @overflow(wrap)
 priv fn see_through(rgba: [u8]) -> bool {
-    for i in 0..rgba.len() / 4 { if rgba[i * 4 + 3] != 255u8 { return true } }
+    let n = rgba.len() / 1024
+    for k in 0..n {
+        let some = rgba[k * 1024..k * 1024 + 1024]
+        let all = std.simd.u8x64.splat(255u8)
+        for i in 0..16u64 { all = all & std.simd.u8x64.load(some, i * 64) }
+        let last = std.simd.u8x64.to_array(all)
+        for i in 0..16u64 { if last[i * 4 + 3] != 255u8 { return true } }
+    }
+    for i in n * 256..rgba.len() / 4 { if rgba[i * 4 + 3] != 255u8 { return true } }
     false
 }
 
@@ -51,20 +59,22 @@ priv fn picture(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8> {
         put_chunk(mut out, "VP8L", encode(rgba, w, h, how.exact, how.effort).view_of())
         return std.bytes.Bytes.into_vec(move out)
     }
-    if !see_through(rgba) {
-        put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), how.effort).view_of())
-        return std.bytes.Bytes.into_vec(move out)
-    }
-    // Alpha is stored as the green of a lossless picture without its 5-byte header.
+    let holes = see_through(rgba)
+    if holes { put_alpha(mut out, rgba, w, h, how.effort) }
+    put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), how.effort, holes).view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Store alpha as the green of a lossless picture without its 5-byte header.
+@overflow(wrap)
+priv fn put_alpha(mut out: std.bytes.Bytes, rgba: [u8], w: u64, h: u64, effort: u32) {
     let alpha: Vec<u8> = Vec.filled(w * h * 4, 0u8)
     for i in 0..w * h { alpha[i * 4 + 1] = rgba[i * 4 + 3]; alpha[i * 4 + 3] = 255u8 }
-    let stream = encode(alpha.view_of(), w, h, true, how.effort)
+    let stream = encode(alpha.view_of(), w, h, true, effort)
     let kept = std.bytes.Bytes.with_capacity(stream.len())
     kept.push_byte(1u8)
     kept.push_bytes(stream.view_of()[5..stream.len()])
     put_chunk(mut out, "ALPH", kept.view_of())
-    put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), how.effort).view_of())
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// The largest side a picture may have.
@@ -74,11 +84,27 @@ pub fn largest(how: Options) -> u64 { if how.quality >= LOSSLESS { MAX_SIDE } el
 @overflow(wrap)
 pub fn still(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8>
     requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
-    let made = picture(rgba, w, h, how)
-    if how.quality >= LOSSLESS || !see_through(rgba) { return riff(made.view_of()) }
+    file_of(picture(rgba, w, h, how).view_of(), w, h)
+}
+
+/// The same file made by up to `threads` threads. Only large lossy pictures use more than one.
+pub fn still_on(rgba: [u8], w: u64, h: u64, how: Options, threads: u64) -> Vec<u8> needs { std.tasks.Tasks }
+    requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
+    if how.quality >= LOSSLESS || threads < 2 { return still(rgba, w, h, how) }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let holes = see_through(rgba)
+    if holes { put_alpha(mut out, rgba, w, h, how.effort) }
+    put_chunk(mut out, "VP8 ", encode_lossy_on(rgba, w, h, how.quality.to_f32(), how.effort, holes, threads).view_of())
+    file_of(out.view_of(), w, h)
+}
+
+@overflow(wrap)
+priv fn file_of(made: [u8], w: u64, h: u64) -> Vec<u8> {
+    // Only lossy pictures with transparency start with their alpha.
+    if made[0] != 65u8 { return riff(made) }
     let out = std.bytes.Bytes.with_capacity(made.len() + 18)
     put_header(mut out, w, h, 0x10)
-    out.push_bytes(made.view_of())
+    out.push_bytes(made)
     riff(out.view_of())
 }
 
@@ -96,7 +122,41 @@ priv fn probe(rgba: [u8], w: u64, h: u64) -> u64 {
 }
 
 /// Pixels to compare two versions of a frame by.
-const PROBE: u64 = 24000
+const PROBE: u64 = 12000
+
+/// Clear the pixels of `part`, which sits at `left` and `top`, that are the same as before.
+@overflow(wrap)
+priv fn leave_out(before: [u8], now: [u8], w: u64, left: u64, top: u64, fw: u64, fh: u64, mut part: Vec<u8>) -> bool {
+    let to = part.view_of_mut()
+    let next = std.simd.u8x16.from_array([1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12])
+    let second = std.simd.u8x16.from_array([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
+    let kept = false
+    for y in 0..fh {
+        let from = ((top + y) * w + left) * 4
+        let x: u64 = 0
+        while x + 4 <= fw {
+            let v = load(now, from + x * 4)
+            let d = v ^ load(before, from + x * 4)
+            d |= std.simd.u8x16.swizzle(d, next)
+            d |= std.simd.u8x16.swizzle(d, second)
+            let same = d == splat(0u8)
+            if same.bitmask() != 0 {
+                kept = true
+                std.simd.u8x16.store(std.simd.u8x16.select(same, splat(0u8), v), mut to, (y * fw + x) * 4)
+            }
+            x += 4
+        }
+        while x < fw {
+            let i = from + x * 4
+            if std.bytes.load_u32_le(before, i) == std.bytes.load_u32_le(now, i) {
+                kept = true
+                for c in 0..4u64 { to[(y * fw + x) * 4 + c] = 0u8 }
+            }
+            x += 1
+        }
+    }
+    kept
+}
 
 /// An `ANMF` chunk that turns the picture `before` into `now` and shows it for `ms` milliseconds.
 /// Without `before` it holds the whole picture. Empty if both are the same.
@@ -118,9 +178,20 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
         for y in 0..h {
             let from = y * w * 4
             if before[from..from + w * 4] == now[from..from + w * 4] { continue }
-            for x in 0..w {
+            let x: u64 = 0
+            while x < w {
                 let i = from + x * 4
+                if x + 4 <= w {
+                    let v = load(now, i)
+                    let same = v == load(before, i)
+                    let m = same.bitmask()
+                    if m == 0xffff { x += 4; continue }
+                    // Between the edges only see-through pixels are news.
+                    if x >= left && x + 4 <= right && ((v == splat(255u8)).bitmask() & 0x8888) == 0x8888 { x += 4; continue }
+                }
+                x += 1
                 if std.bytes.load_u32_le(before, i) == std.bytes.load_u32_le(now, i) { continue }
+                let x = x - 1
                 if x < left { left = x }
                 if x >= right { right = x + 1 }
                 if now[i + 3] != 255u8 { blend = false }
@@ -138,18 +209,16 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
     let part: Vec<u8> = Vec.with_capacity(fw * fh * 4)
     for y in top..bottom { part.push_bytes(now[(y * w + left) * 4..(y * w + right) * 4]) }
     let lossless = how.quality >= LOSSLESS
-    let whole: Vec<u8> = []
     if blend {
-        // Leaving pixels alone breaks up patterns, which can cost more than it saves. Effort 2 does both
-        // in full, effort 1 compares them on parts of the frame.
-        if lossless && how.effort > 1 { whole = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: how.effort, exact: true }) }
-        let complete = if lossless && how.effort == 1 { part.clone() } else { [] }
+        // Leaving pixels alone breaks up patterns, which can cost more than it saves. Parts of the frame
+        // tell which is better.
+        let complete = if lossless && how.effort > 0 { part.clone() } else { [] }
         // Lossy frames leave whole macroblocks alone, lossless ones single pixels.
         let size: u64 = if lossless { 1 } else { 16 }
         let across = (fw + size - 1) / size
         let moved: Vec<u8> = Vec.filled(across, 0u8)
         let kept = false
-        for row in 0..(fh + size - 1) / size {
+        for row in 0..(if lossless { 0 } else { (fh + size - 1) / size }) {
             let end = if (row + 1) * size > fh { fh } else { (row + 1) * size }
             for x in 0..across { moved[x] = 0u8 }
             for y in row * size..end { for x in 0..fw {
@@ -162,13 +231,13 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
                 for c in 0..4u64 { part[(y * fw + x) * 4 + c] = 0u8 }
             } }
         }
+        if lossless { kept = leave_out(before, now, w, left, top, fw, fh, mut part) }
         blend = kept
-        if lossless && how.effort == 1 && kept {
+        if lossless && how.effort > 0 && kept {
             if probe(complete.view_of(), fw, fh) <= probe(part.view_of(), fw, fh) { part = move complete; blend = false }
         }
     }
     let made = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: how.effort, exact: !blend && how.exact })
-    if whole.len() > 0 && whole.len() <= made.len() { made = move whole; blend = false }
     let data = std.bytes.Bytes.with_capacity(made.len() + 16)
     data.push_u24_le((left / 2).to_u32())
     data.push_u24_le((top / 2).to_u32())

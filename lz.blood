@@ -2,7 +2,7 @@ namespace bwebp
 
 const MAX_LENGTH: u64 = 4096
 const MAX_DISTANCE: u64 = 1048456
-const HASH_BITS: u64 = 15
+const HASH_BITS: u64 = 17
 const WINDOW: u64 = 0xfffff
 const DEPTH: u64 = 24
 const CACHE_BITS: u32 = 10
@@ -63,7 +63,7 @@ priv fn same(px: [u8], a: u64, b: u64, most: u64) -> u64 {
 priv fn hash4(px: [u8], i: u64) -> u64 {
     let a = pair(px, i)
     let b = pair(px, i + 2)
-    (((a * 0x9e37_79b1_85eb_ca87) ^ (b.rotate_left(31) * 0xc2b2_ae3d_27d4_eb4f)) * 0x9e37_79b1_85eb_ca87) >> (64 - HASH_BITS)
+    (((a * 0x9e37_79b1_85eb_ca87) ^ (b.rotate_left(31) * 0xc2b2_ae3d_27d4_eb4f)) * 0x9e37_79b1_85eb_ca87) >> 40
 }
 
 /// Hash chains over the last 2^20 pixels, as far as a copy can reach.
@@ -92,8 +92,8 @@ priv fn cache_key(p: u32) -> u64 { ((p * 0x1e35a7bd) >> (32 - CACHE_BITS)).to_u6
 @overflow(wrap)
 priv fn alone(p: u32, price: [u32], cache: [u32]) -> u64 {
     let key = cache_key(p)
-    if cache.len() > 0 && cache[key] == p { return price[280 + key].to_u64() }
-    (price[((p >> 8) & 255).to_u64()] + price[RED + ((p >> 16) & 255).to_u64()] + price[BLUE + (p & 255).to_u64()] + price[ALPHA + (p >> 24).to_u64()]).to_u64()
+    if cache.len() > 0 && cache[key] == p { return price[CACHE + key].to_u64() }
+    (price[GREEN + ((p >> 8) & 255).to_u64()] + price[RED + ((p >> 16) & 255).to_u64()] + price[BLUE + (p & 255).to_u64()] + price[ALPHA + (p >> 24).to_u64()]).to_u64()
 }
 
 /// The token for pixel `p` on its own, which the cache then remembers.
@@ -111,7 +111,7 @@ priv fn single(p: u32, mut cache: [u32]) -> u64 {
 priv fn copy_price(length: u64, code: u64, price: [u32]) -> u64 {
     let l = prefix(length)
     let d = prefix(code)
-    (price[256 + l.symbol] + price[DIST + d.symbol]).to_u64() + (l.bits + d.bits) * 256
+    (price[LENGTH + l.symbol] + price[DIST + d.symbol]).to_u64() + (l.bits + d.bits) * 256
 }
 
 /// Running sums of what the next pixels cost on their own, filled as far as they are asked for.
@@ -142,14 +142,85 @@ priv fn remember(px: [u8], i: u64, length: u64, mut cache: [u32]) {
     }
 }
 
+/// Shorter copies cost more than they save, as their symbols make the codes of others longer.
+const SHORTEST: u32 = 3
+
+/// Which of the four pixels from `i` on start a copy of at least `SHORTEST` pixels from `d` before.
+@inline(always)
+@overflow(wrap)
+priv fn starts(px: [u8], i: u64, d: u64) -> u32 {
+    let here = px[i * 4..i * 4 + 32]
+    let there = px[(i - d) * 4..(i - d) * 4 + 32]
+    let a = (std.simd.u32x4.load(here, 0) == std.simd.u32x4.load(there, 0)).bitmask()
+    let b = (std.simd.u32x4.load(here, 16) == std.simd.u32x4.load(there, 16)).bitmask()
+    let m = (a & 15) | ((b & 15) << 4)
+    let two = m & (m >> 1)
+    let run = if SHORTEST == 2 { two } else if SHORTEST == 3 { two & (m >> 2) } else { two & (two >> 2) }
+    run & 15
+}
+
+/// The first pixel from `i` on, but before `end`, where a copy of at least `SHORTEST` pixels from the
+/// left or from above starts, or a place from `end` on. Reads up to 11 pixels past `end`.
+@inline(always)
+@overflow(wrap)
+priv fn next_start(px: [u8], from: u64, end: u64, w: u64) -> u64 {
+    let i = from
+    while i < end {
+        let here = px[i * 4..i * 4 + 48]
+        let left = px[i * 4 - 4..i * 4 + 44]
+        let above = px[(i - w) * 4..(i - w) * 4 + 48]
+        let l: u32 = 0
+        let a: u32 = 0
+        for k in 0..3u32 {
+            let at = k.to_u64() * 16
+            let v = std.simd.u32x4.load(here, at)
+            l |= (v == std.simd.u32x4.load(left, at)).bitmask() << (k * 4)
+            a |= (v == std.simd.u32x4.load(above, at)).bitmask() << (k * 4)
+        }
+        let run = if SHORTEST == 2 { l & (l >> 1) | a & (a >> 1) } else { l & (l >> 1) & (l >> 2) | a & (a >> 1) & (a >> 2) }
+        if (run & 255) != 0 { return i + (run & 255).trailing_zeros().to_u64() }
+        i += 8
+    }
+    i
+}
+
+@inline(always)
+priv fn four(a: u64, b: u64, mut out: [u64]) {
+    out[0] = a & 0xffffffff
+    out[1] = a >> 32
+    out[2] = b & 0xffffffff
+    out[3] = b >> 32
+}
+
+/// Write the pixels `from..to` as literals and up to three more tokens after them.
+@inline(always)
+@overflow(wrap)
+priv fn literals(px: [u8], from: u64, to: u64, mut out: [u64]) {
+    let i = from
+    while i < to {
+        let v = px[i * 4..i * 4 + 16]
+        let a = std.bytes.load_u64_le(v, 0)
+        let b = std.bytes.load_u64_le(v, 8)
+        four(a, b, mut out[i - from..i - from + 4])
+        i += 4
+    }
+}
+
+/// Whether a copy of at least `SHORTEST` pixels from `d` before starts at `i`.
+@inline(always)
+@overflow(wrap)
+priv fn begins(px: [u8], i: u64, d: u64) -> bool {
+    if i < d || pair(px, i) != pair(px, i - d) { return false }
+    SHORTEST == 2 || pixel(px, i + SHORTEST.to_u64() - 1) == pixel(px, i - d + SHORTEST.to_u64() - 1) && (SHORTEST == 3 || pixel(px, i + 2) == pixel(px, i - d + 2))
+}
+
 /// The best copy for pixel `i` from the pixel to its left or from the row above.
 @inline(always)
 @overflow(wrap)
 priv fn beside(px: [u8], n: u64, w: u64, i: u64, price: [u32], cache: [u32]) -> Match {
     let best = Match { length: 0, code: 0, score: 0 }
-    let p = pixel(px, i)
-    let left = i > 0 && pixel(px, i - 1) == p
-    let above = i >= w && pixel(px, i - w) == p
+    let left = begins(px, i, 1)
+    let above = begins(px, i, w)
     if !left && !above { return best }
     let most = if n - i < MAX_LENGTH { n - i } else { MAX_LENGTH }
     let sums = Sums { at: [0u64; 33], known: 0 }
@@ -170,16 +241,15 @@ priv fn beside(px: [u8], n: u64, w: u64, i: u64, price: [u32], cache: [u32]) -> 
     best
 }
 
-/// The best copy for pixel `i`, looking at up to `depth` earlier places.
+/// The best copy for pixel `i`, looking at up to `depth` earlier places in the chain that starts at `at`.
 @inline
 @overflow(wrap)
-priv fn find(px: [u8], n: u64, w: u64, i: u64, depth: u64, price: [u32], cache: [u32], heads: [u32], links: [u32]) -> Match {
+priv fn find(px: [u8], n: u64, w: u64, i: u64, head: u64, depth: u64, price: [u32], cache: [u32], links: [u32]) -> Match {
     let most = if n - i < MAX_LENGTH { n - i } else { MAX_LENGTH }
-    let p = pixel(px, i)
+    let at = head
     let best = Match { length: 0, code: 0, score: 0 }
-    let like_left = i > 0 && pixel(px, i - 1) == p
-    let like_above = i >= w && pixel(px, i - w) == p
-    let at: u64 = if most < 4 || depth == 0 { 0 } else { heads[hash4(px, i) & (heads.len() - 1)].to_u64() }
+    let like_left = begins(px, i, 1)
+    let like_above = begins(px, i, w)
     if !like_left && !like_above && at == 0 { return best }
     let sums = Sums { at: [0u64; 33], known: 0 }
     if like_left {
@@ -196,7 +266,7 @@ priv fn find(px: [u8], n: u64, w: u64, i: u64, depth: u64, price: [u32], cache: 
             if v > best.score + c { best = Match { length: l, code: 1, score: v - c } }
         }
     }
-    if best.length >= 64 || at == 0 { return best }
+    if best.length >= 64 || at == 0 || most < 4 { return best }
     let first = pair(px, i)
     let left = depth
     while left > 0 && at > 0 {
@@ -220,281 +290,259 @@ priv fn find(px: [u8], n: u64, w: u64, i: u64, depth: u64, price: [u32], cache: 
     best
 }
 
-/// Small pictures get by with a small table, which is quicker to clear.
-priv fn slots_for(n: u64) -> u64 { if n <= 8192 { 1 << 12 } else { 1 << HASH_BITS } }
+/// About one slot for every two pixels: small pictures get by with a small table, which is quicker
+/// to clear, and large ones don't fill their chains with pixels that only share a slot.
+@overflow(wrap)
+priv fn slots_for(n: u64) -> u64 {
+    let bits: u64 = 10
+    while bits < HASH_BITS && (2 << bits) < n { bits += 1 }
+    1 << bits
+}
+
+/// Tokens in a row without a good copy after which the picture counts as noise.
+const NOISY: u64 = 16
+
+/// Whether the 16 bytes from pixel `i` on are one pixel repeated. Such stretches are found from the
+/// pixel to the left or above.
+@inline(always)
+priv fn plain4(px: [u8], i: u64) -> bool { let a = pair(px, i); a == pair(px, i + 1) && a == pair(px, i + 2) }
 
 /// Split the picture into literals, cached literals and copies. `price` is what every symbol costs
 /// in 1/256 bits, laid out like a histogram. Without a cache, pass an empty `cache`. `photo` may
 /// mark prediction tiles that aren't worth searching; with `jump` they are left out altogether.
+/// Returns how many tokens it put into `out`, which needs room for one a pixel and four more.
 @overflow(wrap)
-priv fn matches(tb: u64, px: [u8], n: u64, w: u64, price: [u32], deepest: u64, eager: u64, photo: [u8], jump: bool, hard: bool, mut cache: [u32], mut tokens: Vec<u64>) {
+priv fn matches(tb: u64, px: [u8], n: u64, w: u64, price: [u32], deepest: u64, eager: u64, photo: [u8], jump: bool, hard: bool, mut cache: [u32], mut out: [u64]) -> u64 {
+    if cache.len() == 0 { split_into(tb, px, n, w, price, deepest, eager, photo, jump, hard, mut cache[0..0], mut out) }
+    else { split_into(tb, px, n, w, price, deepest, eager, photo, jump, hard, mut cache[0..1024], mut out) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn split_into(tb: u64, px: [u8], n: u64, w: u64, price: [u32], deepest: u64, eager: u64, photo: [u8], jump: bool, hard: bool, mut cache: [u32], mut out: [u64]) -> u64 {
     let held = Chains { heads: Vec.filled(slots_for(n), 0u32), links: Vec.filled(if n <= WINDOW { n } else { WINDOW + 1 }, 0u32) }
     let heads = held.heads.view_of_mut()
     let links = held.links.view_of_mut()
+    let mask = heads.len() - 1
     for k in 0..cache.len() { cache[k] = 0 }
-    tokens.clear()
+    let made: u64 = 0
+    let size = out.len()
     let i: u64 = 0
     // How many tokens in a row were short: a sign of noise, where searching hard finds little.
     let noise: u64 = 0
     let have = false
     let m = Match { length: 0, code: 0, score: 0 }
-    let x: u64 = 0
-    let y: u64 = 0
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
+    let marked = !hard && photo.len() > 0
+    // Up to where the mark of the current tile holds.
+    let edge: u64 = 0
+    let dull = false
     while i < n {
-        while x >= w { x -= w; y += 1 }
-        if !hard && photo.len() > 0 && !have && photo[(y >> tb) * tw + (x >> tb)] != 0u8 {
-            if jump {
-                let end = (x | (side - 1)) + 1
-                let l = (if end < w { end } else { w }) - x
-                tokens.push(SKIP | (l << 32))
-                i += l
-                x += l
-                noise = 0
-                continue
-            }
-            m = beside(px, n, w, i, price, cache)
-            if m.length == 0 {
-                tokens.push(single(pixel(px, i), mut cache))
-                i += 1
-                x += 1
-                continue
-            }
-            tokens.push(COPY | (m.length << 32) | m.code)
-            if m.code != 2 { remember(px, i, m.length, mut cache) }
-            i += m.length
-            x += m.length
+        if marked && i >= edge && !have {
+            let y = i / w
+            let x = i - y * w
+            let end = (x | (side - 1)) + 1
+            edge = y * w + (if end < w { end } else { w })
+            dull = photo[(y >> tb) * tw + (x >> tb)] != 0u8
+        }
+        if dull && jump && !have {
+            out[made] = SKIP | ((edge - i) << 32)
+            made += 1
+            i = edge
+            noise = 0
             continue
         }
-        let depth: u64 = if noise < 32 { deepest } else if noise < 256 { if deepest < 4 { deepest } else { 4 } } else if (i & 1) == 0 { 1 } else { 0 }
-        if !have { m = find(px, n, w, i, depth, price, cache, heads, links) }
+        if (dull || noise >= NOISY) && !have && i >= w && i + 8 <= n {
+            // Four pixels at a time, and only one of them is looked up.
+            let stop = if edge < n { edge } else { n }
+            let k: u64 = 4
+            if dull {
+                let next = next_start(px, i, stop, w)
+                k = (if next < stop { next } else { stop }) - i
+            } else {
+                let hits = starts(px, i, 1) | starts(px, i, w)
+                if hits != 0 { k = hits.trailing_zeros().to_u64() }
+            }
+            let found = false
+            if !dull && k > 0 {
+                let slot = hash4(px, i) & mask
+                let at = heads[slot].to_u64()
+                if at > 0 && i - at < MAX_DISTANCE && (load(px, (at - 1) * 4) == load(px, i * 4)).bitmask() == 0xffff { found = true }
+                else {
+                    links[i & WINDOW] = at.to_u32()
+                    heads[slot] = (i + 1).to_u32()
+                }
+            }
+            if !found {
+                if cache.len() == 0 { literals(px, i, i + k, mut out[made..size]) }
+                else { for j in 0..k { out[made + j] = single(pixel(px, i + j), mut cache) } }
+                made += k
+                i += k
+                noise += k
+                if dull && i == stop || !dull && k == 4 { continue }
+                m = beside(px, n, w, i, price, cache)
+                if m.length == 0 {
+                    out[made] = single(pixel(px, i), mut cache)
+                    made += 1
+                    i += 1
+                    noise += 1
+                    continue
+                }
+                out[made] = COPY | (m.length << 32) | m.code
+                made += 1
+                if m.code != 2 { remember(px, i, m.length, mut cache) }
+                i += m.length
+                noise = if m.length >= 8 { 0 } else { noise + 1 }
+                continue
+            }
+            // Something longer may start here.
+            noise = 0
+        }
+        // Predicted pixels rarely repeat for long, except right after a good copy.
+        let depth: u64 = if dull { 0 } else if deepest == 8 && noise > 1 { 2 } else if noise < 32 { deepest } else if deepest < 4 { deepest } else { 4 }
+        // The place in the table for this pixel, or none for flat stretches.
+        let flat = i + 4 > n || plain4(px, i)
+        let slot = if flat || dull { 0u64 } else { hash4(px, i) & mask }
+        if !have { m = find(px, n, w, i, if flat || dull { 0 } else { heads[slot].to_u64() }, depth, price, cache, links) }
         have = false
         let copy = m.length > 0
-        if copy && m.length < 32 && i + 1 < n && noise < eager {
+        if copy && m.length < 32 && i + 1 < n && noise < eager && !dull {
             // A literal first may allow a better copy.
-            let next = find(px, n, w, i + 1, depth, price, cache, heads, links)
+            let at: u64 = if i + 5 > n { 0 } else { heads[hash4(px, i + 1) & mask].to_u64() }
+            let next = find(px, n, w, i + 1, at, depth, price, cache, links)
             if next.score > m.score {
                 m = next
                 have = true
                 copy = false
             }
         }
+        if !flat && !dull {
+            links[i & WINDOW] = heads[slot]
+            heads[slot] = (i + 1).to_u32()
+        }
         if !copy {
-            chain_add(px, i, mut heads, mut links)
-            tokens.push(single(pixel(px, i), mut cache))
+            out[made] = single(pixel(px, i), mut cache)
+            made += 1
             i += 1
-            x += 1
             noise += 1
             continue
         }
-        tokens.push(COPY | (m.length << 32) | m.code)
-        let add = if m.length < 32 { m.length } else { 4u64 }
-        for k in i..i + add { chain_add(px, k, mut heads, mut links) }
+        out[made] = COPY | (m.length << 32) | m.code
+        made += 1
+        if !dull {
+            let add = if m.length < 32 { m.length } else { 4u64 }
+            for k in i + 1..i + add { chain_add(px, k, mut heads, mut links) }
+        }
         // Repeating one pixel leaves the cache as it is.
         if m.code != 2 { remember(px, i, m.length, mut cache) }
-        x += m.length
         i += m.length
         noise = if m.length >= 8 { 0 } else { noise + 1 }
     }
+    made
+}
+
+/// Split a picture quickly: at each pixel the longest copy from the left, from above or from the last
+/// place that began alike is taken without weighing it, if copies that long usually pay at `price`.
+@overflow(wrap)
+priv fn quick_split(px: [u8], n: u64, w: u64, price: [u32], mut cache: [u32], mut out: [u64]) -> u64 {
+    if cache.len() == 0 { quick_into(px, n, w, price, mut cache[0..0], mut out) } else { quick_into(px, n, w, price, mut cache[0..1024], mut out) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quick_into(px: [u8], n: u64, w: u64, price: [u32], mut cache: [u32], mut out: [u64]) -> u64 {
+    let table: Vec<u32> = Vec.filled(slots_for(n), 0u32)
+    let heads = table.view_of_mut()
+    let mask = heads.len() - 1
+    // What some pixels cost on their own tells how long copies have to be.
+    let sum: u64 = 0
+    let seen: u64 = 0
+    let step = n / 512 + 1
+    let last: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        let p = pixel(px, i)
+        if p != last { sum += alone(p, price, cache); seen += 1 }
+        last = p
+        i += step
+    }
+    let each = if seen == 0 { 2048u64 } else { sum / seen + 1 }
+    for k in 0..cache.len() { cache[k] = 0 }
+    // By the bits of the distance.
+    let least = [4u64; 21]
+    for b in 0..21u64 {
+        let l = (copy_price(6, (1 << b) + 120, price) * 2 + each) / each
+        least[b] = if l < 4 { 4 } else if l > 24 { 24 } else { l }
+    }
+    let made: u64 = 0
+    let noise: u64 = 0
+    i = 0
+    while i < n {
+        let p = pixel(px, i)
+        let best: u64 = 0
+        let code: u64 = 0
+        if i + 4 <= n {
+            let v = load(px, i * 4)
+            let most = if n - i < 4095 { n - i } else { 4095u64 }
+            let even = false
+            if i > 0 {
+                let m = (v == load(px, i * 4 - 4)).bitmask()
+                if (m & 0xfff) == 0xfff {
+                    best = 3
+                    code = 2
+                    if m == 0xffff { best = same(px, i, i - 1, most); even = true }
+                }
+            }
+            if i >= w {
+                let m = (v == load(px, (i - w) * 4)).bitmask()
+                if (m & 0xfff) == 0xfff {
+                    let l = if m == 0xffff { same(px, i, i - w, most) } else { 3 }
+                    if l >= best { best = l; code = 1 }
+                }
+            }
+            if best < 32 && !even {
+                let slot = hash4(px, i) & mask
+                let at = heads[slot].to_u64()
+                heads[slot] = (i + 1).to_u32()
+                if at > 0 && (load(px, at * 4 - 4) == v).bitmask() == 0xffff && i - at < MAX_DISTANCE {
+                    let from = at - 1
+                    let l = same(px, i, from, most)
+                    if l > best + 1 && l >= least[63 - (i - from).leading_zeros()] { best = l; code = distance_code(i - from, w) }
+                }
+            }
+        }
+        if best > 0 && best < 16 && i + 5 < n && i >= w {
+            // A literal first may allow a longer copy.
+            let v = load(px, i * 4 + 4)
+            let at = heads[hash4(px, i + 1) & mask].to_u64()
+            let far = if n - i - 1 < 64 { n - i - 1 } else { 64u64 }
+            if (v == load(px, (i + 1 - w) * 4)).bitmask() == 0xffff && same(px, i + 1, i + 1 - w, far) > best + 1 { best = 0 }
+            else if at > 0 && i + 1 - at < MAX_DISTANCE && (v == load(px, at * 4 - 4)).bitmask() == 0xffff && same(px, i + 1, at - 1, far) > best + 3 { best = 0 }
+        }
+        if best == 0 {
+            out[made] = single(p, mut cache)
+            made += 1
+            i += 1
+            noise += 1
+            // Among pixels that never repeat, look at every other one.
+            if noise > 64 && i < n { out[made] = single(pixel(px, i), mut cache); made += 1; i += 1 }
+            continue
+        }
+        noise = 0
+        out[made] = COPY | (best << 32) | code
+        made += 1
+        if code != 2 {
+            remember(px, i, best, mut cache)
+            if i + best + 4 <= n {
+                for k in i + 1..i + (if best < 32 { best } else { 4u64 }) { heads[hash4(px, k) & mask] = (k + 1).to_u32() }
+            }
+        }
+        i += best
+    }
+    made
 }
 
 /// Which group each square tile of `1 << shift` pixels is in, `across` tiles to a row. The groups'
-/// histograms follow one another in `sums`.
-priv struct Plan { group: Vec<u8>, sums: Vec<u32>, groups: u64, shift: u64, across: u64 }
-
-/// Pixels one search for the cheapest split may span.
-const SPAN: u64 = 4096
-/// The longest copy that is weighed against others; anything longer is simply taken.
-const LONG: u64 = 256
-/// How far a light search may go over the budget before the picture counts as dense.
-const EXTRA: u64 = 500000
-/// Places to look at in a whole picture before searching gets lighter.
-const BUDGET: u64 = 3000000
-
-/// Everything a split may choose from, whatever the prices: for each pixel its copies, as
-/// `COPY | shortest << 48 | longest << 32 | code`, then its token as a single pixel. `SKIP` ends a
-/// span, followed by a long copy if it has a length. Only pixels outside long copies are visited,
-/// so this is meant for pictures that are mostly copies. Returns whether the search budget sufficed.
-@overflow(wrap)
-priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool, mut cache: [u32], mut out: Vec<u64>) -> bool {
-    let held = Chains { heads: Vec.filled(slots_for(n), 0u32), links: Vec.filled(if n <= WINDOW { n } else { WINDOW + 1 }, 0u32) }
-    let heads = held.heads.view_of_mut()
-    let links = held.links.view_of_mut()
-    for k in 0..cache.len() { cache[k] = 0 }
-    out.clear()
-    let i: u64 = 0
-    let start: u64 = 0
-    // The furthest pixel any copy reaches so far.
-    let reach: u64 = 0
-    // How far the copies from the row above and from the left still go, the code of the last copy
-    // from further away, and up to where searching for more is pointless.
-    let runs = [0u64; 2]
-    let before: u64 = 0
-    let quiet: u64 = 0
-    let went: u64 = 0
-    let probes: u64 = 0
-    while i < n {
-        let p = pixel(px, i)
-        let most = if n - i < MAX_LENGTH { n - i } else { MAX_LENGTH }
-        let far: u64 = 0
-        let longest: u64 = 0
-        let jump: u64 = 0
-        for side in 0..2u64 {
-            let d = if side == 0 { w } else { 1u64 }
-            // Inside a run only its end is new: the pixel before tried every shorter length.
-            let inside = runs[side] > 1
-            if inside { runs[side] -= 1 }
-            else if i < d || pixel(px, i - d) != p { runs[side] = 0; continue }
-            else { runs[side] = same(px, i, i - d, most) }
-            let l = runs[side]
-            if l >= long { if l > (jump >> 32) { jump = (l << 32) | (side + 1) }; continue }
-            out.push(COPY | ((if inside { l } else { 1u64 }) << 48) | (l << 32) | (side + 1))
-            if l > far { far = l }
-        }
-        // The last copy from further away goes on here, one pixel shorter.
-        if jump == 0 && before > 0 && went > far + 1 && went > 3 {
-            went -= 1
-            out.push(COPY | (went << 48) | (went << 32) | before)
-            far = went
-            longest = before
-        }
-        if jump == 0 && most >= 4 && i >= quiet {
-            let first = pair(px, i)
-            let at = heads[hash4(px, i) & (heads.len() - 1)].to_u64()
-            // Dense pages could take very long, and gain little from looking everywhere.
-            let left = if probes < BUDGET { deepest } else if deepest < 8 { deepest } else { 8u64 }
-            probes += left
-            while left > 0 && at > 0 {
-                left -= 1
-                let from = at - 1
-                // An overwritten link points at or past the place it came from.
-                if from >= i || i - from > MAX_DISTANCE { break }
-                at = links[from & WINDOW].to_u64()
-                if at > from { at = 0 }
-                if pixel(px, from + far) != pixel(px, i + far) || pair(px, from) != first { continue }
-                let l = same(px, i, from, most)
-                if l <= far || l < 3 { continue }
-                let code = distance_code(i - from, w)
-                if l >= long { jump = (l << 32) | code; break }
-                // A shorter copy from further away never beats a nearer, longer one.
-                let k = if code == before { l } else if far < 3 { 3u64 } else { far + 1 }
-                out.push(COPY | (k << 48) | (l << 32) | code)
-                longest = code
-                far = l
-                went = l
-                if l == most { break }
-            }
-            probes -= left
-        }
-        if jump > 0 {
-            out.push(SKIP | jump)
-            let l = jump >> 32
-            for k in i..i + 4 { chain_add(px, k, mut heads, mut links) }
-            if (jump & 0xffffffff) != 2 { remember(px, i, l, mut cache) }
-            i += l
-        } else {
-            before = longest
-            if (!patient || probes >= BUDGET) && far >= 8 && i >= quiet { quiet = i + far * 3 / 4 }
-            chain_add(px, i, mut heads, mut links)
-            out.push(single(p, mut cache))
-            if i + far > reach { reach = i + far }
-            i += 1
-            // Nothing spans this pixel, so what comes later can't change the split before it.
-            if (reach > i || i - start < 64) && i - start < SPAN && i < n { continue }
-            out.push(SKIP)
-            // Copies that would have gone on past the end of the span are looked for again.
-        }
-        start = i
-        reach = i
-        runs = [0u64; 2]
-        before = 0
-        quiet = 0
-    }
-    probes < BUDGET + EXTRA
-}
-
-/// Offer a copy at every length in `lengths`, the first of which `token` has.
-@inline(always)
-@overflow(wrap)
-priv fn offer(base: u64, token: u64, lengths: [u64], mut cost: [u64], mut step: [u64]) {
-    for k in 0..lengths.len() {
-        let c = base + lengths[k]
-        if c < cost[k] { cost[k] = c; step[k] = token + (k << 32) }
-    }
-}
-
-/// The cheapest split `options` allows. `prices` holds one table for every group of `plan`, and each
-/// pixel is priced by the group its tile is in.
-@overflow(wrap)
-priv fn cheapest(options: [u64], w: u64, prices: [u32], plan: Plan, mut tokens: Vec<u64>) {
-    tokens.clear()
-    let count = prices.len() / TABLE
-    let spans: Vec<u64> = Vec.filled(count * 257, 0u64)
-    for g in 0..count {
-        for k in 1..257u64 {
-            let l = prefix(k)
-            spans[g * 257 + k] = prices[g * TABLE + 256 + l.symbol].to_u64() + l.bits * 256
-        }
-    }
-    let tiled = plan.group.len() > 0
-    // cost[j] is the cheapest way to reach pixel j of the span, and step[j] the token that gets there.
-    let never: u64 = 0xffffffffffff
-    // A span has no more pixels than there are options.
-    let room = (if options.len() < SPAN { options.len() } else { SPAN }) + LONG + 1
-    let costs: Vec<u64> = Vec.filled(room, never)
-    let steps: Vec<u64> = Vec.filled(room, 0u64)
-    let cost = costs.view_of_mut()
-    let step = steps.view_of_mut()
-    let path: Vec<u64> = []
-    let j: u64 = 0
-    let x: u64 = 0
-    let y: u64 = 0
-    let g: u64 = if tiled { plan.group[0].to_u64() } else { 0 }
-    // The furthest place in the span that has a cost.
-    let top: u64 = 0
-    cost[0] = 0
-    for e in options {
-        if e < COPY {
-            let price = prices[g * TABLE..(g + 1) * TABLE]
-            let c = cost[j] + (if e >= CACHED { price[280 + ((e >> 32) & 0xffff)] } else {
-                price[(e >> 8) & 255] + price[RED + ((e >> 16) & 255)] + price[BLUE + (e & 255)] + price[ALPHA + ((e >> 24) & 255)]
-            }).to_u64()
-            j += 1
-            if c <= cost[j] { cost[j] = c; step[j] = e }
-            if j > top { top = j }
-            x += 1
-        } else if e < SKIP {
-            let code = e & 0xffffffff
-            let last = (e >> 32) & 0xffff
-            let from = (e >> 48) & 0x3fff
-            let d = prefix(code)
-            let base = cost[j] + prices[g * TABLE + DIST + d.symbol].to_u64() + d.bits * 256
-            let lengths = spans.view_of()[g * 257 + from..g * 257 + last + 1]
-            if j + last > top { top = j + last }
-            offer(base, COPY | (from << 32) | code, lengths, mut cost[j + from..j + last + 1], mut step[j + from..j + last + 1])
-            continue
-        } else {
-            let k = j
-            path.clear()
-            while k > 0 {
-                let t = step[k]
-                path.push(t)
-                k -= if t >= COPY { (t >> 32) & 0xffff } else { 1 }
-            }
-            let q = path.len()
-            while q > 0 { q -= 1; tokens.push(path[q]) }
-            // Copies may have reached past the end.
-            for k in 1..top + 1 { cost[k] = never }
-            top = 0
-            j = 0
-            let l = (e >> 32) & 0xffff
-            if l > 0 { tokens.push(COPY | (l << 32) | (e & 0xffffffff)); x += l }
-        }
-        if tiled {
-            while x >= w { x -= w; y += 1 }
-            let at = (y >> plan.shift) * plan.across + (x >> plan.shift)
-            if at < plan.group.len() { g = plan.group[at].to_u64() }
-        }
-    }
-}
+/// histograms follow one another in `sums`, and `parts` are the stretches of tokens in one tile.
+priv struct Plan { group: Vec<u8>, sums: Vec<u32>, parts: Vec<u64>, groups: u64, shift: u64, across: u64 }

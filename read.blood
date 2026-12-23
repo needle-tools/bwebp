@@ -53,7 +53,7 @@ priv fn read_picture(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
     let out = read_lossy(data[c.at..c.end], w, h)?
     if c.alpha_end > 0 {
         let a = read_alpha(data[c.alpha..c.alpha_end], w, h)?
-        put_alpha(a.px, a.step, a.filter, w, h, mut out.view_of_mut())
+        set_alpha(a.px, a.step, a.filter, w, h, mut out.view_of_mut())
     }
     out
 }
@@ -194,7 +194,7 @@ priv fn read_picture_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tas
     }
     let out = read?
     let a = alpha?
-    put_alpha(a.px, a.step, a.filter, w, h, mut out.view_of_mut())
+    set_alpha(a.px, a.step, a.filter, w, h, mut out.view_of_mut())
     out
 }
 

@@ -1,7 +1,7 @@
 namespace bwebp
 
 priv fn usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bwebp [--quality=0..100] [--effort=0|1|2] [--blend] [--frames=COUNT] [--ms=TIME] WIDTH HEIGHT IN.rgba OUT.webp\n       bwebp decode IN.webp OUT.rgba")
+    std.sys.Stdio.eprintln("usage: bwebp [--quality=0..100] [--effort=0|1|2] [--blend] [--frames=COUNT] [--ms=TIME] [--threads=COUNT] WIDTH HEIGHT IN.rgba OUT.webp\n       bwebp decode IN.webp OUT.rgba")
 }
 
 priv fn number(arg: str, skip: u64) -> u32 fails { std.Malformed, std.Overflow } {
@@ -10,17 +10,24 @@ priv fn number(arg: str, skip: u64) -> u32 fails { std.Malformed, std.Overflow }
     if v > 0xffffff { 0xffffff } else { v.to_u32() }
 }
 
+/// Frame `i` of an animation whose pictures of `size` bytes follow one another in `all`.
+priv fn nth(all: [u8], size: u64, i: u64, w: u64, h: u64, ms: u32, how: Options) -> Vec<u8> {
+    frame(all[(if i == 0 { 0 } else { (i - 1) * size })..i * size], all[i * size..(i + 1) * size], w, h, ms, how)
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow, Broken } {
     let args = std.os.args()
     let how = Options { quality: LOSSLESS, effort: 1, exact: true }
     let frames: u64 = 1
     let ms: u32 = 100
+    let threads: u64 = 1
     while args.len() > 0 && args[0].starts_with("--") {
         let arg = args[0].clone()
         if arg == "--blend" { how.exact = false }
         else if arg.starts_with("--effort=") { how.effort = number(arg, 9)? }
         else if arg.starts_with("--quality=") { let q = number(arg, 10)?; how.quality = if q > 100 { 100 } else { q } }
         else if arg.starts_with("--frames=") { frames = number(arg, 9)?.to_u64() }
+        else if arg.starts_with("--threads=") { threads = number(arg, 10)?.to_u64() }
         else if arg.starts_with("--ms=") { ms = number(arg, 5)? }
         else { usage(); return }
         let _ = try args.remove(0)
@@ -37,7 +44,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
         std.sys.Stdio.eprintln("$us us, $w $h, $n frames")
         return
     }
-    if args.len() < 4 || frames == 0 {
+    if args.len() < 4 || frames == 0 || threads == 0 {
         usage()
         return
     }
@@ -50,21 +57,25 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
     }
     let start = std.perf.now_ns()
     let out: Vec<u8> = []
-    if frames == 1 { out = still(rgba.view_of(), w, h, how) }
+    if frames == 1 { provide { std.tasks.PoolTasks } { out = still_on(rgba.view_of(), w, h, how, threads) } }
     else {
         let size = w * h * 4
         let all = rgba.view_of()
-        let none: Vec<u8> = []
-        let made: Vec<u8> = []
-        let shown: u64 = 0
+        // The frames that change something, each with how long it is shown.
+        let shown: Vec<(u64, u32)> = []
         for i in 0..frames {
-            // Frames that change nothing make the one before last longer.
-            let time = ms
-            let next = i + 1
-            if i > 0 && all[(i - 1) * size..i * size] == all[i * size..next * size] { continue }
-            while next < frames && all[next * size..(next + 1) * size] == all[i * size..(i + 1) * size] { time += ms; next += 1 }
-            made.push_bytes(frame(if i == 0 { none.view_of() } else { all[(i - 1) * size..i * size] }, all[i * size..(i + 1) * size], w, h, time, how).view_of())
-            shown += 1
+            if i > 0 && all[(i - 1) * size..i * size] == all[i * size..(i + 1) * size] { shown[shown.len() - 1].1 += ms }
+            else { shown.push((i, ms)) }
+        }
+        let made: Vec<u8> = []
+        if threads == 1 { for s in shown { made.push_bytes(nth(all, size, s.0, w, h, s.1, how).view_of()) } }
+        else {
+            // Frames don't depend on how others were encoded.
+            let list = shown.view_of()
+            let parts = provide { std.tasks.PoolTasks } {
+                std.tasks.for_n_bounded<Vec<u8>>(list.len(), threads, |k: u64| -> Vec<u8> { nth(all, size, list[k].0, w, h, list[k].1, how) })
+            }
+            for p in parts { made.push_bytes(p.view_of()) }
         }
         out = animation(made.view_of(), w, h, 0)
     }

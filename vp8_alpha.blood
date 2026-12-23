@@ -38,7 +38,7 @@ priv fn running_sum(v: simd<u8, 16>) -> simd<u8, 16> {
 /// value to the next (1 or 4). `filter` tells what was taken from each: 0 nothing, 1 the value to the left,
 /// 2 the one above, 3 a guess from the slope of both.
 @overflow(wrap)
-priv fn put_alpha(data: [u8], step: u64, filter: u32, w: u64, h: u64, mut rgba: [u8]) {
+priv fn set_alpha(data: [u8], step: u64, filter: u32, w: u64, h: u64, mut rgba: [u8]) {
     // The current row and the one above, from byte 16 on.
     let row_: Vec<u8> = Vec.filled(w + 32, 0u8)
     let above_: Vec<u8> = Vec.filled(w + 32, 0u8)

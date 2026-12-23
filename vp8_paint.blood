@@ -30,7 +30,7 @@ priv fn restore_way(c: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
 
 @inline(always)
 @overflow(wrap)
-priv fn halves(v: simd<i16, 8>) -> simd<u8, 16> {
+priv fn paint_halves(v: simd<i16, 8>) -> simd<u8, 16> {
     let a = [0u8; 16]
     std.simd.i16x8.store(v, mut a, 0)
     std.simd.u8x16.load(a, 0)
@@ -42,15 +42,15 @@ priv fn wholes(v: simd<u8, 16>) -> simd<i16, 8> { std.simd.i16x8.load(std.simd.u
 /// Turn two squares of 4 x 4 numbers that lie side by side.
 @inline(always)
 priv fn turn4(c: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
-    let r0 = halves(c[0])
-    let r1 = halves(c[1])
-    let r2 = halves(c[2])
-    let r3 = halves(c[3])
+    let r0 = paint_halves(c[0])
+    let r1 = paint_halves(c[1])
+    let r2 = paint_halves(c[2])
+    let r3 = paint_halves(c[3])
     let a = even2(r0, r1)
     let b = odd2(r0, r1)
     let d = even2(r2, r3)
     let e = odd2(r2, r3)
-    [wholes(even4(a, d)), wholes(even4(b, e)), wholes(odd4(a, d)), wholes(odd4(b, e))]
+    [wholes(evens_of(a, d)), wholes(evens_of(b, e)), wholes(odd4(a, d)), wholes(odd4(b, e))]
 }
 
 /// Turn the levels of two blocks side by side, starting at `at`, into what they add to the prediction.
@@ -190,7 +190,7 @@ priv fn ways_of() -> Ways {
         for i in 0..16u64 {
             let k = m * 16 + i
             // Indices past the end of a table give 0, so each lookup only answers for its own.
-            let from = PICK[i * 16 + m]
+            let from = PAINT_PICK[i * 16 + m]
             if m == 0 { w.mean[k] = 0u8 }
             else if m == 1 { w.top[k] = (6 + (i & 3)).to_u8(); w.left[k] = (4 - (i >> 2)).to_u8(); w.corner[k] = 5u8 }
             else if from < 16u8 { w.three[k] = from } else { w.two[k] = from - 16u8 }
@@ -200,7 +200,7 @@ priv fn ways_of() -> Ways {
 }
 
 /// From the 8 pixels above a block and the one before them, to the places 5 to 15 of its edge.
-const EDGE_TOP: [u8; 16] = [255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8]
+const TOP_EDGE: [u8; 16] = [255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8]
 /// From the block to the left, to the places 0 to 4.
 const EDGE_LEFT: [u8; 16] = [15, 15, 11, 7, 3, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
 const EDGE_SUM: [u8; 16] = [0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
@@ -210,7 +210,7 @@ const EDGE_SUM: [u8; 16] = [0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
 @overflow(wrap)
 priv fn predict_block(up: simd<u8, 16>, left: simd<u8, 16>, w: Ways, mode: u64) -> simd<u8, 16> {
     let at = (mode & 15) * 16
-    let a = std.simd.u8x16.swizzle(up, load(EDGE_TOP, 0)) | std.simd.u8x16.swizzle(left, load(EDGE_LEFT, 0))
+    let a = std.simd.u8x16.swizzle(up, load(TOP_EDGE, 0)) | std.simd.u8x16.swizzle(left, load(EDGE_LEFT, 0))
     let zero = splat(0u8)
     let one = splat(1u8)
     // Averages of three neighbours along the edge, and of two.
@@ -267,8 +267,28 @@ priv fn paint_small(small: [u8; 16], w: Ways, mut px: [u8], at: u64, stride: u64
     }
 }
 
-/// The first halves of `a` and `b`, or the second ones.
+/// The first paint_halves of `a` and `b`, or the second ones.
 @inline(always)
 priv fn zip_half(a: simd<i16, 8>, b: simd<i16, 8>, second: bool) -> simd<i16, 8> {
-    wholes(if second { zip_high8(halves(a), halves(b)) } else { zip_low8(halves(a), halves(b)) })
+    wholes(if second { zip_high8(paint_halves(a), paint_halves(b)) } else { zip_low8(paint_halves(a), paint_halves(b)) })
 }
+
+/// Where each pixel of a small block comes from in the averages of its edge, for every predictor.
+const PAINT_PICK: [u8; 256] = [
+    255, 255, 5, 3, 4, 21, 6, 22, 20, 19, 255, 255, 255, 255, 255, 255,
+    255, 255, 6, 3, 5, 22, 7, 23, 4, 2, 255, 255, 255, 255, 255, 255,
+    255, 255, 7, 3, 6, 23, 8, 24, 5, 18, 255, 255, 255, 255, 255, 255,
+    255, 255, 8, 3, 7, 24, 9, 25, 6, 1, 255, 255, 255, 255, 255, 255,
+    255, 255, 5, 2, 3, 4, 7, 6, 19, 18, 255, 255, 255, 255, 255, 255,
+    255, 255, 6, 2, 4, 5, 8, 7, 3, 1, 255, 255, 255, 255, 255, 255,
+    255, 255, 7, 2, 5, 6, 9, 8, 20, 17, 255, 255, 255, 255, 255, 255,
+    255, 255, 8, 2, 6, 7, 10, 9, 4, 0, 255, 255, 255, 255, 255, 255,
+    255, 255, 5, 1, 2, 3, 8, 23, 18, 17, 255, 255, 255, 255, 255, 255,
+    255, 255, 6, 1, 3, 21, 9, 24, 2, 0, 255, 255, 255, 255, 255, 255,
+    255, 255, 7, 1, 4, 22, 10, 25, 19, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 8, 1, 5, 23, 11, 10, 3, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 5, 0, 1, 2, 9, 7, 17, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 6, 0, 2, 4, 10, 8, 1, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 7, 0, 3, 5, 11, 9, 18, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 8, 0, 4, 6, 12, 11, 2, 16, 255, 255, 255, 255, 255, 255,
+]

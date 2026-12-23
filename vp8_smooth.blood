@@ -55,7 +55,7 @@ priv fn as_signed(v: simd<u8, 16>) -> [i8; 16] {
 
 @inline(always)
 @overflow(wrap)
-priv fn as_pixels(v: simd<i8, 16>) -> simd<u8, 16> {
+priv fn to_pixels(v: simd<i8, 16>) -> simd<u8, 16> {
     let a = std.simd.i8x16.to_array(v)
     let b = [0u8; 16]
     for i in 0..16u64 { b[i] = a[i].to_u8() }
@@ -109,8 +109,8 @@ priv fn smooth(mut e: [simd<u8, 16>; 8], limit: u8, inner: u8, busy: u8, kind: u
     let q = std.simd.i8x16.sat_sub(b0, next)
     if kind == 1 {
         let half = ((next + all8(1i8)) >> all8(1i8)) & calm
-        e[2] = as_pixels(std.simd.i8x16.sat_add(a1, half))
-        e[5] = as_pixels(std.simd.i8x16.sat_sub(b1, half))
+        e[2] = to_pixels(std.simd.i8x16.sat_add(a1, half))
+        e[5] = to_pixels(std.simd.i8x16.sat_sub(b1, half))
     } else if kind == 2 {
         // 9, 18 and 27 parts of 128, rounded.
         let w = std.simd.i16x16.widen_i8(a & calm)
@@ -120,13 +120,13 @@ priv fn smooth(mut e: [simd<u8, 16>; 8], limit: u8, inner: u8, busy: u8, kind: u
         let c1 = c2 + nine
         p = std.simd.i8x16.sat_add(p, part_of(c1))
         q = std.simd.i8x16.sat_sub(q, part_of(c1))
-        e[2] = as_pixels(std.simd.i8x16.sat_add(a1, part_of(c2)))
-        e[5] = as_pixels(std.simd.i8x16.sat_sub(b1, part_of(c2)))
-        e[1] = as_pixels(std.simd.i8x16.sat_add(centred(e[1]), part_of(c3)))
-        e[6] = as_pixels(std.simd.i8x16.sat_sub(centred(e[6]), part_of(c3)))
+        e[2] = to_pixels(std.simd.i8x16.sat_add(a1, part_of(c2)))
+        e[5] = to_pixels(std.simd.i8x16.sat_sub(b1, part_of(c2)))
+        e[1] = to_pixels(std.simd.i8x16.sat_add(centred(e[1]), part_of(c3)))
+        e[6] = to_pixels(std.simd.i8x16.sat_sub(centred(e[6]), part_of(c3)))
     }
-    e[3] = as_pixels(p)
-    e[4] = as_pixels(q)
+    e[3] = to_pixels(p)
+    e[4] = to_pixels(q)
     true
 }
 

@@ -94,3 +94,30 @@ test "decoding gives the pixels back, on any number of threads" {
         assert (provide { std.tasks.PoolTasks } { try decode_wide(half) }).is_err()
     }
 }
+
+@overflow(wrap)
+priv fn scribble(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let seed: u32 = 1
+    for i in 0..w * h {
+        // Waves with noise that comes and goes.
+        seed = seed * 1103515245 + 12345
+        let noise = (seed >> 16) & (if (i / 97) & 64 != 0 { 63u32 } else { 3u32 })
+        for c in 0..3u64 { out[i * 4 + c] = (((i % w * (c + 1) + i / w * 3) & 127).to_u32() + noise).to_u8() }
+        if i % 7919 < 40 { out[i * 4 + 3] = (i & 255).to_u8() }
+    }
+    move out
+}
+
+test "threads don't change a lossy file" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(600u64, 460u64), (90u64, 3000u64)] {
+            let rgba = scribble(w, h)
+            for effort in 0..3u32 {
+                let how = Options { quality: 70, effort, exact: true }
+                let one = still(rgba.view_of(), w, h, how)
+                for n in [2u64, 4u64] { assert still_on(rgba.view_of(), w, h, how, n).view_of() == one.view_of() }
+            }
+        }
+    }
+}

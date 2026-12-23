@@ -3,7 +3,7 @@ namespace bwebp
 priv fn pinned(v: i32, top: i32) -> u64 { (if v < 0 { 0i32 } else if v > top { top } else { v }).to_u64() }
 
 /// How many rows of macroblocks are kept while decoding.
-const KEPT: u64 = 4
+const ROWS_KEPT: u64 = 4
 
 /// From how many bytes on a picture counts as full of levels.
 const DENSE: u64 = 3000
@@ -115,8 +115,8 @@ priv struct Canvas { w: u64, h: u64, down: u64, stride: u64, apart: u64, chroma:
 priv fn canvas_of(w: u64, h: u64, look: Look) -> Canvas {
     let stride = look.across * 16 + 128
     Canvas {
-        w, h, down: (h + 15) >> 4, stride, apart: look.across * 8 + 32, chroma: (KEPT + 1) * 16 * stride + 32, slot: 1, done: 0,
-        px: Vec.filled((KEPT + 1) * 24 * stride, 127u8),
+        w, h, down: (h + 15) >> 4, stride, apart: look.across * 8 + 32, chroma: (ROWS_KEPT + 1) * 16 * stride + 32, slot: 1, done: 0,
+        px: Vec.filled((ROWS_KEPT + 1) * 24 * stride, 127u8),
         // For each macroblock the strength of its filter, plus 64 if its inside is filtered too.
         smooth: Vec.filled(look.across, 0u8), before: Vec.filled(look.across, 0u8),
         spare: Vec.filled(256, 0u8), by: strengths(look.sharp), ways: ways_of() }
@@ -189,11 +189,11 @@ priv fn finish_rows(mut c: Canvas, look: Look, my: u64, mut out: Vec<u8>) {
 priv fn next_slot(mut c: Canvas) {
     let stride = c.stride
     c.slot += 1
-    if c.slot > KEPT {
+    if c.slot > ROWS_KEPT {
         // Back to the start with the last two rows.
         c.slot = 2
-        move_up(mut c.px.view_of_mut(), 0, (KEPT - 1) * 16 * stride, 32 * stride)
-        move_up(mut c.px.view_of_mut(), c.chroma - 32, c.chroma - 32 + (KEPT - 1) * 8 * stride, 16 * stride)
+        move_up(mut c.px.view_of_mut(), 0, (ROWS_KEPT - 1) * 16 * stride, 32 * stride)
+        move_up(mut c.px.view_of_mut(), c.chroma - 32, c.chroma - 32 + (ROWS_KEPT - 1) * 8 * stride, 16 * stride)
     }
 }
 

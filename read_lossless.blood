@@ -11,7 +11,7 @@ priv struct Source { at: u64, held: u64, count: u64, missing: u64 }
 /// Have at least 56 bits ready.
 @inline(always)
 @overflow(wrap)
-priv fn fill(mut s: Source, data: [u8]) {
+priv fn fill_in(mut s: Source, data: [u8]) {
     if s.at + 8 <= data.len() {
         // Bits above `count` are already right, so reading some of them again changes nothing.
         s.held |= std.bytes.load_u64_le(data, s.at) << s.count
@@ -38,7 +38,7 @@ priv fn fill_last(mut s: Source, data: [u8]) {
 @inline(always)
 @overflow(wrap)
 priv fn take(mut s: Source, data: [u8], n: u64) -> u32 {
-    if s.count < n { fill(mut s, data) }
+    if s.count < n { fill_in(mut s, data) }
     let v = s.held & ((1 << n) - 1)
     s.held >>= n
     s.count -= n
@@ -59,7 +59,7 @@ priv fn get_pixel(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, i * 4) }
 priv fn set_pixel(mut b: [u8], i: u64, p: u32) { std.bytes.store_u32_le_slice(mut b, i * 4, p) }
 
 /// Where each length and distance symbol starts, times 256, and how many more bits it takes.
-const STRETCH: [u32; 40] = [
+const ROW_BATCH: [u32; 40] = [
     256, 512, 768, 1024, 1281, 1793, 2306, 3330, 4355, 6403, 8452, 12548, 16645, 24837, 33030, 49414, 65799,
     98567, 131336, 196872, 262409, 393481, 524554, 786698, 1048843, 1573131, 2097420, 3145996, 4194573, 6291725,
     8388878, 12583182, 16777487, 25166095, 33554704, 50331920, 67109137, 100663569, 134218002, 201326866
@@ -117,7 +117,7 @@ priv fn build_code(found: [u32], most: u64, mut sorted: [u32], mut tables: Vec<u
     }
     let count = [0u32; 17]
     for i in 0..all { count[((found[i] >> 16) & 15).to_u64()] += 1 }
-    // Where the symbols of each length go, and whether the codes fill the space exactly.
+    // Where the symbols of each length go, and whether the codes fill_in the space exactly.
     let next = [0u32; 17]
     let left: i32 = 1
     let longest: u64 = 0
@@ -161,7 +161,7 @@ priv fn build_code(found: [u32], most: u64, mut sorted: [u32], mut tables: Vec<u
         for l in wide + 1..=longest {
             for c in 0..count[l] {
                 if code & mask != head {
-                    // As many bits as it takes for the codes to come to fill the table.
+                    // As many bits as it takes for the codes to come to fill_in the table.
                     head = code & mask
                     let more = l - wide
                     let have = (count[l] - c).to_u64()
@@ -245,7 +245,7 @@ priv fn read_code(mut s: Source, data: [u8], size: u64, most: u64, mut d: Desk) 
         n = 0
         while i < size && left > 0 {
             left -= 1
-            fill(mut s, data)
+            fill_in(mut s, data)
             let e = code[s.held & ((1 << wide) - 1)].to_u64()
             let v = e >> 8
             s.held >>= e & 15
@@ -280,7 +280,7 @@ priv fn read_code(mut s: Source, data: [u8], size: u64, most: u64, mut d: Desk) 
 @inline(always)
 @overflow(wrap)
 priv fn stretch(mut s: Source, v: u64) -> u64 {
-    let e = STRETCH[v].to_u64()
+    let e = ROW_BATCH[v].to_u64()
     let more = e & 255
     let out = (e >> 8) + (s.held & ((1 << more) - 1))
     s.held >>= more
@@ -502,7 +502,7 @@ priv fn read_colours(mut from: Source, data: [u8], t: [u32], g: Group, one: [u32
     let mask = g.mask
     let by = (mask + 1).trailing_zeros()
     let order = std.simd.u8x16.from_array([2u8, 0u8, 1u8, 255u8, 5u8, 3u8, 4u8, 255u8, 8u8, 6u8, 7u8, 255u8, 11u8, 9u8, 10u8, 255u8])
-    let alpha = bytes_of(std.simd.u32x4.splat(g.fixed))
+    let alpha = lane_bytes(std.simd.u32x4.splat(g.fixed))
     while i < stop && v == NO_SYMBOL {
         let all = if stop - i < 320 { (stop - i) * 3 } else { 960 }
         let at: u64 = 0
@@ -510,7 +510,7 @@ priv fn read_colours(mut from: Source, data: [u8], t: [u32], g: Group, one: [u32
         while at < all {
             let many: u64 = 1
             while at + 12 <= all {
-                fill(mut s, data)
+                fill_in(mut s, data)
                 for _ in 0..4u64 {
                     let e = one[(turn << by) + (s.held & mask)].to_u64()
                     let next = (e >> 6) & 3
@@ -524,7 +524,7 @@ priv fn read_colours(mut from: Source, data: [u8], t: [u32], g: Group, one: [u32
                 if many == 0 { break }
             }
             while many > 0 && at + 3 <= all {
-                fill(mut s, data)
+                fill_in(mut s, data)
                 let e = one[(turn << by) + (s.held & mask)].to_u64()
                 let next = (e >> 6) & 3
                 if next == 3 { break }
@@ -536,7 +536,7 @@ priv fn read_colours(mut from: Source, data: [u8], t: [u32], g: Group, one: [u32
             }
             if at == all { break }
             // A long code, or the last ones, which don't always need all of an entry.
-            fill(mut s, data)
+            fill_in(mut s, data)
             let next = symbol(mut s, t, g.first[turn], g.wide[turn])
             if next > 255 { v = next; break }
             raw[at] = next.to_u8()
@@ -569,7 +569,7 @@ priv fn read_whole(mut from: Source, data: [u8], one: [u32], fixed: u32, mut out
     let odd: u32 = 0
     let mask = one.len() - 1
     while k < stop && odd == 0 {
-        fill(mut s, data)
+        fill_in(mut s, data)
         for _ in 0..4u64 {
             if k >= stop { break }
             let e = one[s.held & mask]
@@ -606,7 +606,7 @@ priv fn read_fixed(mut from: Source, data: [u8], one: [u32], fixed: u32, mut out
     let mask = one.len() - 1
     let low = cache.len() - 1
     while k < stop && odd == 0 {
-        fill(mut s, data)
+        fill_in(mut s, data)
         for _ in 0..4u64 {
             if k >= stop { break }
             let e = one[s.held & mask]
@@ -635,7 +635,7 @@ priv fn read_pairs(mut from: Source, data: [u8], one: [u32], fixed: u32, mut out
     let odd: u32 = 0
     let mask = one.len() - 1
     while k + 1 < stop && odd == 0 {
-        fill(mut s, data)
+        fill_in(mut s, data)
         for _ in 0..4u64 {
             if k + 1 >= stop { break }
             let e = one[s.held & mask]
@@ -649,7 +649,7 @@ priv fn read_pairs(mut from: Source, data: [u8], one: [u32], fixed: u32, mut out
         }
     }
     if k + 1 == stop && odd == 0 {
-        fill(mut s, data)
+        fill_in(mut s, data)
         let e = one[s.held & mask]
         if e & OTHER != 0 { odd = e } else {
             let l = (e >> 24).to_u64()
@@ -675,7 +675,7 @@ priv fn read_halves(mut s: Source, data: [u8], t: [u32], g: Group, one: [u32], t
         // Only green did fit.
         s.held >>= (e & 63).to_u64()
         s.count -= (e & 63).to_u64()
-        fill(mut s, data)
+        fill_in(mut s, data)
         e = (e >> 8) << 16 | (symbol(mut s, t, g.first[1], g.wide[1]) << 24).to_u32()
     } else if e & OTHER != 0 {
         // Usually there are two of them, and otherwise the next pixel goes over the second.
@@ -694,7 +694,7 @@ priv fn read_halves(mut s: Source, data: [u8], t: [u32], g: Group, one: [u32], t
     s.count -= (f & 63).to_u64()
     let p = (e >> 8) | ((f >> 8) & 255) | ((f << 8) & 0xff000000)
     if f & OTHER != 0 {
-        fill(mut s, data)
+        fill_in(mut s, data)
         let b = symbol(mut s, t, g.first[2], g.wide[2])
         p = (e >> 8) | b.to_u32() | (symbol(mut s, t, g.first[3], g.wide[3]) << 24).to_u32()
     }
@@ -843,7 +843,7 @@ priv fn read_part(mut r: PixelReader, data: [u8], d: Desk, mut out: [u8], to: u6
         } else if g.kind == HALVES {
             // Written out twice, the processor guesses better what comes next.
             while i < stop {
-                fill(mut s, data)
+                fill_in(mut s, data)
                 if read_halves(mut s, data, t, g, one, two, mask, mut out, mut i, stop, mut cache, shift, cached, mut e) { break }
                 if i < stop && read_halves(mut s, data, t, g, one, two, mask, mut out, mut i, stop, mut cache, shift, cached, mut e) { break }
             }
@@ -858,7 +858,7 @@ priv fn read_part(mut r: PixelReader, data: [u8], d: Desk, mut out: [u8], to: u6
             i = at
         }
         if i >= stop { continue }
-        fill(mut s, data)
+        fill_in(mut s, data)
         if v == NO_SYMBOL {
             if e & LONGER != 0 { v = symbol(mut s, t, g.first[0], g.wide[0]) } else {
                 v = (e >> 8).to_u64()
@@ -868,7 +868,7 @@ priv fn read_part(mut r: PixelReader, data: [u8], d: Desk, mut out: [u8], to: u6
         }
         if v < 256 {
             let red = symbol(mut s, t, g.first[1], g.wide[1])
-            fill(mut s, data)
+            fill_in(mut s, data)
             let b = symbol(mut s, t, g.first[2], g.wide[2])
             let a = symbol(mut s, t, g.first[3], g.wide[3])
             let p = ((a << 24) | (red << 16) | (v << 8) | b).to_u32()
@@ -887,7 +887,7 @@ priv fn read_part(mut r: PixelReader, data: [u8], d: Desk, mut out: [u8], to: u6
             continue
         }
         let length = stretch(mut s, v - 256)
-        fill(mut s, data)
+        fill_in(mut s, data)
         let code = stretch(mut s, symbol(mut s, t, g.first[4], g.wide[4]))
         let near = NEAR[if code <= 120 { code - 1 } else { 0 }].to_u64()
         let above = (near >> 4) * w + 8
@@ -964,7 +964,7 @@ priv fn unguess(mode: u32, mut out: [u8], i: u64, end: u64, w: u64, mut flat: bo
     if mode == 1 {
         let none = std.simd.u8x16.splat(0u8)
         let last = std.simd.u8x16.from_array([12u8, 13u8, 14u8, 15u8, 12u8, 13u8, 14u8, 15u8, 12u8, 13u8, 14u8, 15u8, 12u8, 13u8, 14u8, 15u8])
-        let before = bytes_of(std.simd.u32x4.splat(l))
+        let before = lane_bytes(std.simd.u32x4.splat(l))
         while k + 4 <= end {
             let p = std.simd.u8x16.load(out, k * 4)
             p = p + std.simd.u8x16.alignr(none, p, 12)
@@ -1052,7 +1052,7 @@ priv fn unguess(mode: u32, mut out: [u8], i: u64, end: u64, w: u64, mut flat: bo
 
 /// The bytes of four pixels as they are.
 @inline(always)
-priv fn bytes_of(v: simd<u32, 4>) -> simd<u8, 16> {
+priv fn lane_bytes(v: simd<u32, 4>) -> simd<u8, 16> {
     let a = [0u8; 16]
     std.simd.u32x4.store(v, mut a, 0)
     std.simd.u8x16.load(a, 0)
@@ -1064,7 +1064,7 @@ priv fn pixels_of(v: simd<u8, 16>) -> simd<u32, 4> {
     std.simd.u32x4.load(a, 0)
 }
 @inline(always)
-priv fn halves_of(v: simd<u8, 16>) -> simd<i16, 8> {
+priv fn lane_halves(v: simd<u8, 16>) -> simd<i16, 8> {
     let a = [0u8; 16]
     std.simd.u8x16.store(v, mut a, 0)
     std.simd.i16x8.load(a, 0)
@@ -1083,7 +1083,7 @@ priv fn unmix(m: u32, mut out: [u8], i: u64, end: u64) {
     let blue_of = (((m >> 8) & 255) ^ 128).to_i32() - 128
     let blue_too = (((m >> 16) & 255) ^ 128).to_i32() - 128
     let k = i
-    let by_green = halves_of(bytes_of(std.simd.u32x4.splat(((red_of & 0xffff) << 16 | (blue_of & 0xffff)).to_u32())))
+    let by_green = lane_halves(lane_bytes(std.simd.u32x4.splat(((red_of & 0xffff) << 16 | (blue_of & 0xffff)).to_u32())))
     let by_red = std.simd.i16x8.splat(blue_too.to_i16())
     let green = std.simd.u8x16.from_array([255u8, 1u8, 255u8, 1u8, 255u8, 5u8, 255u8, 5u8, 255u8, 9u8, 255u8, 9u8, 255u8, 13u8, 255u8, 13u8])
     let red = std.simd.u8x16.from_array([255u8, 2u8, 255u8, 255u8, 255u8, 6u8, 255u8, 255u8, 255u8, 10u8, 255u8, 255u8, 255u8, 14u8, 255u8, 255u8])
@@ -1092,9 +1092,9 @@ priv fn unmix(m: u32, mut out: [u8], i: u64, end: u64) {
     let low = std.simd.i16x8.splat(255i16)
     while k + 4 <= end {
         let p = std.simd.u8x16.load(out, k * 4)
-        let g = halves_of(std.simd.u8x16.swizzle(p, green)) >> eight
+        let g = lane_halves(std.simd.u8x16.swizzle(p, green)) >> eight
         let q = p + bytes_of_halves(((g * by_green) >> five) & low)
-        let r = halves_of(std.simd.u8x16.swizzle(q, red)) >> eight
+        let r = lane_halves(std.simd.u8x16.swizzle(q, red)) >> eight
         std.simd.u8x16.store(q + bytes_of_halves(((r * by_red) >> five) & low), mut out, k * 4)
         k += 4
     }
@@ -1306,7 +1306,7 @@ priv fn apart_of(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u32, 4> {
 @inline(always)
 @overflow(wrap)
 priv fn four_of(out: [u8], at: u64, back: u64) -> simd<u8, 16> {
-    bytes_of(std.simd.u32x4.from_array([get_pixel(out, at), get_pixel(out, at + back), get_pixel(out, at + 2 * back), get_pixel(out, at + 3 * back)]))
+    lane_bytes(std.simd.u32x4.from_array([get_pixel(out, at), get_pixel(out, at + back), get_pixel(out, at + 2 * back), get_pixel(out, at + 3 * back)]))
 }
 
 /// The guesses for four pixels from those to the left, above, above left and above right.
@@ -1319,7 +1319,7 @@ priv fn guess_of(mode: u32, left: simd<u8, 16>, above: simd<u8, 16>, corner: sim
     if mode == 10 { return half_way(half_way(left, corner), half_way(above, next)) }
     if mode == 11 {
         let near = apart_of(above, corner) < apart_of(left, corner)
-        return bytes_of(std.simd.u32x4.select(near, pixels_of(left), pixels_of(above)))
+        return lane_bytes(std.simd.u32x4.select(near, pixels_of(left), pixels_of(above)))
     }
     if mode == 12 { return std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(left, std.simd.u8x16.sat_sub(above, corner)), std.simd.u8x16.sat_sub(corner, above)) }
     // Halves are rounded towards zero.

@@ -1,15 +1,7 @@
 namespace bwebp
 
-/// A macroblock with the pixels around it, 32 bytes to a row: luma at `LUMA`, U and V side by side
-/// below. The row above and the column to the left of each hold their neighbours.
-const SPAN8: u64 = 32
-const LUMA: u64 = 33
-const CHROMA_U: u64 = 577
-const CHROMA_V: u64 = 593
-const BLOCK: u64 = 864
-
-/// Order in which coefficients are sent.
-const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+// Every 4x4 block is kept column by column in one vector, so that its last four bytes are what the
+// block to the right sees. Coefficients are kept row by row.
 
 /// The predictors of whole blocks.
 const BY_DC: u32 = 0
@@ -17,367 +9,464 @@ const BY_SLOPE: u32 = 1
 const BY_TOP: u32 = 2
 const BY_LEFT: u32 = 3
 
-@inline(always)
-@overflow(wrap)
-priv fn clip(v: i32) -> u8 { (if v < 0 { 0i32 } else if v > 255 { 255i32 } else { v }).to_u8() }
+/// 16 lanes of 16 bits in two halves.
+@derive(Copy)
+priv struct Pair { a: simd<i16, 8>, b: simd<i16, 8> }
 
-/// Predict a square of `size` pixels at `at` from its neighbours in `from`. `above` and `beside` say
-/// whether there are any; those outside the picture have fixed values.
-@overflow(wrap)
-priv fn predict_square(mode: u32, from: [u8], at: u64, size: u64, above: bool, beside: bool, mut to: [u8]) {
-    if mode == BY_DC {
-        let sum: u32 = 0
-        if above { for i in 0..size { sum += from[at - SPAN8 + i].to_u32() } }
-        if beside { for i in 0..size { sum += from[at - 1 + i * SPAN8].to_u32() } }
-        let n = size.to_u32()
-        let v = if above && beside { (sum + n) / (2 * n) } else if above || beside { (sum + n / 2) / n } else { 128u32 }
-        for y in 0..size { for x in 0..size { to[at + y * SPAN8 + x] = v.to_u8() } }
-    } else if mode == BY_TOP {
-        for y in 0..size { for x in 0..size { to[at + y * SPAN8 + x] = from[at - SPAN8 + x] } }
-    } else if mode == BY_LEFT {
-        for y in 0..size { let v = from[at + y * SPAN8 - 1]; for x in 0..size { to[at + y * SPAN8 + x] = v } }
-    } else {
-        let corner = from[at - SPAN8 - 1].to_i32()
-        for y in 0..size {
-            let d = from[at + y * SPAN8 - 1].to_i32() - corner
-            for x in 0..size { to[at + y * SPAN8 + x] = clip(from[at - SPAN8 + x].to_i32() + d) }
-        }
+/// Two 4x4 blocks side by side: four rows (or columns) of each.
+@derive(Copy)
+priv struct Rows { a: simd<i16, 8>, b: simd<i16, 8>, c: simd<i16, 8>, d: simd<i16, 8> }
+
+@inline(always)
+priv fn fill(v: i16) -> simd<i16, 8> { std.simd.i16x8.splat(v) }
+
+/// The first halves of `x` and `y`, one lane from each in turn, and below the second halves.
+@inline(always)
+priv fn mesh_low(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])
+}
+
+@inline(always)
+priv fn mesh_high(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]])
+}
+
+/// Every other lane of `x` and then of `y`.
+@inline(always)
+priv fn even_lanes(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]])
+}
+
+@inline(always)
+priv fn odd_lanes(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7]])
+}
+
+/// The first halves of `x` and `y`, and below the second halves.
+@inline(always)
+priv fn first_halves(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+priv fn second_halves(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+@inline(always)
+priv fn as_words(v: simd<i16, 8>) -> simd<u32, 4> {
+    let b = [0u8; 16]
+    std.simd.i16x8.store(v, mut b, 0)
+    std.simd.u32x4.load(b, 0)
+}
+
+@inline(always)
+priv fn as_lanes(v: simd<u32, 4>) -> simd<i16, 8> {
+    let b = [0u8; 16]
+    std.simd.u32x4.store(v, mut b, 0)
+    std.simd.i16x8.load(b, 0)
+}
+
+/// Coefficients in the order they are sent, and back.
+@inline(always)
+priv fn in_order(x: simd<i16, 16>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(x)
+    std.simd.i16x16.from_array([a[0], a[1], a[4], a[8], a[5], a[2], a[3], a[6], a[9], a[12], a[13], a[10], a[7], a[11], a[14], a[15]])
+}
+
+@inline(always)
+priv fn in_place(x: simd<i16, 16>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(x)
+    std.simd.i16x16.from_array([a[0], a[1], a[5], a[6], a[2], a[4], a[7], a[12], a[3], a[8], a[11], a[13], a[9], a[10], a[14], a[15]])
+}
+
+/// The same for the second transform, whose rows `spread` leaves in an order of its own.
+@inline(always)
+priv fn means_in_order(x: simd<i16, 16>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(x)
+    std.simd.i16x16.from_array([a[0], a[2], a[8], a[12], a[10], a[3], a[1], a[11], a[14], a[4], a[6], a[15], a[9], a[13], a[7], a[5]])
+}
+
+@inline(always)
+priv fn means_in_place(x: simd<i16, 16>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(x)
+    std.simd.i16x16.from_array([a[0], a[6], a[1], a[5], a[9], a[15], a[10], a[14], a[2], a[12], a[4], a[7], a[3], a[13], a[8], a[11]])
+}
+
+@inline(always)
+priv fn halves(v: simd<i16, 16>) -> Pair {
+    let a = std.simd.i16x16.to_array(v)
+    Pair {
+        a: std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        b: std.simd.i16x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
     }
 }
 
-/// For each pixel of a 4x4 block, where the ten predictors find it: among the averages of three
-/// neighbours along the edge (0 to 15) or of two (16 to 31). The edge runs from the lower left to the
-/// upper right. The first two predictors, average and slope, are worked out separately. The others are
-/// top, left, down-right, vertical-right, down-left, vertical-left, horizontal-down, horizontal-up.
-const PICK: [u8; 256] = [
-    255, 255, 5, 3, 4, 21, 6, 22, 20, 19, 255, 255, 255, 255, 255, 255,
-    255, 255, 6, 3, 5, 22, 7, 23, 4, 2, 255, 255, 255, 255, 255, 255,
-    255, 255, 7, 3, 6, 23, 8, 24, 5, 18, 255, 255, 255, 255, 255, 255,
-    255, 255, 8, 3, 7, 24, 9, 25, 6, 1, 255, 255, 255, 255, 255, 255,
-    255, 255, 5, 2, 3, 4, 7, 6, 19, 18, 255, 255, 255, 255, 255, 255,
-    255, 255, 6, 2, 4, 5, 8, 7, 3, 1, 255, 255, 255, 255, 255, 255,
-    255, 255, 7, 2, 5, 6, 9, 8, 20, 17, 255, 255, 255, 255, 255, 255,
-    255, 255, 8, 2, 6, 7, 10, 9, 4, 0, 255, 255, 255, 255, 255, 255,
-    255, 255, 5, 1, 2, 3, 8, 23, 18, 17, 255, 255, 255, 255, 255, 255,
-    255, 255, 6, 1, 3, 21, 9, 24, 2, 0, 255, 255, 255, 255, 255, 255,
-    255, 255, 7, 1, 4, 22, 10, 25, 19, 16, 255, 255, 255, 255, 255, 255,
-    255, 255, 8, 1, 5, 23, 11, 10, 3, 16, 255, 255, 255, 255, 255, 255,
-    255, 255, 5, 0, 1, 2, 9, 7, 17, 16, 255, 255, 255, 255, 255, 255,
-    255, 255, 6, 0, 2, 4, 10, 8, 1, 16, 255, 255, 255, 255, 255, 255,
-    255, 255, 7, 0, 3, 5, 11, 9, 18, 16, 255, 255, 255, 255, 255, 255,
-    255, 255, 8, 0, 4, 6, 12, 11, 2, 16, 255, 255, 255, 255, 255, 255,
-]
-
 @inline(always)
-@overflow(wrap)
-priv fn pick(three: simd<u8, 16>, two: simd<u8, 16>, table: [u8; 256], at: u64) -> simd<u8, 16> {
-    // Indices past the end of a table give 0, so each lookup only answers for its own.
-    let i = load(table, at)
-    std.simd.u8x16.swizzle(three, i) | std.simd.u8x16.swizzle(two, i ^ splat(16u8))
+priv fn whole_of(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 16> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
-/// The averages of three neighbours and of two along the edge of the 4x4 block at `at`.
+/// Lanes as bytes, where they are from 0 to 255 or else the closest of those.
+@inline(always)
+priv fn as_pixels(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<u8, 16> {
+    let low = fill(0i16)
+    let high = fill(255i16)
+    let a = std.simd.i16x8.to_array(std.simd.i16x8.min(std.simd.i16x8.max(x, low), high))
+    let b = std.simd.i16x8.to_array(std.simd.i16x8.min(std.simd.i16x8.max(y, low), high))
+    std.simd.u8x16.from_array([a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        b[0].to_u8(), b[1].to_u8(), b[2].to_u8(), b[3].to_u8(), b[4].to_u8(), b[5].to_u8(), b[6].to_u8(), b[7].to_u8()])
+}
+
+@inline(always)
+priv fn shorts(v: simd<i32, 8>) -> simd<i16, 8> {
+    let a = std.simd.i32x8.to_array(v)
+    let b = [0i16; 8]
+    for i in 0..8u64 { b[i] = a[i].to_i16() }
+    std.simd.i16x8.from_array(b)
+}
+
+/// The upper halves of the products with `k`.
 @inline(always)
 @overflow(wrap)
-priv fn averages(px: [u8], at: u64) -> (simd<u8, 16>, simd<u8, 16>) {
-    let up = at - SPAN8
-    let edge = [0u8; 16]
-    edge[0] = px[at + 95]
-    edge[1] = px[at + 95]
-    edge[2] = px[at + 63]
-    edge[3] = px[at + 31]
-    edge[4] = px[at - 1]
-    for i in 0..9u64 { edge[5 + i] = px[up - 1 + i] }
-    edge[14] = edge[13]
-    edge[15] = edge[13]
-    let a = std.simd.u8x16.load(edge, 0)
+priv fn times(v: simd<i16, 8>, k: simd<i16, 8>) -> simd<i16, 8> { shorts((std.simd.i32x8.widen_i16(v) * std.simd.i32x8.widen_i16(k)) >> std.simd.i32x8.splat(16)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn size_of_each(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(v, fill(0i16) - v) }
+
+/// The difference of two blocks.
+@inline(always)
+@overflow(wrap)
+priv fn apart(a: simd<u8, 16>, b: simd<u8, 16>) -> Pair { halves(std.simd.i16x16.widen_u8(a) - std.simd.i16x16.widen_u8(b)) }
+
+/// One of four equal steps of a Hadamard transform over 16 lanes.
+@inline(always)
+@overflow(wrap)
+priv fn spread_once(v: Pair) -> Pair {
+    let s = v.a + v.b
+    let d = v.a - v.b
+    Pair { a: mesh_low(s, d), b: mesh_high(s, d) }
+}
+
+/// The Hadamard transform of 16 lanes. Undoes itself but for a factor of 16.
+@inline(always)
+priv fn spread(v: Pair) -> Pair { spread_once(spread_once(spread_once(spread_once(v)))) }
+
+/// How rough a difference is: half the sum of what a Hadamard transform makes of it, still to be added
+/// up over the lanes. It's a closer guess at what the difference will cost than the pixels themselves.
+@inline(always)
+@overflow(wrap)
+priv fn rough_lanes(v: Pair) -> simd<i16, 8> {
+    let t = spread_once(spread_once(spread_once(v)))
+    // |a + b| + |a - b| is twice the larger of |a| and |b|.
+    std.simd.i16x8.max(size_of_each(t.a), size_of_each(t.b))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sizes_added(v: Pair) -> u32 { std.simd.i16x8.reduce_add(size_of_each(v.a) + size_of_each(v.b)).to_i32().to_u32() }
+
+/// Sums of neighbouring lanes, those of `a` first.
+@inline(always)
+@overflow(wrap)
+priv fn fold(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { even_lanes(a, b) + odd_lanes(a, b) }
+
+/// Turn two blocks. The first step is done with shifts, as the compiler would merge two steps of
+/// moving lanes into one that takes three times as long.
+@inline(always)
+@overflow(wrap)
+priv fn turn(r: Rows) -> Rows {
+    let half = std.simd.u32x4.splat(16u32)
+    let low = std.simd.u32x4.splat(0xffffu32)
+    let p = as_words(r.a)
+    let q = as_words(r.b)
+    let s = as_words(r.c)
+    let t = as_words(r.d)
+    let a = std.simd.u32x4.to_array((p & low) | (q << half))
+    let b = std.simd.u32x4.to_array((p >> half) | (q & ~low))
+    let c = std.simd.u32x4.to_array((s & low) | (t << half))
+    let d = std.simd.u32x4.to_array((s >> half) | (t & ~low))
+    Rows {
+        a: as_lanes(std.simd.u32x4.from_array([a[0], c[0], a[2], c[2]]))
+        b: as_lanes(std.simd.u32x4.from_array([b[0], d[0], b[2], d[2]]))
+        c: as_lanes(std.simd.u32x4.from_array([a[1], c[1], a[3], c[3]]))
+        d: as_lanes(std.simd.u32x4.from_array([b[1], d[1], b[3], d[3]]))
+    }
+}
+
+/// `x` and `y` times a constant each, plus `more`, shifted down.
+@inline(always)
+@overflow(wrap)
+priv fn mixed(x: simd<i16, 8>, p: i16, y: simd<i16, 8>, q: i16, more: i32, by: i32) -> simd<i16, 8> {
+    shorts((std.simd.i32x8.widen_i16(x) * std.simd.i32x8.widen_i16(fill(p)) + std.simd.i32x8.widen_i16(y) * std.simd.i32x8.widen_i16(fill(q)) + std.simd.i32x8.splat(more)) >> std.simd.i32x8.splat(by))
+}
+
+/// The transforms of two blocks' differences, twice the size of orthonormal ones, in sending order.
+@derive(Copy)
+priv struct Both { a: simd<i16, 16>, b: simd<i16, 16> }
+
+@inline(always)
+@overflow(wrap)
+priv fn transform(p: Pair, q: Pair) -> Both {
+    let r = Rows { a: first_halves(p.a, q.a), b: second_halves(p.a, q.a), c: first_halves(p.b, q.b), d: second_halves(p.b, q.b) }
+    let a0 = r.a + r.d
+    let a1 = r.b + r.c
+    let a2 = r.b - r.c
+    let a3 = r.a - r.d
+    let three = fill(3i16)
+    let t = turn(Rows { a: (a0 + a1) << three, b: mixed(a2, 2217i16, a3, 5352i16, 1812, 9), c: (a0 - a1) << three, d: mixed(a3, 2217i16, a2, -5352i16, 937, 9) })
+    let b0 = t.a + t.d
+    let b1 = t.b + t.c
+    let b2 = t.b - t.c
+    let b3 = t.a - t.d
+    let four = fill(4i16)
+    let half = fill(7i16)
+    let one = std.simd.i16x8.select(b3 == fill(0i16), fill(0i16), fill(1i16))
+    let x = (b0 + b1 + half) >> four
+    let y = mixed(b2, 2217i16, b3, 5352i16, 12000, 16) + one
+    let z = (b0 - b1 + half) >> four
+    let w = mixed(b3, 2217i16, b2, -5352i16, 51000, 16)
+    Both { a: in_order(whole_of(first_halves(x, y), first_halves(z, w))), b: in_order(whole_of(second_halves(x, y), second_halves(z, w))) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn by_cos(v: simd<i16, 8>) -> simd<i16, 8> { times(v, fill(20091i16)) + v }
+@inline(always)
+@overflow(wrap)
+priv fn by_sin(v: simd<i16, 8>) -> simd<i16, 8> { times(v, fill(-30068i16)) + v }
+
+@inline(always)
+@overflow(wrap)
+priv fn untransform_once(c: Rows) -> Rows {
+    let a = c.a + c.c
+    let b = c.a - c.c
+    let e = by_sin(c.b) - by_cos(c.d)
+    let d = by_cos(c.b) + by_sin(c.d)
+    turn(Rows { a: a + d, b: b + e, c: b - e, d: a - d })
+}
+
+/// Two blocks of pixels.
+@derive(Copy)
+priv struct Blocks { a: simd<u8, 16>, b: simd<u8, 16> }
+
+/// What a decoder makes of the coefficients of two blocks, in sending order, and their predictions.
+@inline(always)
+@overflow(wrap)
+priv fn restore(c: Both, p: simd<u8, 16>, q: simd<u8, 16>) -> Blocks {
+    let a = halves(in_place(c.a))
+    let b = halves(in_place(c.b))
+    let t = untransform_once(Rows { a: first_halves(a.a, b.a), b: second_halves(a.a, b.a), c: first_halves(a.b, b.b), d: second_halves(a.b, b.b) })
+    let x = t.a + fill(4i16)
+    let s = x + t.c
+    let r = x - t.c
+    let e = by_sin(t.b) - by_cos(t.d)
+    let d = by_cos(t.b) + by_sin(t.d)
+    let by = fill(3i16)
+    let o = Rows { a: (s + d) >> by, b: (r + e) >> by, c: (r - e) >> by, d: (s - d) >> by }
+    let u = halves(std.simd.i16x16.widen_u8(p))
+    let v = halves(std.simd.i16x16.widen_u8(q))
+    Blocks {
+        a: as_pixels(u.a + first_halves(o.a, o.b), u.b + first_halves(o.c, o.d))
+        b: as_pixels(v.a + second_halves(o.a, o.b), v.b + second_halves(o.c, o.d))
+    }
+}
+
+/// How to quantize one kind of block, a lane for each coefficient in sending order: the step, 65536
+/// divided by it, and what is added before rounding down.
+@derive(Copy)
+priv struct Steps { step: simd<i16, 16>, by: simd<i16, 16>, up: simd<i16, 16>, ac: i32 }
+
+/// Steps for the first coefficient of a block and for the others. `dc_up` and `ac_up` are in 1/256 of
+/// a step.
+@overflow(wrap)
+priv fn steps_of(dc: i32, ac: i32, dc_up: i32, ac_up: i32) -> Steps {
+    let step = [ac.to_i16(); 16]
+    let by = [((65536 + ac / 2) / ac).to_i16(); 16]
+    let up = [((ac * ac_up + 128) >> 8).to_i16(); 16]
+    step[0] = dc.to_i16()
+    by[0] = ((65536 + dc / 2) / dc).to_i16()
+    up[0] = ((dc * dc_up + 128) >> 8).to_i16()
+    Steps { step: std.simd.i16x16.from_array(step), by: std.simd.i16x16.from_array(by), up: std.simd.i16x16.from_array(up), ac }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sizes(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(v, std.simd.i16x16.splat(0i16) - v) }
+
+@inline(always)
+@overflow(wrap)
+priv fn times16(v: simd<i16, 16>, k: simd<i16, 16>) -> simd<i16, 16> {
+    let a = halves(v)
+    let b = halves(k)
+    whole_of(times(a.a, b.a), times(a.b, b.b))
+}
+
+/// `size` with the signs of `v`.
+@inline(always)
+@overflow(wrap)
+priv fn signed_like(size: simd<i16, 16>, v: simd<i16, 16>) -> simd<i16, 16> {
+    let s = v >> std.simd.i16x16.splat(15i16)
+    (size ^ s) - s
+}
+
+/// The levels that coefficients get.
+@inline(always)
+@overflow(wrap)
+priv fn levels_of(c: simd<i16, 16>, s: Steps) -> simd<i16, 16> {
+    signed_like(std.simd.i16x16.min(times16(sizes(c) + s.up, s.by), std.simd.i16x16.splat(2047i16)), c)
+}
+
+/// How many levels have to be sent.
+@inline(always)
+@overflow(wrap)
+priv fn end_of(levels: simd<i16, 16>) -> u64 { (32 - std.simd.boolx16.bitmask(levels != std.simd.i16x16.splat(0i16)).leading_zeros()).to_u64() }
+
+@inline(always)
+@overflow(wrap)
+priv fn squared(v: simd<i16, 16>) -> u32 { std.simd.i32x8.reduce_add(std.simd.i16x16.madd(v, v)).to_u32() }
+
+/// Where the predictors of a 4x4 block find each pixel, column by column: among the averages of three
+/// neighbours along the edge (0 to 15) or of two (16 to 31). The edge runs from the lower left to the
+/// upper right. The predictors are top, left, down-right, vertical-right, down-left, vertical-left,
+/// horizontal-down and horizontal-up.
+const PICK: [u8; 128] = [
+    5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8,
+    3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0,
+    4, 3, 2, 1, 5, 4, 3, 2, 6, 5, 4, 3, 7, 6, 5, 4,
+    21, 4, 3, 2, 22, 5, 21, 4, 23, 6, 22, 5, 24, 7, 23, 6,
+    6, 7, 8, 9, 7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12,
+    22, 6, 23, 7, 23, 7, 24, 8, 24, 8, 25, 9, 25, 9, 10, 11,
+    20, 19, 18, 17, 4, 3, 2, 1, 5, 20, 19, 18, 6, 4, 3, 2,
+    19, 18, 17, 16, 2, 1, 0, 16, 18, 17, 16, 16, 1, 0, 16, 16,
+]
+
+const COLUMNS: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+const DOWN: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+/// The edge of a 4x4 block out of the four pixels to the left, from the top, the corner, three bytes
+/// of nothing and eight pixels above.
+const EDGE: [u8; 16] = [3, 3, 2, 1, 0, 4, 8, 9, 10, 11, 12, 13, 14, 15, 15, 15]
+const EDGE_TOP: [u8; 16] = [8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11]
+const EDGE_MEAN: [u8; 16] = [1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0]
+
+@inline(always)
+priv fn tabled(v: simd<u8, 16>, t: [u8; 16]) -> simd<u8, 16> { std.simd.u8x16.swizzle(v, load(t, 0)) }
+
+/// `a + b - c` for each byte, or the closest there is.
+@inline(always)
+priv fn sloped(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(a, std.simd.u8x16.sat_sub(b, c)), std.simd.u8x16.sat_sub(c, b)) }
+
+/// The two averages of the edge that the predictors pick from, and the first two predictions.
+@derive(Copy)
+priv struct Edge { three: simd<u8, 16>, two: simd<u8, 16>, mean: simd<u8, 16>, slope: simd<u8, 16> }
+
+@inline(always)
+@overflow(wrap)
+priv fn edge_of(left: u32, corner: u32, above: u32, next: u32) -> Edge {
+    let words = std.simd.u32x4.from_array([left, corner, above, next])
+    let bytes = [0u8; 16]
+    std.simd.u32x4.store(words, mut bytes, 0)
+    let v = std.simd.u8x16.load(bytes, 0)
+    let a = tabled(v, EDGE)
     let zero = splat(0u8)
     let b = std.simd.u8x16.alignr(a, zero, 1)
     let c = std.simd.u8x16.alignr(a, zero, 2)
     let one = splat(1u8)
-    let two = (a | b) - (((a ^ b) >> one) & splat(127u8))
-    let far = (a & c) + (((a ^ c) >> one) & splat(127u8))
-    let three = (far | b) - (((far ^ b) >> one) & splat(127u8))
-    (three, two)
+    let low = splat(127u8)
+    let two = (a | b) - (((a ^ b) >> one) & low)
+    let far = (a & c) + (((a ^ c) >> one) & low)
+    let three = (far | b) - (((far ^ b) >> one) & low)
+    let sum = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(std.simd.u32x4.splat(0u32), v, load(EDGE_MEAN, 0)))
+    Edge { three, two, mean: splat(((sum + 4) >> 3).to_u8()), slope: sloped(tabled(v, EDGE_TOP), tabled(v, DOWN), splat(corner.to_u8())) }
 }
 
-/// All ten predictions of the 4x4 block at `at`, side by side: 16 bytes for each pixel, one for each
-/// predictor.
+/// The prediction of a 4x4 block by predictor `m`, from 2 on.
 @inline(always)
 @overflow(wrap)
-priv fn predict_small(px: [u8], at: u64, mut to: [u8; 256]) {
-    let up = at - SPAN8
-    let (three, two) = averages(px, at)
-    for p in 0..16u64 { std.simd.u8x16.store(pick(three, two, PICK, p * 16), mut to, p * 16) }
-    let sum: u32 = 4
-    for i in 0..4u64 { sum += px[at + i * SPAN8 - 1].to_u32() + px[up + i].to_u32() }
-    let mean = (sum >> 3).to_u8()
-    let corner = px[up - 1].to_i32()
-    for y in 0..4u64 {
-        let d = px[at + y * SPAN8 - 1].to_i32() - corner
-        for x in 0..4u64 {
-            let p = (y * 4 + x) * 16
-            to[p] = mean
-            to[p + 1] = clip(px[up + x].to_i32() + d)
-        }
-    }
+priv fn picked(e: Edge, m: u64) -> simd<u8, 16> {
+    // Indices past the end of a table give 0, so each lookup only answers for its own.
+    let i = load(PICK, m * 16 - 32)
+    std.simd.u8x16.swizzle(e.three, i) | std.simd.u8x16.swizzle(e.two, i ^ splat(16u8))
 }
 
+/// The neighbours of a macroblock's luma, or of U and V one after the other.
+@derive(Copy)
+priv struct Around { above: simd<u8, 16>, left: simd<u8, 16>, corner: simd<u8, 16>, mean: simd<u8, 16> }
+
+/// The prediction of the 4x4 block `x` pixels to the right and `y` down, of 16.
 @inline(always)
 @overflow(wrap)
-priv fn larger(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
-    let zero = std.simd.i16x16.splat(0i16)
-    std.simd.i16x16.max(std.simd.i16x16.max(a, zero - a), std.simd.i16x16.max(b, zero - b))
+priv fn whole_part(mode: u32, n: Around, x: u64, y: u64) -> simd<u8, 16> {
+    if mode == BY_DC { return std.simd.u8x16.swizzle(n.mean, splat(x.to_u8())) }
+    let across = std.simd.u8x16.swizzle(n.above, load(COLUMNS, 0) + splat(x.to_u8()))
+    if mode == BY_TOP { return across }
+    let down = std.simd.u8x16.swizzle(n.left, load(DOWN, 0) + splat(y.to_u8()))
+    if mode == BY_LEFT { return down }
+    sloped(across, down, std.simd.u8x16.swizzle(n.corner, splat(x.to_u8())))
 }
 
-/// How rough 16 differences between 4x4 blocks are after a Hadamard transform, one in each lane and
-/// their pixels in `d`. It's a closer guess at what they will cost than the differences themselves.
+/// How rough each whole-block predictor leaves blocks. `spreads` has the Hadamard transforms of their
+/// pixels, 32 bytes each. The one of a prediction is mostly zeros, so nothing has to be predicted.
 @inline(always)
 @overflow(wrap)
-priv fn roughness(d: [i16; 256]) -> [i16; 16] {
-    let t = [0i16; 256]
-    for y in 0..4u64 {
-        let p = y * 64
-        let a = std.simd.i16x16.load_slice(d, p)
-        let b = std.simd.i16x16.load_slice(d, p + 16)
-        let c = std.simd.i16x16.load_slice(d, p + 32)
-        let e = std.simd.i16x16.load_slice(d, p + 48)
-        let s = a + c; let r = b + e; let m = a - c; let n = b - e
-        std.simd.i16x16.store_slice(s + r, mut t, p)
-        std.simd.i16x16.store_slice(m + n, mut t, p + 16)
-        std.simd.i16x16.store_slice(m - n, mut t, p + 32)
-        std.simd.i16x16.store_slice(s - r, mut t, p + 48)
-    }
-    let sum = std.simd.i16x16.splat(0i16)
-    for x in 0..4u64 {
-        let p = x * 16
-        let a = std.simd.i16x16.load_slice(t, p)
-        let b = std.simd.i16x16.load_slice(t, p + 64)
-        let c = std.simd.i16x16.load_slice(t, p + 128)
-        let e = std.simd.i16x16.load_slice(t, p + 192)
-        // |s + r| + |s - r| is twice the larger of |s| and |r|. The doubling is left out.
-        sum = sum + larger(a + c, b + e) + larger(a - c, b - e)
-    }
-    std.simd.i16x16.to_array(sum)
-}
-
-/// Where the pixels above and beside come from for the blocks of a macroblock's luma, and of U and V
-/// side by side, in the first column and row of a block. Lanes that hold nothing have a high bit set.
-const LUMA_X: [u8; 16] = [0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12]
-const LUMA_Y: [u8; 16] = [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12]
-const CHROMA_X: [u8; 16] = [0, 4, 0, 4, 8, 12, 8, 12, 128, 128, 128, 128, 128, 128, 128, 128]
-const CHROMA_Y: [u8; 16] = [0, 0, 4, 4, 8, 8, 12, 12, 128, 128, 128, 128, 128, 128, 128, 128]
-const SIDES: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 128, 128, 128, 128, 128, 128, 128, 128]
-
-/// How rough each whole-block predictor leaves blocks whose pixels are in `src`, a block to a lane:
-/// luma, or U and V together. `above` and `beside` say whether there are neighbours in the picture.
-@overflow(wrap)
-priv fn guess_whole(src: [u8; 256], px: [u8], luma: bool, above: bool, beside: bool) -> [u32; 4] {
-    let top = [0u8; 16]
-    let left = [0u8; 16]
-    let corners = [0u8; 16]
-    let means = [0u8; 16]
-    let half: u64 = if luma { 16 } else { 8 }
-    for s in 0..(if luma { 1u64 } else { 2 }) {
-        let at = if luma { LUMA } else if s == 0 { CHROMA_U } else { CHROMA_V }
-        let up: u32 = 0
-        let side: u32 = 0
-        for i in 0..half {
-            top[s * 8 + i] = px[at - SPAN8 + i]
-            left[s * 8 + i] = px[at - 1 + i * SPAN8]
-            up += px[at - SPAN8 + i].to_u32()
-            side += px[at - 1 + i * SPAN8].to_u32()
-        }
-        corners[s] = px[at - SPAN8 - 1]
-        let n = half.to_u32()
-        means[s] = (if above && beside { (up + side + n) / (2 * n) } else if above { (up + n / 2) / n } else if beside { (side + n / 2) / n } else { 128u32 }).to_u8()
-    }
-    let row = std.simd.u8x16.load(top, 0)
-    let column = std.simd.u8x16.load(left, 0)
-    let xs = load(if luma { LUMA_X } else { CHROMA_X }, 0)
-    let ys = load(if luma { LUMA_Y } else { CHROMA_Y }, 0)
-    let sides = if luma { splat(0u8) } else { load(SIDES, 0) }
-    let corner = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(std.simd.u8x16.load(corners, 0), sides))
-    let mean = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(std.simd.u8x16.load(means, 0), sides))
-    let d0 = [0i16; 256]
-    let d1 = [0i16; 256]
-    let d2 = [0i16; 256]
-    let d3 = [0i16; 256]
-    let low = std.simd.i16x16.splat(0i16)
-    let high = std.simd.i16x16.splat(255i16)
-    for y in 0..4u64 {
-        let beside_ = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(column, ys + splat(y.to_u8())))
-        for x in 0..4u64 {
-            let p = (y * 4 + x) * 16
-            let s = std.simd.i16x16.widen_u8(std.simd.u8x16.load(src, p))
-            let above_ = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(row, xs + splat(x.to_u8())))
-            let slope = std.simd.i16x16.min(std.simd.i16x16.max(above_ + beside_ - corner, low), high)
-            std.simd.i16x16.store_slice(s - mean, mut d0, p)
-            std.simd.i16x16.store_slice(s - slope, mut d1, p)
-            std.simd.i16x16.store_slice(s - above_, mut d2, p)
-            std.simd.i16x16.store_slice(s - beside_, mut d3, p)
-        }
-    }
+priv fn guess_whole(spreads: [i16; 256], n: Around, luma: bool) -> [u32; 4] {
     let out = [0u32; 4]
-    let r = [roughness(d0), roughness(d1), roughness(d2), roughness(d3)]
-    for m in 0..4u64 { for i in 0..16u64 { out[m] += r[m][i].to_u32() * 2 } }
+    // As luma has four columns of blocks, U and V have two each.
+    let above = [0i16; 64]
+    let beside = [0i16; 64]
+    for k in 0..4u64 {
+        let i = splat((k * 4).to_u8())
+        let a = spread(halves(std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(n.above, load(COLUMNS, 0) + i))))
+        let b = spread(halves(std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(n.left, load(DOWN, 0) + i))))
+        std.simd.i16x8.store_slice(a.a, mut above, k * 16)
+        std.simd.i16x8.store_slice(a.b, mut above, k * 16 + 8)
+        std.simd.i16x8.store_slice(b.a, mut beside, k * 16)
+        std.simd.i16x8.store_slice(b.b, mut beside, k * 16 + 8)
+    }
+    let means = std.simd.u8x16.to_array(n.mean)
+    let corners = std.simd.u8x16.to_array(n.corner)
+    for b in 0..(if luma { 16u64 } else { 8 }) {
+        let x = if luma { b & 3 } else { (b & 1) + (b >> 2) * 2 }
+        let y = if luma { b >> 2 } else { ((b >> 1) & 1) + (b >> 2) * 2 }
+        let s = Pair { a: std.simd.i16x8.load_slice(spreads, b * 16), b: std.simd.i16x8.load_slice(spreads, b * 16 + 8) }
+        let p = Pair { a: s.a - std.simd.i16x8.load_slice(above, x * 16), b: s.b - std.simd.i16x8.load_slice(above, x * 16 + 8) }
+        let q = Pair { a: std.simd.i16x8.load_slice(beside, y * 16), b: std.simd.i16x8.load_slice(beside, y * 16 + 8) }
+        let mean = std.simd.i16x8.from_array([means[x * 4].to_i16() * 16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16])
+        let corner = std.simd.i16x8.from_array([corners[x * 4].to_i16() * 16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16])
+        out[0] += sizes_added(Pair { a: s.a - mean, b: s.b })
+        out[1] += sizes_added(Pair { a: p.a - q.a + corner, b: p.b - q.b })
+        out[2] += sizes_added(p)
+        out[3] += sizes_added(Pair { a: s.a - q.a, b: s.b - q.b })
+    }
     out
 }
 
-/// The transform of a 4x4 block's difference `d`, twice the size of an orthonormal one.
+/// The second transform, over the averages of a macroblock's 16 luma blocks, in sending order.
 @inline(always)
 @overflow(wrap)
-priv fn transform(d: [i32; 16], mut out: [i32; 16]) {
-    let t = [0i32; 16]
-    for i in 0..4u64 {
-        let k = i * 4
-        let a0 = d[k] + d[k + 3]
-        let a1 = d[k + 1] + d[k + 2]
-        let a2 = d[k + 1] - d[k + 2]
-        let a3 = d[k] - d[k + 3]
-        t[k] = (a0 + a1) * 8
-        t[k + 1] = (a2 * 2217 + a3 * 5352 + 1812) >> 9
-        t[k + 2] = (a0 - a1) * 8
-        t[k + 3] = (a3 * 2217 - a2 * 5352 + 937) >> 9
-    }
-    for i in 0..4u64 {
-        let a0 = t[i] + t[12 + i]
-        let a1 = t[4 + i] + t[8 + i]
-        let a2 = t[4 + i] - t[8 + i]
-        let a3 = t[i] - t[12 + i]
-        out[i] = (a0 + a1 + 7) >> 4
-        out[4 + i] = ((a2 * 2217 + a3 * 5352 + 12000) >> 16) + (if a3 != 0 { 1i32 } else { 0 })
-        out[8 + i] = (a0 - a1 + 7) >> 4
-        out[12 + i] = (a3 * 2217 - a2 * 5352 + 51000) >> 16
-    }
+priv fn transform_means(d: [i16; 16]) -> simd<i16, 16> {
+    let t = spread(halves(std.simd.i16x16.from_array(d)))
+    means_in_order(whole_of(t.a, t.b) >> std.simd.i16x16.splat(1i16))
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn by_cos(v: i32) -> i32 { ((v * 20091) >> 16) + v }
-@inline(always)
-@overflow(wrap)
-priv fn by_sin(v: i32) -> i32 { (v * 35468) >> 16 }
-
-/// What a decoder makes of coefficients `c`, added to the prediction `from` and stored in `to`.
-@inline(always)
-@overflow(wrap)
-priv fn restore(c: [i32; 16], from: [u8], at: u64, stride: u64, mut to: [u8], place: u64) {
-    let t = [0i32; 16]
-    for i in 0..4u64 {
-        let a = c[i] + c[8 + i]
-        let b = c[i] - c[8 + i]
-        let e = by_sin(c[4 + i]) - by_cos(c[12 + i])
-        let d = by_cos(c[4 + i]) + by_sin(c[12 + i])
-        t[i] = a + d
-        t[4 + i] = b + e
-        t[8 + i] = b - e
-        t[12 + i] = a - d
-    }
-    for y in 0..4u64 {
-        let k = y * 4
-        let dc = t[k] + 4
-        let a = dc + t[k + 2]
-        let b = dc - t[k + 2]
-        let e = by_sin(t[k + 1]) - by_cos(t[k + 3])
-        let d = by_cos(t[k + 1]) + by_sin(t[k + 3])
-        let f = at + y * stride
-        let o = place + y * SPAN8
-        to[o] = clip(from[f].to_i32() + ((a + d) >> 3))
-        to[o + 1] = clip(from[f + 1].to_i32() + ((b + e) >> 3))
-        to[o + 2] = clip(from[f + 2].to_i32() + ((b - e) >> 3))
-        to[o + 3] = clip(from[f + 3].to_i32() + ((a - d) >> 3))
-    }
-}
-
-/// The second transform, over the averages of a macroblock's 16 luma blocks.
-@overflow(wrap)
-priv fn transform_means(d: [i32; 16], mut out: [i32; 16]) {
-    let t = [0i32; 16]
-    for i in 0..4u64 {
-        let k = i * 4
-        let a0 = d[k] + d[k + 2]
-        let a1 = d[k + 1] + d[k + 3]
-        let a2 = d[k + 1] - d[k + 3]
-        let a3 = d[k] - d[k + 2]
-        t[k] = a0 + a1
-        t[k + 1] = a3 + a2
-        t[k + 2] = a3 - a2
-        t[k + 3] = a0 - a1
-    }
-    for i in 0..4u64 {
-        let a0 = t[i] + t[8 + i]
-        let a1 = t[4 + i] + t[12 + i]
-        let a2 = t[4 + i] - t[12 + i]
-        let a3 = t[i] - t[8 + i]
-        out[i] = (a0 + a1) >> 1
-        out[4 + i] = (a3 + a2) >> 1
-        out[8 + i] = (a3 - a2) >> 1
-        out[12 + i] = (a0 - a1) >> 1
-    }
-}
-
-@overflow(wrap)
-priv fn restore_means(c: [i32; 16], mut out: [i32; 16]) {
-    let t = [0i32; 16]
-    for i in 0..4u64 {
-        let a0 = c[i] + c[12 + i]
-        let a1 = c[4 + i] + c[8 + i]
-        let a2 = c[4 + i] - c[8 + i]
-        let a3 = c[i] - c[12 + i]
-        t[i] = a0 + a1
-        t[8 + i] = a0 - a1
-        t[4 + i] = a3 + a2
-        t[12 + i] = a3 - a2
-    }
-    for i in 0..4u64 {
-        let k = i * 4
-        let dc = t[k] + 3
-        let a0 = dc + t[k + 3]
-        let a1 = t[k + 1] + t[k + 2]
-        let a2 = t[k + 1] - t[k + 2]
-        let a3 = dc - t[k + 3]
-        out[k] = (a0 + a1) >> 3
-        out[k + 1] = (a3 + a2) >> 3
-        out[k + 2] = (a0 - a1) >> 3
-        out[k + 3] = (a3 - a2) >> 3
-    }
-}
-
-/// Steps for the first coefficient of a block and for the others.
-@derive(Copy)
-priv struct Steps { dc: i32, ac: i32, dc_by: i32, ac_by: i32, dc_up: i32, ac_up: i32 }
-
-/// `dc_up` and `ac_up` are what is added before rounding down, in 1/256 of a step.
-@overflow(wrap)
-priv fn steps_of(dc: i32, ac: i32, dc_up: i32, ac_up: i32) -> Steps {
-    Steps { dc, ac, dc_by: 131072 / dc, ac_by: 131072 / ac, dc_up: dc_up << 9, ac_up: ac_up << 9 }
-}
-
-/// Quantize `c` from coefficient `first` on. `levels` gets them in sending order, `c` what the
-/// decoder will see. Returns how many have to be sent.
-@inline(always)
-@overflow(wrap)
-priv fn quantize(mut c: [i32; 16], s: Steps, first: u64, mut levels: [i16; 16]) -> u64 {
-    let l = [0i32; 16]
-    for i in 0..16u64 {
-        let by = if i == 0 { s.dc_by } else { s.ac_by }
-        let up = if i == 0 { s.dc_up } else { s.ac_up }
-        let step = if i == 0 { s.dc } else { s.ac }
-        let v = c[i]
-        let a = if v < 0 { 0 - v } else { v }
-        let q = (a * by + up) >> 17
-        let m = if q > 2047 { 2047i32 } else { q }
-        let r = if v < 0 { 0 - m } else { m }
-        l[i] = r
-        c[i] = r * step
-    }
-    if first == 1 { l[0] = 0; c[0] = 0 }
-    let end: u64 = 0
-    for n in 0..16u64 {
-        let v = l[ZIGZAG[n].to_u64()]
-        levels[n] = v.to_i16()
-        if v != 0 { end = n + 1 }
-    }
-    end
+priv fn restore_means(c: simd<i16, 16>) -> [i16; 16] {
+    let t = spread(halves(means_in_place(c)))
+    std.simd.i16x16.to_array((whole_of(t.a, t.b) + std.simd.i16x16.splat(3i16)) >> std.simd.i16x16.splat(3i16))
 }

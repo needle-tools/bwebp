@@ -95,7 +95,7 @@ priv fn odd2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
 
 /// The same with four bytes at a time.
 @inline(always)
-priv fn even4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+priv fn evens_of(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
     let x = std.simd.u8x16.to_array(a)
     let y = std.simd.u8x16.to_array(b)
     std.simd.u8x16.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3], x[8], x[9], x[10], x[11], y[8], y[9], y[10], y[11]])
@@ -203,7 +203,7 @@ priv fn turn8(mut m: [simd<u8, 16>; 8]) {
         s[i + 2] = odd2(t[i], t[i + 2])
     }
     for k in 0..4u64 {
-        m[k] = even4(s[k], s[k + 4])
+        m[k] = evens_of(s[k], s[k + 4])
         m[k + 4] = odd4(s[k], s[k + 4])
     }
 }
