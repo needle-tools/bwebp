@@ -91,13 +91,13 @@ Ran on Apple M2 Max, on one thread unless noted. Speed and size are relative to 
 | zenwebp | Rust | default | 1.3× | 0% |
 | akazwz/webp | Go | default | 1.2× | 0% |
 | libwebp | C | default | 1× | 0% |
-| go-webp | Go | default | 0.9× | 0% |
-| ImageSharp | C# | fastest | 0.8× | +7% |
-| nativewebp | Go | fastest | 0.6× | +15% |
-| nativewebp | Go | default | 0.6× | +15% |
-| ImageSharp | C# | default | 0.4× | 0% |
-| webp-go-pure | Go | default | 0.4× | +3% |
-| oxideav-webp | Rust | default | 0.4× | +3% |
+| go-webp | Go | default | 0.89× | 0% |
+| ImageSharp | C# | fastest | 0.80× | +7% |
+| nativewebp | Go | fastest | 0.58× | +15% |
+| nativewebp | Go | default | 0.56× | +15% |
+| ImageSharp | C# | default | 0.44× | 0% |
+| webp-go-pure | Go | default | 0.40× | +3% |
+| oxideav-webp | Rust | default | 0.38× | +3% |
 | webp-rust | Rust | default | 0.08× | +4% |
 | libwebp | C | smallest | 0.04× | −3% |
 
@@ -164,12 +164,12 @@ Sizes are compared at the same visual quality, measured with [SSIMULACRA 2](http
 | ImageSharp | fastest | 1.4× | +24% |
 | go-webp | default | 1.2× | 0% |
 | libwebp | default | 1× | 0% |
-| zenwebp | default | 0.9× | −6% |
-| webp-go-pure | default | 0.7× | +6% |
-| oxideav-webp | default | 0.7× | +4% |
-| akazwz/webp | default | 0.7× | −2% |
-| libwebp | smallest | 0.5× | −4% |
-| ImageSharp | default | 0.1× | +1% |
+| zenwebp | default | 0.90× | −6% |
+| webp-go-pure | default | 0.71× | +6% |
+| oxideav-webp | default | 0.67× | +4% |
+| akazwz/webp | default | 0.66× | −2% |
+| libwebp | smallest | 0.53× | −4% |
+| ImageSharp | default | 0.13× | +1% |
 
 image-webp is compared on the images where it reaches the same quality. webp-rust 0.5.0 is not listed, because some of its lossy files are damaged. nativewebp and Blood's `image` package only write lossless files.
 
@@ -184,15 +184,15 @@ Lossless:
 | **bwebp** | default | 2.2× | −1% | 9.8× | −8% |
 | libwebp | fastest | 2.1× | +25% | 7.7× | +30% |
 | zenwebp | fastest | 1.6× | +56% | 9.8× | +3% |
-| **bwebp** | smallest | 0.7× | −3% | 4.6× | −11% |
-| oxideav-webp | fastest | 0.4× | +39% | 2.4× | +4% |
+| **bwebp** | smallest | 0.69× | −3% | 4.6× | −11% |
+| oxideav-webp | fastest | 0.43× | +39% | 2.4× | +4% |
 | libwebp | default | 1× | 0% | 1× | 0% |
-| ImageSharp | fastest | 0.5× | +43% | 1.8× | +1% |
-| zenwebp | default | 0.6× | +34% | 1.4× | −8% |
-| akazwz/webp | default | 0.5× | +2% | 1.3× | −7% |
-| nativewebp | fastest | 0.2× | +174% | 0.9× | +39% |
-| ImageSharp | default | 0.2× | +34% | 0.7× | −8% |
-| nativewebp | default | 0.2× | +172% | 0.9× | +39% |
+| ImageSharp | fastest | 0.54× | +43% | 1.8× | +1% |
+| zenwebp | default | 0.58× | +34% | 1.4× | −8% |
+| akazwz/webp | default | 0.47× | +2% | 1.3× | −7% |
+| nativewebp | fastest | 0.24× | +174% | 0.94× | +39% |
+| ImageSharp | default | 0.25× | +34% | 0.72× | −8% |
+| nativewebp | default | 0.19× | +172% | 0.92× | +39% |
 
 Lossy, at the same visual quality:
 
@@ -206,11 +206,11 @@ Lossy, at the same visual quality:
 | zenwebp | fastest | 1.7× | +23% | 1.8× | −3% |
 | ImageSharp | fastest | 1.3× | +31% | 1.6× | +3% |
 | oxideav-webp | fastest | 1.0× | +12% | 1.5× | −16% |
-| zenwebp | default | 0.9× | 0% | 1.1× | −21% |
+| zenwebp | default | 0.91× | 0% | 1.1× | −21% |
 | libwebp | default | 1× | 0% | 1× | 0% |
-| akazwz/webp | default | 0.5× | −5% | 0.5× | −20% |
-| oxideav-webp | default | 0.3× | +4% | 0.6× | −21% |
-| ImageSharp | default | 0.1× | +4% | 0.2× | −17% |
+| akazwz/webp | default | 0.46× | −5% | 0.50× | −20% |
+| oxideav-webp | default | 0.32× | +4% | 0.56× | −21% |
+| ImageSharp | default | 0.15× | +4% | 0.19× | −17% |
 
 ### WebAssembly
 
