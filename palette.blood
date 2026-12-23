@@ -68,6 +68,53 @@ priv fn palette_of(px: [u8], n: u64) -> Palette {
     Palette { colours: move colours, found: move found, sorted }
 }
 
+@inline(always)
+priv fn put_colour(mut to: [u8], i: u64, p: u32) {
+    for k in 0..4u64 { to[i * 4 + k] = ((p >> (k * 8).to_u32()) & 255).to_u8() }
+}
+
+/// The colours with each followed by the most similar one left. `order` receives their new places.
+@overflow(wrap)
+priv fn by_likeness(colours: [u32], mut order: [u8; 256]) -> Vec<u32> {
+    let n = colours.len()
+    // Those left, with spare room for whole vectors.
+    let held: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
+    let left = held.view_of_mut()
+    let from: Vec<u8> = []
+    for i in 0..n {
+        put_colour(mut left, i, colours[i])
+        from.push(i.to_u8())
+    }
+    let made: Vec<u32> = []
+    let last = splat(0u8)
+    for i in 0..n {
+        // Each lane holds the least difference and its place.
+        let best = std.simd.u32x4.splat(0xffffffffu32)
+        let at = std.simd.u32x4.from_array([0, 1, 2, 3]) + std.simd.u32x4.splat(i.to_u32())
+        let k = i
+        while k < n {
+            let v = load(left, k * 4)
+            let d = v - last
+            let sum = std.simd.u8x16.udot(std.simd.u32x4.splat(0u32), std.simd.u8x16.min(d, splat(0u8) - d), splat(1u8))
+            // Past the end nothing is near.
+            let far = (at >= std.simd.u32x4.splat(n.to_u32()))
+            best = std.simd.u32x4.min(best, std.simd.u32x4.select(far, best, (sum << std.simd.u32x4.splat(8u32)) | at))
+            at += std.simd.u32x4.splat(4u32)
+            k += 4
+        }
+        let pick = (least4(best) & 255).to_u64()
+        let colour = pixel(left, pick)
+        let place = from[pick]
+        put_colour(mut left, pick, pixel(left, i))
+        from[pick] = from[i]
+        order[place.to_u64()] = i.to_u8()
+        put_colour(mut left, i, colour)
+        made.push(colour)
+        last = std.simd.u8x16.swizzle(load(left, i * 4), std.simd.u8x16.from_array([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]))
+    }
+    made
+}
+
 /// How many pixels share one, as a power of two.
 priv fn packing(colours: u64) -> u64 {
     if colours <= 2 { 3 } else if colours <= 4 { 2 } else if colours <= 16 { 1 } else { 0 }

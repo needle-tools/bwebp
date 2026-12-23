@@ -1065,41 +1065,84 @@ priv fn guess_way(logs: [u32], px: [u8], w: u64, h: u64) -> Way {
     Way { tile: 4, green: if best & 1 == 0 { NEVER } else { BEFORE }, predict: if best < 2 { 0 } else { 1 }, mode: 0, indexed: false, small: true, last: true }
 }
 
-/// How to encode a picture with a palette of more than 16 colours, `places`, judged like in `guess_way`:
-/// as places in the palette, as predicted places, or as predicted colours, which then may do without green.
+/// Ways that `guess_palette` weighs: as places in the palette, those predicted, as colours without
+/// green, as predicted colours, and those without green.
+const GUESSED: u64 = 5
+
+/// How to encode a picture with a palette of more than 16 colours, `places`, judged like in `guess_way`.
+priv fn guess_palette(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: [u32]) -> Way {
+    let way = guess_places(logs, px, places, w, h, colours, false)
+    // Predicting spoils copies from further away, which take longer to see.
+    if way.predict == 0 { way } else { guess_places(logs, px, places, w, h, colours, true) }
+}
+
 @overflow(wrap)
-priv fn guess_palette(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: u64) -> Way {
+priv fn guess_places(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: [u32], far: bool) -> Way {
     let plain = [0u32; 2112]
     let moved = [0u32; 2112]
     let greenless = [0u32; 2112]
     let predicted = [0u32; 2112]
+    let both = [0u32; 2112]
+    let n = w * h
     let step = h / 64 + 1
     let left: u64 = if w > 1 { 1 } else { w }
     let up = if h > 1 { w } else { 1 }
+    // Where four pixels were last seen, to tell which ones repeat others from further away.
+    let table: Vec<u32> = Vec.filled(if far { slots_for(n) } else { 1 }, 0u32)
+    let seen = table.view_of_mut()
+    let mask = seen.len() - 1
     let y: u64 = if h > 1 { 1 } else { 0 }
+    let from: u64 = 0
     while y < h {
+        while far && from < y * w {
+            if from + 4 <= n { seen[hash4(px, from) & mask] = (from + 1).to_u32() }
+            from += 1
+        }
+        let again: u64 = 0
+        // How many pixels in a row are like those to the left or above. Copies start at three.
+        let beside: u64 = 0
+        let under: u64 = 0
         for i in y * w + (if w > 1 { 1u64 } else { 0 })..(y + 1) * w {
             let p = pixel(px, i)
             let a = pixel(px, i - left)
             let b = pixel(px, i - up)
-            if p == a || p == b { continue }
+            beside = if p == a { beside + 1 } else { 0 }
+            under = if p == b { under + 1 } else { 0 }
+            let fresh = again == 0
+            if !fresh { again -= 1 }
+            if far && i + 8 <= n && again < 3 {
+                let at = seen[hash4(px, i) & mask].to_u64()
+                if at > 0 && equal4(px, at - 1, i, 2) && equal4(px, at + 3, i + 4, 2) { again = 7 }
+            }
+            if p == a && p == b { continue }
             let q = pixel(places, i)
-            count_token(q.to_u64(), mut plain)
-            count_token(minus(q, halfway(pixel(places, i - left), pixel(places, i - up))).to_u64(), mut moved)
+            let c = pixel(places, i - left)
+            let d = pixel(places, i - up)
+            if fresh && beside < 3 && under < 3 {
+                count_token(q.to_u64(), mut plain)
+                let g = (p >> 8) & 255
+                count_token(minus(p, g | (g << 16)).to_u64(), mut greenless)
+            }
+            // At edges the right predictor leaves nothing, but no tile has the right one for all of them.
+            if (p == a || p == b) && (i & 1) == 0 { continue }
+            count_token(minus(q, halfway(c, d)).to_u64(), mut moved)
             let r = minus(p, halfway(a, b))
             count_token(r.to_u64(), mut predicted)
             let g = (r >> 8) & 255
-            count_token(minus(r, g | (g << 16)).to_u64(), mut greenless)
+            count_token(minus(r, g | (g << 16)).to_u64(), mut both)
         }
         y += step
     }
-    let table = colours * 7168
+    let changes = [0u32; 2112]
+    let last: u32 = 0
+    for c in colours { count_token(minus(c, last).to_u64(), mut changes); last = c }
+    let table = size_of(logs, changes)
     let tiles = ((w >> 4) + 1) * ((h >> 4) + 1) * 768
-    let sizes = [whole_size(logs, mut plain, step) + table, whole_size(logs, mut moved, step) + table + tiles, whole_size(logs, mut predicted, step) + tiles, whole_size(logs, mut greenless, step) + tiles]
+    let sizes = [whole_size(logs, mut plain, step) + table, whole_size(logs, mut moved, step) + table + tiles, whole_size(logs, mut greenless, step), whole_size(logs, mut predicted, step) + tiles, whole_size(logs, mut both, step) + tiles]
     let best: u64 = 0
-    for k in 1..4u64 { if sizes[k] < sizes[best] { best = k } }
+    for k in 1..GUESSED { if sizes[k] < sizes[best] { best = k } }
     if best > 0 && sizes[best] * 20 > sizes[0] * 19 { best = 0 }
-    Way { tile: 4, green: if best == 3 { BEFORE } else { NEVER }, predict: if best > 0 { 1 } else { 0 }, mode: 0, indexed: best < 2, small: true, last: true }
+    Way { tile: 4, green: if best == 2 || best == 4 { BEFORE } else { NEVER }, predict: if best == 0 || best == 2 { 0 } else { 1 }, mode: 0, indexed: best < 2, small: true, last: true }
 }
 
 /// The size of what `counts` describes if it is `times` as much. The codes stay the same.
@@ -1172,13 +1215,22 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
     let pack = packing(colours.len())
     let across = (w + (1 << pack) - 1) >> pack
     let places: Vec<u8> = if colours.len() > 0 { indexed(palette.found.view_of(), palette.sorted, w, h, colours.len()) } else { [] }
-    if colours.len() > 0 && (!small || level < 2) {
+    // Larger pictures that aren't flat are tried in every way below, which is surer than a guess.
+    if colours.len() > 0 && (!small || level == 0 || level == 1 && (n <= 65536 || flat(held, w, h))) {
         // Many colours that change little, as in grey photos, are better predicted.
         let way = if level == 0 || colours.len() <= 16 { Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true } }
-            else { guess_palette(logs, held, places.view_of(), w, h, colours.len()) }
+            else { guess_palette(logs, held, places.view_of(), w, h, colours) }
         way.small = small
+        if way.indexed && way.predict == 0 && colours.len() > 16 && n <= ORDERED {
+            // Places in any order do. The list takes less with similar colours next to each other.
+            let order = [0u8; 256]
+            let near = by_likeness(colours, mut order)
+            let to = places.view_of_mut()
+            for i in 0..n { to[i * 4 + 1] = order[to[i * 4 + 1].to_u64()] }
+            return attempt(effort.square, start.view_of(), mut places.view_of_mut(), across, h, near.view_of(), logs, effort, way).file
+        }
         if way.indexed { return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, way).file }
-        return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, way).file
+        return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut held, w, h, none.view_of(), logs, effort, way).file
     }
     if !small { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }).file }
     if level == 0 { return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, guess_way(logs, held, w, h)).file }
@@ -1266,6 +1318,9 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
     }
     best
 }
+
+/// Pixels up to which the size of the list of colours matters.
+const ORDERED: u64 = 1 << 18
 
 /// Pixels to judge a way of encoding by.
 const TRIAL: u64 = 24000
