@@ -447,18 +447,31 @@ priv struct Keys { a: simd<i32, 8>, b: simd<i32, 8> }
 
 const NUMBERS: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
+/// Put a prediction away and see how rough the difference is.
+@inline(always)
+@overflow(wrap)
+priv fn rough_with(own: simd<u8, 16>, made: simd<u8, 16>, mut to: [u8; 160], m: u64) -> simd<i16, 8> {
+    std.simd.u8x16.store(made, mut to, m * 16)
+    rough_lanes(apart(own, made))
+}
+
+/// Try all predictors of a 4x4 block, written out as a loop would branch and keep all in memory.
 @inline(always)
 @overflow(wrap)
 priv fn guess_small(own: simd<u8, 16>, e: Edge, light: [i16], mut g: Guess) {
-    let r = [fill(0i16); 10]
-    for m in 0..10u64 {
-        let made = if m == 0 { e.mean } else if m == 1 { e.slope } else { picked(e, m) }
-        std.simd.u8x16.store(made, mut g.made, m * 16)
-        r[m] = rough_lanes(apart(own, made))
-    }
+    let r0 = rough_with(own, e.mean, mut g.made, 0)
+    let r1 = rough_with(own, e.slope, mut g.made, 1)
+    let r2 = rough_with(own, picked(e, 2), mut g.made, 2)
+    let r3 = rough_with(own, picked(e, 3), mut g.made, 3)
+    let r4 = rough_with(own, picked(e, 4), mut g.made, 4)
+    let r5 = rough_with(own, picked(e, 5), mut g.made, 5)
+    let r6 = rough_with(own, picked(e, 6), mut g.made, 6)
+    let r7 = rough_with(own, picked(e, 7), mut g.made, 7)
+    let r8 = rough_with(own, picked(e, 8), mut g.made, 8)
+    let r9 = rough_with(own, picked(e, 9), mut g.made, 9)
     let none = fill(0i16)
-    let a = fold(fold(fold(r[0], r[1]), fold(r[2], r[3])), fold(fold(r[4], r[5]), fold(r[6], r[7])))
-    let b = fold(fold(fold(r[8], r[9]), none), none)
+    let a = fold(fold(fold(r0, r1), fold(r2, r3)), fold(fold(r4, r5), fold(r6, r7)))
+    let b = fold(fold(fold(r8, r9), none), none)
     std.simd.i16x8.store_slice(a, mut g.rough, 0)
     std.simd.i16x8.store_slice(b, mut g.rough, 8)
     let four = std.simd.i32x8.splat(4)
