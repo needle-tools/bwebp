@@ -218,6 +218,8 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
         let across = (fw + size - 1) / size
         let moved: Vec<u8> = Vec.filled(across, 0u8)
         let kept = false
+        // Half transparent pixels that are sent again would mix with themselves.
+        let mixed = false
         for row in 0..(if lossless { 0 } else { (fh + size - 1) / size }) {
             let end = if (row + 1) * size > fh { fh } else { (row + 1) * size }
             for x in 0..across { moved[x] = 0u8 }
@@ -226,10 +228,19 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
                 if std.bytes.load_u32_le(before, i) != std.bytes.load_u32_le(now, i) { moved[x / size] = 1u8 }
             } }
             for y in row * size..end { for x in 0..fw {
-                if moved[x / size] != 0u8 { continue }
+                if moved[x / size] != 0u8 {
+                    let a = now[((top + y) * w + left + x) * 4 + 3]
+                    if a != 0u8 && a != 255u8 { mixed = true }
+                    continue
+                }
                 kept = true
                 for c in 0..4u64 { part[(y * fw + x) * 4 + c] = 0u8 }
             } }
+        }
+        if mixed {
+            kept = false
+            part.clear()
+            for y in top..bottom { part.push_bytes(now[(y * w + left) * 4..(y * w + right) * 4]) }
         }
         if lossless { kept = leave_out(before, now, w, left, top, fw, fh, mut part) }
         blend = kept
