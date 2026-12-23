@@ -1093,6 +1093,16 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
 /// `encode` for pixels that aren't needed afterwards: it works in `held`, which has `PAD` spare bytes.
 @overflow(wrap)
 priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> {
+    if level < 2 { return encode_at(mut held, w, h, exact, level) }
+    // Searching harder doesn't always find more. What effort 1 finds is cheap to compare with.
+    let again = held.to_vec()
+    let quick = encode_at(mut again.view_of_mut(), w, h, exact, 1)
+    let thorough = encode_at(mut held, w, h, exact, level)
+    if quick.len() < thorough.len() { quick } else { thorough }
+}
+
+@overflow(wrap)
+priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> {
     let n = w * h
     let effort = effort_of(level)
     let opaque = to_bgra(mut held[0..n * 4], exact)
