@@ -20,12 +20,8 @@ priv struct Effort {
     first: u64, depth: u64
     /// Copies of this length aren't searched for longer ones.
     good: u64
-    /// Copies of this length are taken without looking further.
-    long: u64
     /// Look for copies in photos too.
     hard: bool
-    /// Look for copies inside good copies too.
-    patient: bool
     /// Extra splits of the whole picture, each priced by the one before.
     again: u64
     /// A tile counts as a photo when fewer than 1 in `calm` pixels repeat a neighbour.
@@ -45,9 +41,9 @@ priv struct Effort {
 
 /// 0 is the quickest, 1 the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
-    if level == 0 { return Effort { first: 1, depth: 2, good: 32, long: 32, hard: false, patient: false, again: 0, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
-    if level == 1 { return Effort { first: 3, depth: 8, good: 32, long: 128, hard: false, patient: false, again: 1, calm: 4, rows: 2, groups: 20, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
-    Effort { first: 3, depth: 32, good: 32, long: 250, hard: false, patient: true, again: 2, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 1, small: 524288, square: 4 }
+    if level == 0 { return Effort { first: 1, depth: 2, good: 32, hard: false, again: 0, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
+    if level == 1 { return Effort { first: 3, depth: 8, good: 32, hard: false, again: 1, calm: 4, rows: 2, groups: 20, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
+    Effort { first: 3, depth: 32, good: 32, hard: false, again: 2, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 1, small: 524288, square: 4 }
 }
 
 @derive(Copy)
@@ -880,7 +876,7 @@ priv fn guess_prices(logs: [u32], px: [u8], w: u64, h: u64, mut price: [u32]) {
 
 /// Improve guessed prices by splitting a few bands of the picture and counting what comes out.
 @overflow(wrap)
-priv fn sample_prices(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, bands: u64, rows: u64, best: bool, hard: bool, photo: [u8], mut price: [u32], mut cache: [u32], mut tokens: [u64]) {
+priv fn sample_prices(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, bands: u64, rows: u64, hard: bool, photo: [u8], mut price: [u32], mut cache: [u32], mut tokens: [u64]) {
     if h < bands * rows * 4 { return }
     let counts = [0u32; 2112]
     for b in 0..bands {
@@ -889,13 +885,7 @@ priv fn sample_prices(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, bands: u64
         let from = (top << tb) * w * 4
         let tw = (w + (1 << tb) - 1) >> tb
         let marks = if photo.len() > 0 { photo[top * tw..photo.len()] } else { photo }
-        let made: u64 = 0
-        if best {
-            let options: Vec<u64> = []
-            let _ = choices(px[from..px.len()], rows * w, w, 8, 64, false, mut cache, mut options)
-            made = cheapest(options.view_of(), w, price, no_plan(), mut tokens)
-        }
-        else { made = matches(tb, px[from..px.len()], rows * w, w, price, 4, 256, marks, false, hard, mut cache, mut tokens) }
+        let made = matches(tb, px[from..px.len()], rows * w, w, price, 4, 256, marks, false, hard, mut cache, mut tokens)
         for t in tokens[0..made] { count_token(t, mut counts) }
     }
     prices(logs, counts, mut price)
@@ -1197,7 +1187,7 @@ priv fn one_mode(tb: u64, logs: [u32], given: [u8], w: u64, h: u64, green: u32) 
 priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [u32], logs: [u32], given: Effort, way: Way) -> Made {
     let n = w * h
     let effort = given
-    if way.indexed && given.again == 1 { effort.patient = true; effort.depth = 2 }
+    if way.indexed && given.again == 1 { effort.depth = 2 }
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
     let tiles = tw * ((h + side - 1) >> tb)
@@ -1246,7 +1236,6 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
         if copied {
             if way.last && given.again > 0 { made = split(logs, held, w, h, price, effort, way.indexed, mut room[0..slots], mut tokens) }
             else {
-                if given.again > 0 { sample_prices(tb, logs, held, w, h, 4, 96, true, effort.hard, modes.view_of(), mut price, mut room[0..slots], mut tokens) }
                 made = if given.again == 0 && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) } else { matches(tb, held, n, w, price, effort.depth, if way.last { 0 } else { 256 }, modes.view_of(), false, true, mut room[0..slots], mut tokens) }
             }
         }
@@ -1260,14 +1249,13 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
             if way.small { guess_prices(logs, held, w, h, mut price) }
             if way.last && given.again > 0 { made = split(logs, held, w, h, price, effort, way.indexed, mut room[0..slots], mut tokens) }
             else {
-                if given.again > 0 { sample_prices(tb, logs, held, w, h, 4, 96, true, effort.hard, modes.view_of(), mut price, mut room[0..slots], mut tokens) }
                 made = if given.again == 0 && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) } else { matches(tb, held, n, w, price, effort.depth, if way.last { 0 } else { 256 }, modes.view_of(), false, true, mut room[0..slots], mut tokens) }
             }
         } else {
             // Predicted pixels rarely repeat for long, so further places in a chain are no better.
             let near: u64 = if given.again == 1 { 2 } else if given.again > 1 { 8 } else { effort.depth }
             guess_prices(logs, held, w, h, mut price)
-            sample_prices(tb, logs, held, w, h, 6, 16, false, effort.hard, modes.view_of(), mut price, mut room[0..slots], mut tokens)
+            sample_prices(tb, logs, held, w, h, 6, 16, effort.hard, modes.view_of(), mut price, mut room[0..slots], mut tokens)
             made = if given.again == 0 && way.small && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) }
                 else { matches(tb, held, n, w, price, near, 256, modes.view_of(), false, effort.hard || way.small, mut room[0..slots], mut tokens) }
             effort.tile = effort.photo_tile
