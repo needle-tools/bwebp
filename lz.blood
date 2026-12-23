@@ -376,8 +376,8 @@ priv fn split_into(tb: u64, px: [u8], n: u64, w: u64, price: [u32], deepest: u64
 }
 
 /// Which group each square tile of `1 << shift` pixels is in, `across` tiles to a row. The groups'
-/// histograms follow one another in `sums`.
-priv struct Plan { group: Vec<u8>, sums: Vec<u32>, groups: u64, shift: u64, across: u64 }
+/// histograms follow one another in `sums`, and `parts` are the stretches of tokens in one tile.
+priv struct Plan { group: Vec<u8>, sums: Vec<u32>, parts: Vec<u64>, groups: u64, shift: u64, across: u64 }
 
 /// Pixels one search for the cheapest split may span.
 const SPAN: u64 = 4096

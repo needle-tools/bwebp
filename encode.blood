@@ -297,20 +297,66 @@ priv fn add_kinds(t: u64, kind: [u8], mut f: [u8]) {
 priv fn add_bytes(from: [u8], mut to: [u32]) { for k in 0..KINDS { to[k] += from[k].to_u32() } }
 
 /// How often the tokens starting in each tile use every kind of symbol, up to 255 times. Only every
-/// `skip + 1`th token counts.
+/// `skip + 1`th token counts. `parts` receives the stretches of tokens that start in one tile, as
+/// the end of each in the low half and its tile in the high one.
 @overflow(wrap)
-priv fn tile_kinds(tokens: [u64], w: u64, shift: u64, tw: u64, tiles: u64, kinds: [u8], skip: u64) -> Vec<u8> {
+priv fn tile_kinds(tokens: [u64], w: u64, shift: u64, tw: u64, tiles: u64, kinds: [u8], skip: u64, mut parts: Vec<u64>) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(tiles * KINDS, 0u8)
     let to = out.view_of_mut()
     let k = cross(Walk { tile: 0, left: 0, x: 0, y: 0 }, 0, w, shift, tw)
     let kind = kinds[0..TABLE]
     let i: u64 = 0
-    for t in tokens {
-        i += 1
-        if (i & skip) == 0 { add_kinds(t, kind, mut to[k.tile * KINDS..(k.tile + 1) * KINDS]) }
-        k = walk(k, t, w, shift, tw)
+    let n = tokens.len()
+    while i < n {
+        let tile = k.tile
+        let f = tile * KINDS
+        let left = k.left
+        let took = left
+        loop {
+            let t = tokens[i]
+            i += 1
+            if (i & skip) == 0 { add_kinds(t, kind, mut to[f..f + KINDS]) }
+            let length = if t >= COPY { (t >> 32) & 0xffff } else { 1u64 }
+            if length >= left { took += length - left; break }
+            left -= length
+            if i == n { took -= left; break }
+        }
+        parts.push((tile << 32) | i)
+        k = cross(k, took, w, shift, tw)
     }
     move out
+}
+
+/// Count every token in the histogram of its tile's group.
+@overflow(wrap)
+priv fn group_sums(tokens: [u64], parts: [u64], group: [u8], groups: u64) -> Vec<u32> {
+    let sums: Vec<u32> = Vec.filled(TABLE * groups, 0u32)
+    let all = sums.view_of_mut()
+    let i: u64 = 0
+    for p in parts {
+        let at = group[p >> 32].to_u64() * TABLE
+        let end = p & 0xffffffff
+        count_tokens(tokens[i..end], mut all[at..at + TABLE])
+        i = end
+    }
+    move sums
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn count_tokens(tokens: [u64], mut h: [u32]) {
+    // Nearly all literals have the same alpha, and counting them one by one would wait for the last.
+    let alpha = h[ALPHA + 255]
+    for t in tokens {
+        if t < CACHED {
+            h[GREEN + ((t >> 8) & 255)] += 1
+            h[RED + ((t >> 16) & 255)] += 1
+            h[BLUE + (t & 255)] += 1
+            let a = (t >> 24) & 255
+            if a == 255 { alpha += 1 } else { h[ALPHA + a] += 1 }
+        } else { count_token(t, mut h) }
+    }
+    h[ALPHA + 255] = alpha
 }
 
 /// What tile `t` costs at `price`, in 1/16 bits.
@@ -516,35 +562,66 @@ priv fn write_codes(mut b: Bits, counts: [u32], cache: u64, mut codes: [u32]) {
     write_code(mut b, counts[DIST..GREEN], mut codes[DIST..GREEN])
 }
 
-@inline(always)
 @overflow(wrap)
-priv fn put_token(mut b: Bits, codes: [u32], token: u64) {
-    if token >= COPY {
-        let l = prefix((token >> 32) & 0xffff)
-        let d = prefix(token & 0xffffffff)
-        let lc = codes[LENGTH + l.symbol].to_u64()
-        bits_put(mut b, (lc & 0xffff) | (l.extra << (lc >> 16)), (lc >> 16) + l.bits)
-        let dc = codes[DIST + d.symbol].to_u64()
-        bits_put(mut b, dc & 0xffff, dc >> 16)
-        bits_put(mut b, d.extra, d.bits)
-    } else if token >= CACHED {
-        let c = codes[CACHE + ((token >> 32) & 0xffff)].to_u64()
-        bits_put(mut b, c & 0xffff, c >> 16)
-    } else {
-        let g = codes[GREEN + ((token >> 8) & 255)].to_u64()
-        let r = codes[RED + ((token >> 16) & 255)].to_u64()
-        let l = codes[BLUE + (token & 255)].to_u64()
-        let a = codes[ALPHA + ((token >> 24) & 255)].to_u64()
-        let bits = (g & 0xffff) | ((r & 0xffff) << (g >> 16))
-        let count = (g >> 16) + (r >> 16)
-        let more = (l & 0xffff) | ((a & 0xffff) << (l >> 16))
-        let rest = (l >> 16) + (a >> 16)
-        if count + rest <= 56 { bits_put(mut b, bits | (more << count), count + rest) }
-        else {
-            bits_put(mut b, bits, count)
-            bits_put(mut b, more, rest)
+priv fn put_tokens(mut b: Bits, codes: [u32], tokens: [u64]) {
+    let at = b.at
+    let acc = b.acc
+    let used = b.used
+    for t in tokens {
+        let bits: u64 = 0
+        let count: u64 = 0
+        if t < CACHED {
+            let g = codes[GREEN + ((t >> 8) & 255)].to_u64()
+            let r = codes[RED + ((t >> 16) & 255)].to_u64()
+            let l = codes[BLUE + (t & 255)].to_u64()
+            let a = codes[ALPHA + ((t >> 24) & 255)].to_u64()
+            bits = (g & 0xffff) | ((r & 0xffff) << (g >> 16))
+            count = (g >> 16) + (r >> 16)
+            let more = (l & 0xffff) | ((a & 0xffff) << (l >> 16))
+            let rest = (l >> 16) + (a >> 16)
+            if count + rest <= 56 { bits |= more << count; count += rest }
+            else {
+                acc |= bits << used
+                used += count
+                b.out.put_u64_le(at, acc)
+                at += used >> 3
+                acc >>= used & 56
+                used &= 7
+                bits = more
+                count = rest
+            }
+        } else if t < COPY {
+            let c = codes[CACHE + ((t >> 32) & 1023)].to_u64()
+            bits = c & 0xffff
+            count = c >> 16
+        } else {
+            let l = prefix((t >> 32) & 0xffff)
+            let d = prefix(t & 0xffffffff)
+            let lc = codes[LENGTH + l.symbol].to_u64()
+            bits = (lc & 0xffff) | (l.extra << (lc >> 16))
+            count = (lc >> 16) + l.bits
+            let dc = codes[DIST + d.symbol].to_u64()
+            bits |= (dc & 0xffff) << count
+            count += dc >> 16
+            acc |= bits << used
+            used += count
+            b.out.put_u64_le(at, acc)
+            at += used >> 3
+            acc >>= used & 56
+            used &= 7
+            bits = d.extra
+            count = d.bits
         }
+        acc |= bits << used
+        used += count
+        b.out.put_u64_le(at, acc)
+        at += used >> 3
+        acc >>= used & 56
+        used &= 7
     }
+    b.at = at
+    b.acc = acc
+    b.used = used
 }
 
 /// A small helper picture, such as the predictor of every tile, with `values` as green.
@@ -572,7 +649,7 @@ priv fn write_pixels(mut b: Bits, px: [u8], n: u64, w: u64) {
     let codes = [0u32; 2112]
     write_codes(mut b, counts, 0, mut codes)
     bits_reserve(mut b, tokens.len() * 8)
-    for t in tokens { put_token(mut b, codes, t) }
+    put_tokens(mut b, codes, tokens.view_of())
 }
 
 /// Decide which tiles share Huffman codes.
@@ -585,28 +662,24 @@ priv fn plan_groups(logs: [u32], tokens: [u64], w: u64, h: u64, effort: Effort) 
     let tiles = tw * ((h + side - 1) >> shift)
     let group: Vec<u8> = Vec.filled(tiles, 0u8)
     let whole = [0u32; 2112]
-    for t in tokens { count_token(t, mut whole) }
+    // A sample is enough to tell the kinds of symbols apart.
+    let stride: u64 = if tokens.len() > 65536 { 5 } else { 1 }
+    let at: u64 = 0
+    while at < tokens.len() { count_token(tokens[at], mut whole); at += stride }
     let kinds = [0u8; 2112]
     kinds_of(whole, mut kinds)
     let plain = ALPHA
     for i in ALPHA..DIST { if whole[i] > whole[plain] { plain = i } }
-    let used = tile_kinds(tokens, w, shift, tw, tiles, kinds, if shift > 3 && tokens.len() * 2 > w * h && tokens.len() > 65536 { 1 } else { 0 })
+    let parts: Vec<u64> = Vec.with_capacity(tiles + h * tw + 1)
+    let used = tile_kinds(tokens, w, shift, tw, tiles, kinds, if shift > 3 && tokens.len() * 2 > w * h && tokens.len() > 65536 { 1 } else { 0 }, mut parts)
     let groups = cluster(logs, used.view_of(), tiles, effort.groups, effort.rounds, kinds[plain].to_u64(), mut group.view_of_mut())
-    if groups < 2 { return Plan { group: move group, sums: whole.to_vec(), groups, shift, across: tw } }
-    let sums: Vec<u32> = Vec.filled(TABLE * groups, 0u32)
-    let all = sums.view_of_mut()
-    let k = cross(Walk { tile: 0, left: 0, x: 0, y: 0 }, 0, w, shift, tw)
-    for t in tokens {
-        let at = group[k.tile].to_u64() * TABLE
-        count_token(t, mut all[at..at + TABLE])
-        k = walk(k, t, w, shift, tw)
-    }
-    let left = settle(logs, groups, kinds, mut all, mut group.view_of_mut())
-    Plan { group: move group, sums: move sums, groups: left, shift, across: tw }
+    let sums = group_sums(tokens, parts.view_of(), group.view_of(), groups)
+    let left = if groups > 1 { settle(logs, groups, kinds, mut sums.view_of_mut(), mut group.view_of_mut()) } else { 1u64 }
+    Plan { group: move group, sums: move sums, parts: move parts, groups: left, shift, across: tw }
 }
 
 /// A plan with a single group.
-priv fn no_plan() -> Plan { Plan { group: [], sums: [], groups: 1, shift: 0, across: 0 } }
+priv fn no_plan() -> Plan { Plan { group: [], sums: [], parts: [], groups: 1, shift: 0, across: 0 } }
 
 /// Split a picture that is mostly copies as cheaply as possible. The first split goes by `price`,
 /// further ones by the codes the last one led to.
@@ -673,14 +746,13 @@ priv fn write_picture(mut b: Bits, logs: [u32], tokens: [u64], w: u64, h: u64, c
         write_codes(mut b, merged[g * TABLE..(g + 1) * TABLE], cache, mut made[g * TABLE..(g + 1) * TABLE])
     }
     let table = codes.view_of()
-    let s = Spot { x: 0, y: 0 }
-    let room: u64 = 0
-    for t in tokens {
-        if room == 0 { room = 4096; bits_reserve(mut b, room * 16) }
-        room -= 1
-        let at = group[(s.y >> shift) * tw + (s.x >> shift)].to_u64() * TABLE
-        put_token(mut b, table[at..at + TABLE], t)
-        s = step(s, t, w)
+    let i: u64 = 0
+    for p in plan.parts {
+        let end = p & 0xffffffff
+        let at = group[p >> 32].to_u64() * TABLE
+        bits_reserve(mut b, (end - i) * 16)
+        put_tokens(mut b, table[at..at + TABLE], tokens[i..end])
+        i = end
     }
 }
 
