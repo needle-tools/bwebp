@@ -34,7 +34,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
     let out: Vec<u8> = []
     for _ in 0..runs {
         let start = std.perf.now_ns()
-        out = encode(rgba.view_of(), w, h, exact)
+        out = encode(rgba.view_of(), w, h, exact, 1)
         let took = std.perf.now_ns() - start
         if took < best { best = took }
     }

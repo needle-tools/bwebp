@@ -37,7 +37,7 @@ test "close pixels get the short distance codes" {
 
 test "a flat picture takes a few dozen bytes" {
     let rgba: Vec<u8> = Vec.filled(200 * 100 * 4, 255u8)
-    let out = encode(rgba.view_of(), 200, 100, true)
+    let out = encode(rgba.view_of(), 200, 100, true, 1)
     assert out[0] == 0x2fu8
     assert out.len() < 64
 }
