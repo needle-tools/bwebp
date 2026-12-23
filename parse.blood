@@ -49,11 +49,26 @@ priv fn runs(px: [u8], from: u64, to: u64, d: u64, wide: u64, mut out: [u16]) {
     let l: u32 = 0
     let i = to
     let least = if from < d { d } else { from }
+    let down = std.simd.u16x16.from_array([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
     while i > least {
-        i -= 1
-        l = if value(px, i, wide) == value(px, i - d, wide) { l + 1 } else { 0 }
-        if l > 4095 { l = 4095 }
-        out[i - from] = l.to_u16()
+        // Mostly either all of the next 16 are repeated or none.
+        if wide == 0 && i >= least + 16 && l < 4000 {
+            let m = (load(px, i - 16) == load(px, i - 16 - d)).bitmask()
+            if m == 0 || m == 0xffff {
+                i -= 16
+                let v = if m == 0 { std.simd.u16x16.splat(0u16) } else { down + std.simd.u16x16.splat(l.to_u16()) }
+                std.simd.u16x16.store_slice(v, mut out, i - from)
+                l = if m == 0 { 0 } else { l + 16 }
+                continue
+            }
+        }
+        let stop = if wide == 0 && i >= least + 16 && l < 4000 { i - 16 } else if i >= least + 4096 { i - 4096 } else { least }
+        while i > stop {
+            i -= 1
+            l = if value(px, i, wide) == value(px, i - d, wide) { l + 1 } else { 0 }
+            if l > 4095 { l = 4095 }
+            out[i - from] = l.to_u16()
+        }
     }
     while i > from { i -= 1; out[i - from] = 0 }
 }
@@ -67,9 +82,19 @@ priv fn search(px: [u8], n: u64, w: u64, from: u64, to: u64, depth: u64, good: u
     let length: u64 = 0
     let distance: u64 = 0
     let named: u32 = 1
-    for i in from..to {
+    if wide > 0 { for i in from..to { single_[i - from] = single(pixel(px, i), mut cache) } }
+    let i = from
+    while i < to {
         let k = i - from
-        if wide > 0 { single_[k] = single(pixel(px, i), mut cache) }
+        let near = if above[k] > left[k] { above[k].to_u64() } else { left[k].to_u64() }
+        if near >= 64 {
+            // Little is new inside long copies from beside.
+            let skip = near - 32
+            for j in k..k + skip { far[j] = 0 }
+            i += skip
+            length = 0
+            continue
+        }
         // The last copy goes on here, one pixel shorter.
         length = if length > 1 { length - 1 } else { 0 }
         if i + 4 <= n && !even4(px, i, wide) {
@@ -77,9 +102,6 @@ priv fn search(px: [u8], n: u64, w: u64, from: u64, to: u64, depth: u64, good: u
             let at = heads[slot].to_u64()
             links[i & WINDOW] = at.to_u32()
             heads[slot] = (i + 1).to_u32()
-            let a = above[k].to_u64()
-            let b = left[k].to_u64()
-            let near = if a > b { a } else { b }
             if length < good && near < good && at > 0 {
                 let most = if to - i < 4095 { to - i } else { 4095u64 }
                 let best = if near > length { near } else { length }
@@ -106,6 +128,7 @@ priv fn search(px: [u8], n: u64, w: u64, from: u64, to: u64, depth: u64, good: u
         }
         far[k] = length.to_u16()
         code[k] = named
+        i += 1
     }
 }
 
@@ -164,6 +187,24 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
     let after: u32 = 0
     let tiled = plan.group.len() > 0
     while i > 0 {
+        // Inside long copies, going on to their ends is as good as anything.
+        if i > 16 {
+            let a = above[i - 1].to_u64()
+            let b = left[i - 1].to_u64()
+            let a16 = above[i - 17].to_u64()
+            let b16 = left[i - 17].to_u64()
+            let up = a >= 64 && (a16 == a + 16 || a16 == 4095 && a + 16 > 4095)
+            if up || b >= 64 && (b16 == b + 16 || b16 == 4095 && b + 16 > 4095) {
+                let c = std.simd.u32x4.splat(after)
+                let k = std.simd.u32x4.splat(if up { 3u32 } else { 7 })
+                i -= 16
+                for j in 0..4u64 {
+                    std.simd.u32x4.store_slice(c, mut cost, i + j * 4)
+                    std.simd.u32x4.store_slice(k, mut choice, i + j * 4)
+                }
+                continue
+            }
+        }
         // The pixels before `i` in the same tile and row share their prices.
         let y = (from + i - 1) / w
         let x = from + i - 1 - y * w
@@ -174,6 +215,8 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
             g = plan.group[(y >> plan.shift) * plan.across + (x >> plan.shift)].to_u64()
             start = if y * w + x0 > from { y * w + x0 - from } else { 0 }
         }
+        // Long copies are looked for again every 16 pixels.
+        if start < ((i - 1) >> 4) << 4 { start = ((i - 1) >> 4) << 4 }
         let price = prices[g * TABLE..(g + 1) * TABLE]
         let length = lengths[g * PRICED..(g + 1) * PRICED]
         let row = price[DIST]
@@ -183,11 +226,6 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
             i -= 1
             let a = above[i].to_u64()
             let b = left[i].to_u64()
-            // Inside long copies, going on to their ends is as good as anything.
-            if (a | b) >= 64 && i > 0 {
-                if a >= 64 && above[i - 1].to_u64() > a { cost[i & (STRETCH * 2 - 1)] = after; choice[i] = 3; continue }
-                if b >= 64 && left[i - 1].to_u64() > b { cost[i & (STRETCH * 2 - 1)] = after; choice[i] = 7; continue }
-            }
             let c = far[i].to_u64()
             let one = if wide == 0 { price[GREEN + px[from + i].to_u64()] + rest } else {
                 let t = singles[i]
