@@ -213,7 +213,7 @@ priv fn run_starts(v: u64, few: u64) -> u64 {
 /// `each` is how many bits a literal takes on average.
 @overflow(wrap)
 @inline(always)
-priv fn cuts_of(px: [u8], e: Echoes, n: u64, w: u64, wide: u64, each: u64, few: u64) -> Cuts {
+priv fn cuts_of(px: [u8], e: Echoes, n: u64, w: u64, wide: u64, each: u64, few: u64, slow: u64) -> Cuts {
     // How long copies have to be to pay, by the bits of their distance.
     let least = [4u64; 64]
     for k in 0..32u64 { let l = (20 + k) / (each + 1) + 4; least[63 - k] = if l < 4 { 4 } else { l } }
@@ -264,7 +264,7 @@ priv fn cuts_of(px: [u8], e: Echoes, n: u64, w: u64, wide: u64, each: u64, few: 
                 }
             }
             misses += 1
-            k += 1 + (misses >> (if wide == 1 { 6 } else { 1u64 }))
+            k += 1 + (misses >> slow)
         }
         if hit { continue }
         i = end
@@ -580,6 +580,49 @@ priv fn surface(rgba: [u8], w: u64, h: u64, way: Means, mut px: [u8]) -> Echoes 
     Echoes { left: left_, up: up_ }
 }
 
+/// Whether much of a picture of `n` pixels repeats at some distance, by a few stretches and columns of it.
+@inline(never)
+@overflow(wrap)
+priv fn returns(px: [u8], w: u64, h: u64, wide: u64) -> bool {
+    let n = w * h
+    let each = if n < 32768 { n / 32 } else { 1024 }
+    let seen = [0u32; 1024]
+    let hits: u64 = 0
+    for part in 0..4u64 {
+        let from = (n - each) * part / 3
+        let i = from
+        let end = if from + each + 16 > n { if n < 16 { 0 } else { n - 16 } } else { from + each }
+        while i < end {
+            let slot = (key_of(px, i, wide) >> 22).to_u64() & 1023
+            let at = seen[slot].to_u64()
+            seen[slot] = (i + 1).to_u32()
+            // Areas of one colour don't count.
+            if at > 0 && item(px, i, wide) != item(px, i + 3, wide) && (load(px, (at - 1) * wide) == load(px, i * wide)).bitmask() == 0xffff { hits += 1 }
+            i += 1
+        }
+    }
+    if hits > each / 2 { return true }
+    // Rows can also come again much later.
+    hits = 0
+    let rows = if h < 256 { h } else { 256 }
+    for part in 1..3u64 {
+        let x = w * part / 3
+        let y = (h - rows) * (part - 1)
+        let last = y + rows
+        seen = [0u32; 1024]
+        while y < last {
+            let i = y * w + x
+            if i + 16 > n { break }
+            let slot = (key_of(px, i, wide) >> 22).to_u64() & 1023
+            let at = seen[slot].to_u64()
+            seen[slot] = (i + 1).to_u32()
+            if at > 0 && at + w <= i && (load(px, (at - 1) * wide) == load(px, i * wide)).bitmask() == 0xffff { hits += 1 }
+            y += 1
+        }
+    }
+    hits > rows / 2
+}
+
 /// Encode a picture with many colours in which much repeats.
 @inline(never)
 @overflow(wrap)
@@ -587,7 +630,7 @@ priv fn rapid_flat(rgba: [u8], w: u64, h: u64, opaque: bool, way: Means) -> Vec<
     let n = w * h
     let held: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
     let e = surface(rgba, w, h, way, mut held.view_of_mut())
-    let c = cuts_of(held.view_of(), e, n, w, 4, way.each, 3)
+    let c = cuts_of(held.view_of(), e, n, w, 4, way.each, 3, if way.rare { 8 } else { 1 })
     for sure in [false, true] {
         let b = begin_file(n / 2 + 8192, w, h, opaque)
         put_guess(mut b, way.mode, way.green)
@@ -759,6 +802,7 @@ priv fn rapid_paints(mut p: Paints, w: u64, h: u64) -> Vec<u8> {
         let found = p.found.view_of_mut()
         sort_paints(mut list, mut found)
         way = means_of_places(p.found.view_of(), w, h)
+        way.rare = way.mode > 0 && way.rare && !returns(p.found.view_of(), w, h, 1)
     }
     write_palette(mut b, list.view_of())
     let made: Vec<u8> = if pack > 0 { packed(p.found.view_of(), w, h, pack) } else { [] }
@@ -770,8 +814,8 @@ priv fn rapid_paints(mut p: Paints, w: u64, h: u64) -> Vec<u8> {
     }
     bits_put(mut b, 0, 3)
     let px = if made.len() > 0 { made.view_of() } else { p.found.view_of() }
-    let c = if list.len() == 1 || way.mode > 0 && way.rare { Cuts { list: [], count: [0; 280], far: [0; 40] } }
-        else { cuts_of(px, Echoes { left: repeats_of(px, n, 1, 1), up: repeats_of(px, n, across, 1) }, n, across, 1, if way.mode == 0 { 5 } else { way.each }, 3) }
+    let c = if list.len() == 1 || way.rare { Cuts { list: [], count: [0; 280], far: [0; 40] } }
+        else { cuts_of(px, Echoes { left: repeats_of(px, n, 1, 1), up: repeats_of(px, n, across, 1) }, n, across, 1, way.each, 3, 6) }
     put_bytes(mut b, px, n, c)
     finish_file(move b)
 }

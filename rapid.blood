@@ -608,5 +608,5 @@ priv fn rapid(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8> {
     if p.colours.len() > 0 { return rapid_paints(mut p, w, h) }
     let opaque = !see_through(rgba)
     let way = means_of(rgba, w, h)
-    if way.rare { rapid_photo(rgba, w, h, opaque, way, false) } else { rapid_flat(rgba, w, h, opaque, way) }
+    if way.rare && !returns(rgba, w, h, 4) { rapid_photo(rgba, w, h, opaque, way, false) } else { rapid_flat(rgba, w, h, opaque, way) }
 }
