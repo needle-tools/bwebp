@@ -6,8 +6,8 @@ Against libwebp 1.6.0, both native, both on one thread, both at their default ef
 
 | | Time | File size |
 | --- | --- | --- |
-| **Lossless**, 2,847 pictures | **4.5× faster** | 1.2% larger |
-| **Lossy**, 275 pictures | **1.6× faster** | **8.0% smaller** at the same visual quality |
+| **Lossless**, 2,847 pictures | **4.2× faster** | **0.6% smaller** |
+| **Lossy**, 275 pictures | **1.7× faster** | **8.0% smaller** at the same visual quality |
 
 Yes, we rewrote a 15-year-old C library in a language that is at version 0.0.19. It went better than it had any right to.
 
@@ -17,29 +17,29 @@ The pictures are the [QOI benchmark suite](https://qoiformat.org/benchmark/): 2,
 
 | | Processor time | Total size |
 | --- | --- | --- |
-| **bwebp, effort 0** | **40 s** | 106.2% |
-| libwebp `-m 0 -q 0`, its fastest | 43 s | 119.2% |
-| **bwebp, effort 1** (default) | **125 s** | 101.2% |
-| **bwebp, effort 2** | **266 s** | 100.2% |
-| libwebp `-m 4 -q 75` (default) | 564 s | 100% |
+| **bwebp, effort 0** | **32 s** | 105.2% |
+| libwebp `-m 0 -q 0`, its fastest | 38 s | 119.2% |
+| **bwebp, effort 1** (default) | **118 s** | **99.4%** |
+| **bwebp, effort 2** | **244 s** | **98.9%** |
+| libwebp `-m 4 -q 75` (default) | 497 s | 100% |
 
-libwebp's slowest setting, `-m 6 -q 100`, only ran on every 20th picture: 545 s for 143 pictures. Effort 2 took 13 s for the same ones, with files 2.9% larger.
+libwebp's slowest setting, `-m 6 -q 100`, only ran on every 20th picture: 492 s for 143 pictures. Effort 2 took 12 s for the same ones, with files 2.0% larger.
 
 It depends a lot on the picture. This is effort 1 against libwebp's default:
 
 | Pictures | | Time | Size |
 | --- | --- | --- | --- |
-| Web pages | 13 | **13.2× faster** | **−1.8%** |
-| Photos, Tecnick | 100 | **9.1× faster** | **−1.3%** |
-| Cut-out photos with alpha | 187 | **8.1× faster** | +3.7% |
-| Plant textures | 60 | **5.7× faster** | +4.0% |
-| Icons, 512 px | 213 | **5.3× faster** | +5.5% |
-| Icons, 64 px | 213 | **4.8× faster** | +5.8% |
-| Photos, Wikipedia | 49 | **4.3× faster** | −0.4% |
-| Game screenshots | 618 | **3.2× faster** | +1.7% |
-| Photos, Kodak | 24 | **2.7× faster** | +0.9% |
-| Photo textures | 20 | **2.7× faster** | +3.3% |
-| Game textures, three packs | 1,350 | **2.6× faster** | +0.6% |
+| Web pages | 13 | **13.8× faster** | **−2.5%** |
+| Photos, Tecnick | 100 | **8.5× faster** | **−1.3%** |
+| Cut-out photos with alpha | 187 | **8.1× faster** | +0.2% |
+| Plant textures | 60 | **5.4× faster** | +0.6% |
+| Icons, 512 px | 213 | **4.8× faster** | +1.6% |
+| Icons, 64 px | 213 | **3.9× faster** | +2.4% |
+| Photos, Wikipedia | 49 | **3.9× faster** | **−1.0%** |
+| Game screenshots | 618 | **2.9× faster** | **−1.1%** |
+| Game textures, three packs | 1,350 | **2.7× faster** | **−0.6%** |
+| Photos, Kodak | 24 | **2.4× faster** | **−0.5%** |
+| Photo textures | 20 | **2.4× faster** | +2.3% |
 
 ## Lossy
 
@@ -47,18 +47,18 @@ Smaller files are easy if nobody looks at them, so sizes are compared at the sam
 
 | bwebp | Size against `cwebp -m 4` (default) | Size against `cwebp -m 6` (slowest) |
 | --- | --- | --- |
-| effort 0 | **−3.6%** | +0.5% |
+| effort 0 | **−2.8%** | +1.3% |
 | **effort 1** (default) | **−8.0%** | **−4.2%** |
 | effort 2 | **−8.4%** | **−4.5%** |
 
 | At quality 75 | Processor time |
 | --- | --- |
-| libwebp `-m 0` | 5.9 s |
-| **bwebp, effort 0** | 8.4 s |
-| **bwebp, effort 1** | 13.3 s |
-| libwebp `-m 4` | 21.2 s |
-| **bwebp, effort 2** | 24.4 s |
-| libwebp `-m 6` | 40.3 s |
+| libwebp `-m 0` | 5.4 s |
+| **bwebp, effort 0** | 5.5 s |
+| **bwebp, effort 1** | 11.6 s |
+| libwebp `-m 4` | 19.2 s |
+| **bwebp, effort 2** | 22.0 s |
+| libwebp `-m 6` | 37.0 s |
 
 Two things to know. We tuned bwebp for SSIMULACRA 2, using 26 pictures from the same suite, and libwebp wasn't tuned for it. By PSNR, the older and blunter measure, those 26 come out about 1% smaller, not 8%. And the same quality number doesn't mean the same quality in both encoders.
 
@@ -68,10 +68,10 @@ Frames store only what changed, losslessly or not. libwebp's `WebPAnimEncoder` i
 
 | Effort 1 | Time | Size |
 | --- | --- | --- |
-| GIFs, lossless | 1.6× **slower** | +1.7% |
-| GIFs, lossy | **1.5× faster** | **−7.6%** |
-| Scrolling, lossless | **2.7× faster** | **−6.6%** |
-| Scrolling, lossy | **1.5× faster** | **−6.6%** |
+| GIFs, lossless | **1.3× faster** | **−1.8%** |
+| GIFs, lossy | **1.8× faster** | **−8.1%** |
+| Scrolling, lossless | **3.4× faster** | **−8.9%** |
+| Scrolling, lossy | **1.7× faster** | **−6.5%** |
 
 ## In the browser
 
@@ -79,19 +79,18 @@ Here the opponent is libwebp's WebAssembly build with SIMD, from `@jsquash/webp`
 
 | 143 pictures | WebKit | Chrome | Size |
 | --- | --- | --- | --- |
-| **bwebp, lossless, effort 1** | **6.0 s** | **6.3 s** | 41.0 MB |
-| libwebp, lossless, method 4 | 24.9 s | 28.1 s | 40.5 MB |
-| **bwebp, lossy, quality 75** | **3.2 s** | **3.1 s** | 3.7 MB |
-| libwebp, lossy, quality 75 | 6.0 s | 6.3 s | 4.1 MB |
+| **bwebp, lossless, effort 1** | **6.3 s** | **6.1 s** | 40.5 MB |
+| libwebp, lossless, method 4 | 24.0 s | 25.0 s | 40.5 MB |
+| **bwebp, lossy, quality 75** | **2.7 s** | **2.6 s** | 3.7 MB |
+| libwebp, lossy, quality 75 | 5.8 s | 5.7 s | 4.1 MB |
 
-Sizes are from WebKit; Chrome's are within 2%. For lossless, bwebp was faster on 110 of the 143 pictures in WebKit and 115 in Chrome.
+Sizes are from WebKit; Chrome's are within 2%. For lossless, bwebp was faster on 133 of the 143 pictures in WebKit and all of them in Chrome.
 
 ## Where libwebp still wins
 
-- **Lossless size on icons, cut-outs and textures.** 2 to 6% smaller than effort 1, and it makes the smaller file for two thirds of all pictures. Most of those differences are a few percent.
-- **Tiny pictures.** For 64-pixel icons, its fastest mode is about 6× quicker than ours.
-- **Lossless GIFs.** Faster and slightly smaller, as above.
-- **Quick and rough lossy.** `-m 0` is 1.4× faster than effort 0, with files about 30% larger.
+- **Lossless size on icons and photo textures.** About 2% smaller than effort 1. Over all pictures, it makes the smaller file for 1,311 and bwebp for 1,530.
+- **Some lossless GIFs.** It made the smaller file for 7 of the 12, though bwebp's are smaller in total.
+- **Quick and rough lossy, by a hair.** `-m 0` and effort 0 take about the same time, but its files are 29% larger at the same quality.
 - **Age.** libwebp has been through more than a decade of other people's pictures. bwebp hasn't.
 
 ## Try it
