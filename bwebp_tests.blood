@@ -42,8 +42,21 @@ test "a flat picture takes a few dozen bytes" {
     assert out.len() < 64
 }
 
-test "the file wrapper pads odd streams" {
-    let out = file([1u8, 2u8, 3u8])
-    assert out.len() == 24
-    assert out[4] == 16u8 && out[16] == 3u8 && out[23] == 0u8
+test "files are padded to even sizes" {
+    let out = std.bytes.Bytes.new()
+    put_chunk(mut out, "VP8L", [1u8, 2u8, 3u8])
+    let all = riff(out.view_of())
+    assert all.len() == 24
+    assert all[4] == 16u8 && all[16] == 3u8 && all[23] == 0u8
+}
+
+test "a frame holds only what changed, from an even place" {
+    let before: Vec<u8> = Vec.filled(64 * 64 * 4, 255u8)
+    let now = before.clone()
+    now[(21 * 64 + 13) * 4] = 0u8
+    let how = Options { quality: LOSSLESS, effort: 1, exact: true }
+    let f = frame(before.view_of(), now.view_of(), 64, 64, 40, how)
+    // Left and top are halved, width and height one less.
+    assert f[8] == 6u8 && f[11] == 10u8 && f[14] == 1u8 && f[17] == 1u8 && f[20] == 40u8
+    assert frame(before.view_of(), before.view_of(), 64, 64, 40, how).len() == 0
 }

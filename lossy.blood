@@ -359,9 +359,38 @@ priv fn code_small(mut c: Coder, mode: u32, above: u8, beside: u8) {
     }
 }
 
-/// Encode planes as a VP8 key frame of `w` x `h` pixels, the payload of a `VP8 ` chunk.
+/// Which macroblocks are fully transparent, or nothing if none are. In the others the hidden pixels
+/// get the average colour of the visible ones, so that they cost little.
 @overflow(wrap)
-priv fn encode_frame(planes: Planes, w: u64, h: u64, quality: f32, effort: u32) -> Vec<u8> {
+priv fn hide(mut rgba: [u8], w: u64, h: u64) -> Vec<u8> {
+    let across = (w + 15) >> 4
+    let hidden: Vec<u8> = Vec.filled(across * ((h + 15) >> 4), 0u8)
+    for i in 0..hidden.len() {
+        let x0 = i % across * 16
+        let y0 = i / across * 16
+        let x1 = if x0 + 16 > w { w } else { x0 + 16 }
+        let y1 = if y0 + 16 > h { h } else { y0 + 16 }
+        let sum = [0u32; 3]
+        let n: u32 = 0
+        for y in y0..y1 { for x in x0..x1 {
+            let p = (y * w + x) * 4
+            if rgba[p + 3] != 0u8 { n += 1; for c in 0..3u64 { sum[c] += rgba[p + c].to_u32() } }
+        } }
+        if n == 0 { hidden[i] = 1u8; continue }
+        if n.to_u64() == (x1 - x0) * (y1 - y0) { continue }
+        for y in y0..y1 { for x in x0..x1 {
+            let p = (y * w + x) * 4
+            if rgba[p + 3] == 0u8 { for c in 0..3u64 { rgba[p + c] = (sum[c] / n).to_u8() } }
+        } }
+    }
+    hidden
+}
+
+/// Encode planes as a VP8 key frame of `w` x `h` pixels, the payload of a `VP8 ` chunk. `simple`
+/// limits what the predictors can take: 1 predicts luma whole only, 2 allows only averages. Returns
+/// nothing if they still take more than a file can hold.
+@overflow(wrap)
+priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32, effort: u32, simple: u32) -> Vec<u8> {
     let made = logs_new()
     let index = index_of(quality)
     let t = tuning_of(index, effort)
@@ -428,7 +457,12 @@ priv fn encode_frame(planes: Planes, w: u64, h: u64, quality: f32, effort: u32) 
 
             // Luma, whole.
             choice.score = 0xffffffffffffffff
-            if t.thorough {
+            let unseen = hidden.len() > 0 && hidden[my * across + mx] != 0u8
+            if unseen || simple > 1 {
+                predict_square(BY_DC, px, LUMA, 16, my > 0, mx > 0, mut pred)
+                if unseen { whole = pred; choice.whole = true; choice.mode = BY_DC; for i in 0..25u64 { choice.ends[i] = 0 } }
+                else { try_whole(BY_DC, src, pred, t, r, above, beside, mut whole, mut choice) }
+            } else if t.thorough {
                 let made_ = [0u8; 864]
                 for m in 0..4u32 {
                     predict_square(m, px, LUMA, 16, my > 0, mx > 0, mut pred)
@@ -447,7 +481,8 @@ priv fn encode_frame(planes: Planes, w: u64, h: u64, quality: f32, effort: u32) 
                 try_whole(mode, src, pred, t, r, above, beside, mut whole, mut choice)
             }
             // Luma in small blocks.
-            try_small(src, mut px, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, choice.score, mut other)
+            other.score = 0xffffffffffffffff
+            if !unseen && simple == 0 { try_small(src, mut px, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, choice.score, mut other) }
             if other.score < choice.score {
                 for i in 0..256u64 { choice.levels[i] = other.levels[i] }
                 for i in 0..16u64 { choice.ends[i] = other.ends[i] }
@@ -461,7 +496,8 @@ priv fn encode_frame(planes: Planes, w: u64, h: u64, quality: f32, effort: u32) 
 
             // Chroma.
             let mode: u32 = 0
-            if t.thorough {
+            if unseen || simple > 1 { mode = BY_DC }
+            else if t.thorough {
                 let least: u64 = 0xffffffffffffffff
                 for m in 0..4u32 {
                     predict_square(m, px, CHROMA_U, 8, my > 0, mx > 0, mut pred)
@@ -480,7 +516,13 @@ priv fn encode_frame(planes: Planes, w: u64, h: u64, quality: f32, effort: u32) 
             }
             predict_square(mode, px, CHROMA_U, 8, my > 0, mx > 0, mut pred)
             predict_square(mode, px, CHROMA_V, 8, my > 0, mx > 0, mut pred)
-            try_colour(mode, src, pred, t, r, above, beside, mut px, mut choice)
+            if unseen {
+                choice.colour = mode
+                for y in 0..8u64 { for x in 0..8u64 {
+                    px[CHROMA_U + y * SPAN8 + x] = pred[CHROMA_U + y * SPAN8 + x]
+                    px[CHROMA_V + y * SPAN8 + x] = pred[CHROMA_V + y * SPAN8 + x]
+                } }
+            } else { try_colour(mode, src, pred, t, r, above, beside, mut px, mut choice) }
 
             // Send it.
             let some = false
@@ -591,6 +633,8 @@ priv fn encode_frame(planes: Planes, w: u64, h: u64, quality: f32, effort: u32) 
         }
     }
     let head = coder_finish(move c)
+    // The file has 19 bits for this size.
+    if head.len() >= 1 << 19 { return [] }
     let c = coder_new(tokens.list.len() / 8 + 1024)
     for t in tokens.list {
         let v = t.to_u32()
@@ -613,8 +657,19 @@ priv fn encode_frame(planes: Planes, w: u64, h: u64, quality: f32, effort: u32) 
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encode RGB pixels, given as RGBA, as a lossy WebP bitstream. Quality goes from 0 to 100.
+/// Encode the colours of RGBA pixels as a lossy VP8 bitstream. Quality goes from 0 to 100. Alpha isn't
+/// stored, but nothing is spent on fully transparent pixels.
 pub fn encode_lossy(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32) -> Vec<u8>
     requires w > 0 && h > 0 && w <= MAX_LOSSY_SIDE && h <= MAX_LOSSY_SIDE && rgba.len() == w * h * 4 {
-    encode_frame(planes_of(rgba, w, h), w, h, quality, effort)
+    let hidden: Vec<u8> = []
+    let planes = if see_through(rgba) {
+        let copy = rgba.to_vec()
+        hidden = hide(mut copy.view_of_mut(), w, h)
+        planes_of(copy.view_of(), w, h)
+    } else { planes_of(rgba, w, h) }
+    for simple in 0..3u32 {
+        let out = encode_frame(planes, hidden.view_of(), w, h, quality, effort, simple)
+        if out.len() > 0 { return out }
+    }
+    []
 }

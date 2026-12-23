@@ -1,0 +1,175 @@
+namespace bwebp
+
+/// Stands for lossless where a quality from 0 to 100 is expected.
+pub const LOSSLESS: u32 = 101
+
+/// How to encode a picture or a frame. `exact` keeps the colour of fully transparent pixels, which
+/// only lossless pictures can.
+@derive(Copy)
+pub struct Options { quality: u32, effort: u32, exact: bool }
+
+@overflow(wrap)
+priv fn put_chunk(mut out: std.bytes.Bytes, name: view str, data: [u8]) {
+    out.push_str(name)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    if data.len() & 1 != 0 { out.push_byte(0u8) }
+}
+
+/// Put chunks into a WebP file.
+@overflow(wrap)
+priv fn riff(chunks: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(chunks.len() + 12)
+    out.push_str("RIFF")
+    out.push_u32_le((chunks.len() + 4).to_u32())
+    out.push_str("WEBP")
+    out.push_bytes(chunks)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The header for files with alpha beside a lossy picture, or with frames.
+@overflow(wrap)
+priv fn put_header(mut out: std.bytes.Bytes, w: u64, h: u64, flags: u32) {
+    out.push_str("VP8X")
+    out.push_u32_le(10)
+    out.push_u32_le(flags)
+    out.push_u24_le((w - 1).to_u32())
+    out.push_u24_le((h - 1).to_u32())
+}
+
+@overflow(wrap)
+priv fn see_through(rgba: [u8]) -> bool {
+    for i in 0..rgba.len() / 4 { if rgba[i * 4 + 3] != 255u8 { return true } }
+    false
+}
+
+/// The chunks of one picture: `VP8L`, or `VP8 ` with an `ALPH` in front if it has any transparency.
+@overflow(wrap)
+priv fn picture(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    if how.quality >= LOSSLESS {
+        put_chunk(mut out, "VP8L", encode(rgba, w, h, how.exact, how.effort).view_of())
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if !see_through(rgba) {
+        put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), how.effort).view_of())
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    // Alpha is stored as the green of a lossless picture without its 5-byte header.
+    let alpha: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    for i in 0..w * h { alpha[i * 4 + 1] = rgba[i * 4 + 3]; alpha[i * 4 + 3] = 255u8 }
+    let stream = encode(alpha.view_of(), w, h, true, how.effort)
+    let kept = std.bytes.Bytes.with_capacity(stream.len())
+    kept.push_byte(1u8)
+    kept.push_bytes(stream.view_of()[5..stream.len()])
+    put_chunk(mut out, "ALPH", kept.view_of())
+    put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), how.effort).view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The largest side a picture may have.
+pub fn largest(how: Options) -> u64 { if how.quality >= LOSSLESS { MAX_SIDE } else { MAX_LOSSY_SIDE } }
+
+/// Encode RGBA pixels as a WebP file.
+@overflow(wrap)
+pub fn still(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8>
+    requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
+    let made = picture(rgba, w, h, how)
+    if how.quality >= LOSSLESS || !see_through(rgba) { return riff(made.view_of()) }
+    let out = std.bytes.Bytes.with_capacity(made.len() + 18)
+    put_header(mut out, w, h, 0x10)
+    out.push_bytes(made.view_of())
+    riff(out.view_of())
+}
+
+/// An `ANMF` chunk that turns the picture `before` into `now` and shows it for `ms` milliseconds.
+/// Without `before` it holds the whole picture. Empty if both are the same.
+@overflow(wrap)
+pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> Vec<u8>
+    requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && now.len() == w * h * 4 && (before.len() == 0 || before.len() == now.len()) {
+    let left: u64 = 0
+    let top: u64 = 0
+    let right = w
+    let bottom = h
+    let first = before.len() == 0
+    // Pixels can only be left alone by blending, which needs all the others to be opaque.
+    let blend = !first
+    if !first {
+        left = w
+        top = h
+        right = 0
+        bottom = 0
+        for y in 0..h {
+            let from = y * w * 4
+            if before[from..from + w * 4] == now[from..from + w * 4] { continue }
+            for x in 0..w {
+                let i = from + x * 4
+                if std.bytes.load_u32_le(before, i) == std.bytes.load_u32_le(now, i) { continue }
+                if x < left { left = x }
+                if x >= right { right = x + 1 }
+                if now[i + 3] != 255u8 { blend = false }
+            }
+            if top == h { top = y }
+            bottom = y + 1
+        }
+        if right == 0 { return [] }
+        // Frames can only start at even places.
+        left &= 0xfffffffffffffffe
+        top &= 0xfffffffffffffffe
+    }
+    let fw = right - left
+    let fh = bottom - top
+    let part: Vec<u8> = Vec.with_capacity(fw * fh * 4)
+    for y in top..bottom { part.push_bytes(now[(y * w + left) * 4..(y * w + right) * 4]) }
+    let lossless = how.quality >= LOSSLESS
+    let whole: Vec<u8> = []
+    if blend {
+        if lossless && how.effort > 1 { whole = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: how.effort, exact: true }) }
+        // Lossy frames leave whole macroblocks alone, lossless ones single pixels.
+        let size: u64 = if lossless { 1 } else { 16 }
+        let across = (fw + size - 1) / size
+        let moved: Vec<u8> = Vec.filled(across, 0u8)
+        let kept = false
+        for row in 0..(fh + size - 1) / size {
+            let end = if (row + 1) * size > fh { fh } else { (row + 1) * size }
+            for x in 0..across { moved[x] = 0u8 }
+            for y in row * size..end { for x in 0..fw {
+                let i = ((top + y) * w + left + x) * 4
+                if std.bytes.load_u32_le(before, i) != std.bytes.load_u32_le(now, i) { moved[x / size] = 1u8 }
+            } }
+            for y in row * size..end { for x in 0..fw {
+                if moved[x / size] != 0u8 { continue }
+                kept = true
+                for c in 0..4u64 { part[(y * fw + x) * 4 + c] = 0u8 }
+            } }
+        }
+        blend = kept
+    }
+    let made = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: how.effort, exact: !blend && how.exact })
+    if whole.len() > 0 && whole.len() <= made.len() { made = move whole; blend = false }
+    let data = std.bytes.Bytes.with_capacity(made.len() + 16)
+    data.push_u24_le((left / 2).to_u32())
+    data.push_u24_le((top / 2).to_u32())
+    data.push_u24_le((fw - 1).to_u32())
+    data.push_u24_le((fh - 1).to_u32())
+    data.push_u24_le(ms & 0xffffff)
+    data.push_byte(if blend { 0u8 } else { 2u8 })
+    data.push_bytes(made.view_of())
+    let out = std.bytes.Bytes.with_capacity(data.len() + 8)
+    put_chunk(mut out, "ANMF", data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Put the chunks made by `frame` into an animated WebP file that plays `loops` times, or forever if
+/// that is 0.
+@overflow(wrap)
+pub fn animation(frames: [u8], w: u64, h: u64, loops: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(frames.len() + 32)
+    put_header(mut out, w, h, 0x12)
+    out.push_str("ANIM")
+    out.push_u32_le(6)
+    out.push_u32_le(0)
+    out.push_u16_le((loops & 0xffff).to_u16())
+    out.push_bytes(frames)
+    riff(out.view_of())
+}

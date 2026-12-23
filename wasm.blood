@@ -16,3 +16,48 @@ pub fn encode_into(mut data: [u8], w: u32, h: u32, exact: u32, effort: u32) -> u
     for i in 0..n { data[i] = from[i] }
     n.to_u32()
 }
+
+@inline(always)
+priv fn give(made: Vec<u8>, mut data: [u8]) -> u32 {
+    let n = made.len()
+    if n > data.len() { return 0 }
+    let from = made.view_of()
+    for i in 0..n { data[i] = from[i] }
+    n.to_u32()
+}
+
+@overflow(wrap)
+priv fn asked(quality: u32, effort: u32, exact: u32) -> Options { Options { quality: if quality > LOSSLESS { LOSSLESS } else { quality }, effort, exact: exact != 0 } }
+
+/// Encode the RGBA pixels at the start of `data` as a WebP file and write it over them. A quality of
+/// 101 is lossless. Returns the file's size, or 0 if the sizes don't fit. `data` needs 65536 bytes
+/// more than the pixels.
+@export("bwebp_file")
+@overflow(wrap)
+pub fn file_into(mut data: [u8], w: u32, h: u32, quality: u32, effort: u32, exact: u32) -> u32 {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let how = asked(quality, effort, exact)
+    if width == 0 || height == 0 || width > largest(how) || height > largest(how) { return 0 }
+    let size = width * height * 4
+    if data.len() < size + 65536 { return 0 }
+    let made = still(data[0..size], width, height, how)
+    give(made, mut data)
+}
+
+/// Encode a frame of an animation: `data` starts with its RGBA pixels and, if `follows` isn't 0, those
+/// of the frame before. Writes an `ANMF` chunk over them and returns its size, or 0 if nothing changed
+/// or the sizes don't fit. `data` needs 65536 bytes more than the pixels.
+@export("bwebp_frame")
+@overflow(wrap)
+pub fn frame_into(mut data: [u8], w: u32, h: u32, follows: u32, ms: u32, quality: u32, effort: u32, exact: u32) -> u32 {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let how = asked(quality, effort, exact)
+    if width == 0 || height == 0 || width > largest(how) || height > largest(how) { return 0 }
+    let size = width * height * 4
+    let used = if follows != 0 { size * 2 } else { size }
+    if data.len() < used + 65536 { return 0 }
+    let made = frame(data[size..used], data[0..size], width, height, ms, how)
+    give(made, mut data)
+}
