@@ -1261,8 +1261,7 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
                 made = if given.again == 0 && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) } else { matches(tb, held, n, w, price, effort.depth, if way.last { 0 } else { 256 }, modes.view_of(), false, true, mut room[0..slots], mut tokens) }
             }
         } else {
-            // Predicted pixels rarely repeat for long, so further places in a chain are no better.
-            let near: u64 = if given.again == 1 { 2 } else if given.again > 1 { 8 } else { effort.depth }
+            let near: u64 = if given.again > 0 { 8 } else { effort.depth }
             guess_prices(logs, held, w, h, mut price)
             sample_prices(tb, logs, held, w, h, 6, 16, effort.hard, modes.view_of(), mut price, mut room[0..slots], mut tokens)
             made = if given.again == 0 && way.small && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) }

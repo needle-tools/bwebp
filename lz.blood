@@ -399,7 +399,8 @@ priv fn split_into(tb: u64, px: [u8], n: u64, w: u64, price: [u32], deepest: u64
             // Something longer may start here.
             noise = 0
         }
-        let depth: u64 = if dull { 0 } else if noise < 32 { deepest } else if deepest < 4 { deepest } else { 4 }
+        // Predicted pixels rarely repeat for long, except right after a good copy.
+        let depth: u64 = if dull { 0 } else if deepest == 8 && noise > 1 { 2 } else if noise < 32 { deepest } else if deepest < 4 { deepest } else { 4 }
         // The place in the table for this pixel, or none for flat stretches.
         let flat = i + 4 > n || plain4(px, i)
         let slot = if flat || dull { 0u64 } else { hash4(px, i) & mask }
