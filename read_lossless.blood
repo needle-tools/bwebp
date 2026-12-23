@@ -693,7 +693,7 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
     if n * 4 / many < look { look = n * 4 / many }
     let k: u64 = if look < 3000 { 7 } else if look < 12000 { 8 } else if look < 40000 { 9 } else if look < 160000 { 10 } else { 12 }
     // They should fit in the first cache.
-    while k > 9 && many << k > 12000 { k -= 1 }
+    while k > 9 && many << k > 24000 { k -= 1 }
     let hits: u64 = 0
     let green = 280 + (if cache_bits > 0 { 1u64 << cache_bits } else { 0 })
     let groups: Vec<Group> = Vec.with_capacity(many)
