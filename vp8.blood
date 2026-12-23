@@ -68,48 +68,18 @@ priv fn second_halves(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
     std.simd.i16x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
 }
 
-/// Steps of turning two 4x4 blocks side by side: single lanes, then pairs.
 @inline(always)
-priv fn turn_even(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = std.simd.i16x8.to_array(x)
-    let b = std.simd.i16x8.to_array(y)
-    std.simd.i16x8.from_array([a[0], b[0], a[2], b[2], a[4], b[4], a[6], b[6]])
+priv fn as_words(v: simd<i16, 8>) -> simd<u32, 4> {
+    let b = [0u8; 16]
+    std.simd.i16x8.store(v, mut b, 0)
+    std.simd.u32x4.load(b, 0)
 }
 
 @inline(always)
-priv fn turn_odd(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = std.simd.i16x8.to_array(x)
-    let b = std.simd.i16x8.to_array(y)
-    std.simd.i16x8.from_array([a[1], b[1], a[3], b[3], a[5], b[5], a[7], b[7]])
-}
-
-@inline(always)
-priv fn turn_left(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = std.simd.i16x8.to_array(x)
-    let b = std.simd.i16x8.to_array(y)
-    std.simd.i16x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
-}
-
-@inline(always)
-priv fn turn_right(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = std.simd.i16x8.to_array(x)
-    let b = std.simd.i16x8.to_array(y)
-    std.simd.i16x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
-}
-
-/// The same for bytes.
-@inline(always)
-priv fn mesh_low8(x: simd<u8, 16>, y: simd<u8, 16>) -> simd<u8, 16> {
-    let a = std.simd.u8x16.to_array(x)
-    let b = std.simd.u8x16.to_array(y)
-    std.simd.u8x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]])
-}
-
-@inline(always)
-priv fn mesh_high8(x: simd<u8, 16>, y: simd<u8, 16>) -> simd<u8, 16> {
-    let a = std.simd.u8x16.to_array(x)
-    let b = std.simd.u8x16.to_array(y)
-    std.simd.u8x16.from_array([a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]])
+priv fn as_lanes(v: simd<u32, 4>) -> simd<i16, 8> {
+    let b = [0u8; 16]
+    std.simd.u32x4.store(v, mut b, 0)
+    std.simd.i16x8.load(b, 0)
 }
 
 /// Coefficients in the order they are sent, and back.
@@ -219,14 +189,27 @@ priv fn sizes_added(v: Pair) -> u32 { std.simd.i16x8.reduce_add(size_of_each(v.a
 @overflow(wrap)
 priv fn fold(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { even_lanes(a, b) + odd_lanes(a, b) }
 
+/// Turn two blocks. The first step is done with shifts, as the compiler would merge two steps of
+/// moving lanes into one that takes three times as long.
 @inline(always)
 @overflow(wrap)
 priv fn turn(r: Rows) -> Rows {
-    let a = turn_even(r.a, r.b)
-    let b = turn_odd(r.a, r.b)
-    let c = turn_even(r.c, r.d)
-    let d = turn_odd(r.c, r.d)
-    Rows { a: turn_left(a, c), b: turn_left(b, d), c: turn_right(a, c), d: turn_right(b, d) }
+    let half = std.simd.u32x4.splat(16u32)
+    let low = std.simd.u32x4.splat(0xffffu32)
+    let p = as_words(r.a)
+    let q = as_words(r.b)
+    let s = as_words(r.c)
+    let t = as_words(r.d)
+    let a = std.simd.u32x4.to_array((p & low) | (q << half))
+    let b = std.simd.u32x4.to_array((p >> half) | (q & ~low))
+    let c = std.simd.u32x4.to_array((s & low) | (t << half))
+    let d = std.simd.u32x4.to_array((s >> half) | (t & ~low))
+    Rows {
+        a: as_lanes(std.simd.u32x4.from_array([a[0], c[0], a[2], c[2]]))
+        b: as_lanes(std.simd.u32x4.from_array([b[0], d[0], b[2], d[2]]))
+        c: as_lanes(std.simd.u32x4.from_array([a[1], c[1], a[3], c[3]]))
+        d: as_lanes(std.simd.u32x4.from_array([b[1], d[1], b[3], d[3]]))
+    }
 }
 
 /// `x` and `y` times a constant each, plus `more`, shifted down.
