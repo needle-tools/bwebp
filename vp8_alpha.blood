@@ -1,0 +1,118 @@
+namespace bwebp
+
+// The alpha of lossy pictures, which is stored apart from them.
+
+/// 16 values from `data`, whose `step` is 1 or 4 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn sixteen(data: [u8], at: u64, step: u64) -> simd<u8, 16> {
+    if step == 1 { return load(data, at) }
+    let a = halve(load(data, at - 1), load(data, at + 15), 1)
+    let b = halve(load(data, at + 31), load(data, at + 47), 1)
+    halve(a, b, 0)
+}
+
+/// The even bytes of `a`, then those of `b`, or the odd ones if `odd` is 1.
+@inline(always)
+@overflow(wrap)
+priv fn halve(a: simd<u8, 16>, b: simd<u8, 16>, odd: u64) -> simd<u8, 16> {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    let out = [0u8; 16]
+    for i in 0..8u64 { out[i] = x[i * 2 + odd]; out[i + 8] = y[i * 2 + odd] }
+    std.simd.u8x16.from_array(out)
+}
+
+/// Every lane plus all before it.
+@inline(always)
+@overflow(wrap)
+priv fn running_sum(v: simd<u8, 16>) -> simd<u8, 16> {
+    let none = splat(0u8)
+    let a = v + std.simd.u8x16.alignr(none, v, 15)
+    let b = a + std.simd.u8x16.alignr(none, a, 14)
+    let c = b + std.simd.u8x16.alignr(none, b, 12)
+    c + std.simd.u8x16.alignr(none, c, 8)
+}
+
+/// Put the alpha of `w` x `h` pixels into `rgba`. It starts at byte 1 of `data`, with `step` bytes from one
+/// value to the next (1 or 4). `filter` tells what was taken from each: 0 nothing, 1 the value to the left,
+/// 2 the one above, 3 a guess from the slope of both.
+@overflow(wrap)
+priv fn put_alpha(data: [u8], step: u64, filter: u32, w: u64, h: u64, mut rgba: [u8]) {
+    // The current row and the one above, from byte 16 on.
+    let row_: Vec<u8> = Vec.filled(w + 32, 0u8)
+    let above_: Vec<u8> = Vec.filled(w + 32, 0u8)
+    for y in 0..h {
+        let above = above_.view_of()
+        let row = row_.view_of_mut()
+        let at = y * w * step + 1
+        // The first row goes by the pixel to the left, the first column by the one above.
+        let kind = if y == 0 && filter > 0 { 1u32 } else { filter }
+        let v = above[16]
+        let corner = v
+        let x: u64 = 0
+        while x + 16 <= w {
+            let own = sixteen(data, at + x * step, step)
+            let now = own
+            if kind == 1 { now = running_sum(own) + splat(v) }
+            else if kind == 2 { now = own + load(above, x + 16) }
+            else if kind == 3 {
+                let t = load(above, x + 16)
+                let before = std.simd.u8x16.alignr(splat(corner), t, 15)
+                now = running_sum(own) + t + splat(v - corner)
+                // That holds as long as no guess had to be clipped.
+                let left = std.simd.u8x16.alignr(splat(v), now, 15)
+                let up = std.simd.u8x16.sat_sub(t, before)
+                let down = std.simd.u8x16.sat_sub(before, t)
+                let clipped = std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(left, up), down)
+                if ((clipped ^ (left + up - down)) > splat(0u8)).any() {
+                    let one = std.simd.u8x16.to_array(own)
+                    for i in 0..16u64 {
+                        let c = above[x + 16 + i]
+                        v = one[i] + clip(v.to_i32() + c.to_i32() - corner.to_i32())
+                        corner = c
+                        one[i] = v
+                    }
+                    now = std.simd.u8x16.from_array(one)
+                }
+                corner = std.simd.u8x16.to_array(t)[15]
+            }
+            v = std.simd.u8x16.to_array(now)[15]
+            std.simd.u8x16.store(now, mut row, x + 16)
+            // The picture came without any transparency.
+            if ((now ^ splat(255u8)) > splat(0u8)).any() { lay_alpha(now, mut rgba, (y * w + x) * 4) }
+            x += 16
+        }
+        while x < w {
+            let own = data[at + x * step]
+            let t = above[x + 16]
+            if kind == 1 { own = own + v } else if kind == 2 { own = own + t } else if kind == 3 { own = own + clip(v.to_i32() + t.to_i32() - corner.to_i32()) }
+            v = own
+            corner = t
+            row[x + 16] = own
+            rgba[(y * w + x) * 4 + 3] = own
+            x += 1
+        }
+        let t = move above_
+        above_ = move row_
+        row_ = move t
+    }
+}
+
+/// Set the alpha of the 16 pixels at `at`.
+@inline(always)
+@overflow(wrap)
+priv fn lay_alpha(v: simd<u8, 16>, mut rgba: [u8], at: u64) {
+    let twice = zip_low(v, v)
+    lay_four(zip_low2(twice, twice), mut rgba, at)
+    lay_four(zip_high2(twice, twice), mut rgba, at + 16)
+    twice = zip_high(v, v)
+    lay_four(zip_low2(twice, twice), mut rgba, at + 32)
+    lay_four(zip_high2(twice, twice), mut rgba, at + 48)
+}
+
+@inline(always)
+priv fn lay_four(v: simd<u8, 16>, mut rgba: [u8], at: u64) {
+    let keep = std.simd.u8x16.from_array([255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 0u8])
+    std.simd.u8x16.store((load(rgba, at) & keep) | (v & (keep ^ splat(255u8))), mut rgba, at)
+}
