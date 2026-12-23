@@ -816,7 +816,8 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     let other = no_choice()
     let skipped: u64 = 0
     for my in 0..down {
-        if my > 0 {
+        // What levels cost changes little from row to row.
+        if my > 0 && (my & 3 == 0 || my < 4) {
             fit_probs(r, uses_seen(uses), mut probs, mut changed)
             rates_update(mut r, probs)
         }
@@ -1070,11 +1071,11 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
 }
 
 /// Encode the colours of RGBA pixels as a lossy VP8 bitstream. Quality goes from 0 to 100. Alpha isn't
-/// stored, but nothing is spent on fully transparent pixels.
-pub fn encode_lossy(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32) -> Vec<u8>
+/// stored, but nothing is spent on fully transparent pixels, which there are only `if holes`.
+pub fn encode_lossy(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32, holes: bool) -> Vec<u8>
     requires w > 0 && h > 0 && w <= MAX_LOSSY_SIDE && h <= MAX_LOSSY_SIDE && rgba.len() == w * h * 4 {
     let hidden: Vec<u8> = []
-    let planes = if see_through(rgba) {
+    let planes = if holes {
         let copy = rgba.to_vec()
         hidden = hide(mut copy.view_of_mut(), w, h)
         planes_of(copy.view_of(), w, h)
