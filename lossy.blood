@@ -14,8 +14,8 @@ priv struct Tuning {
     worth: u32
     /// 4x4 predictors tried in full, and whether every predictor of whole blocks is.
     tries: u64, thorough: bool
-    /// Whether to weigh every level's cost, for the blocks that are kept or for all that are tried.
-    refined: bool, refined_tries: bool
+    /// Whether to weigh what every level of the blocks that are kept costs.
+    refined: bool
 }
 
 /// RGBA pixels as VP8's planes. Chroma is the average of four pixels.
@@ -94,10 +94,9 @@ priv fn tuning_of(index: u64, effort: u32) -> Tuning {
         means: steps_of(dc * 2, if means < 8 { 8 } else { means }, 96, 108)
         colour: steps_of(colour, STEP_AC[finer].to_i32(), 110, 115)
         worth: (2 * ac * ac / 128 + 1).to_u32()
-        tries: if effort == 0 { 1 } else if effort == 1 { 3 } else { 10 }
+        tries: if effort == 0 { 1 } else if effort == 1 { 3 } else { 4 }
         thorough: effort > 1
         refined: effort > 0
-        refined_tries: effort > 1
     }
 }
 
@@ -249,6 +248,7 @@ priv fn try_small(src: [u8], sides: [u8; 256], mut px: [u8], t: Tuning, r: Rates
         for m in 0..10u64 { guess[m] = rough[m].to_u32() * 256 + rates[m] * light }
         let near = (a.flags[x] + l.flags[y]).to_u64()
         let best: u64 = 0xffffffffffffffff
+        let cost: u64 = 0
         let kept = [0i32; 16]
         let mode: u64 = 0
         for _ in 0..t.tries {
@@ -259,24 +259,27 @@ priv fn try_small(src: [u8], sides: [u8; 256], mut px: [u8], t: Tuning, r: Rates
             transform(left_by(sides, b, preds, m), mut c)
             let was = c
             let levels = [0i16; 16]
-            let end = if t.refined_tries { refine(mut c, t.luma, r, WHOLE, 0, near, 64, worth.to_i64(), mut levels) } else { quantize(mut c, t.luma, 0, mut levels) }
-            let score = squared(was, c).to_u64() * 64 + (rates[m] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth
+            let end = quantize(mut c, t.luma, 0, mut levels)
+            // Squared errors alone would favour blurry predictions.
+            let full = squared(was, c).to_u64() * 64 + (rates[m] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth
+            let score = full + rough[m].to_u64() * t.luma.ac.to_u64() * 16
             if score < best {
                 best = score
+                cost = full
                 kept = c
                 mode = m
                 keep(mut choice, b, levels, end)
             }
         }
-        if t.refined && !t.refined_tries {
+        if t.refined {
             transform(left_by(sides, b, preds, mode), mut kept)
             let was = kept
             let levels = [0i16; 16]
             let end = refine(mut kept, t.luma, r, WHOLE, 0, near, 64, worth.to_i64(), mut levels)
             keep(mut choice, b, levels, end)
-            best = squared(was, kept).to_u64() * 64 + (rates[mode] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth
+            cost = squared(was, kept).to_u64() * 64 + (rates[mode] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth
         }
-        total += best
+        total += cost
         choice.small[b] = mode.to_u8()
         if total >= limit { choice.score = 0xffffffffffffffff; return }
         let used = [0u8; 16]
@@ -371,9 +374,6 @@ priv fn hide(mut rgba: [u8], w: u64, h: u64) -> Vec<u8> {
     hidden
 }
 
-/// How far apart the step indexes of busy and flat macroblocks may be.
-const SPREAD: u64 = 12
-
 /// Sort macroblocks into four segments by how busy they are and set the step index of each around
 /// `index`. Errors hide in busy ones, so those get coarser steps.
 @overflow(wrap)
@@ -400,7 +400,9 @@ priv fn segment(planes: Planes, hidden: [u8], logs: [u32], index: u64, mut which
         sum += busy[i].to_u64()
         seen += 1
     }
-    if seen == 0 || SPREAD == 0 { return [index; 4] }
+    if seen == 0 { return [index; 4] }
+    // How far apart the step indexes may be. High qualities show more of the difference.
+    let spread = (10 + index / 4).to_i64()
     let mean = (sum / seen).to_i64()
     // Segments are 2 binary orders apart, with their middle at the mean.
     let total = [0i64; 4]
@@ -415,8 +417,8 @@ priv fn segment(planes: Planes, hidden: [u8], logs: [u32], index: u64, mut which
     let out = [index; 4]
     for k in 0..4u64 {
         if count[k] == 0 { continue }
-        let half = SPREAD.to_i64() / 2
-        let by = total[k] / count[k] * SPREAD.to_i64() / 2048
+        let half = spread / 2
+        let by = total[k] / count[k] * spread / 2048
         let v = index.to_i64() + (if by > half { half } else if by < 0 - half { 0 - half } else { by })
         out[k] = (if v < 0 { 0i64 } else if v > 127 { 127i64 } else { v }).to_u64()
     }
