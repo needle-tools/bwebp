@@ -1,0 +1,49 @@
+namespace bwebp
+
+test "prefix codes follow the VP8L ranges" {
+    for v in 1..5u64 { assert prefix(v).symbol == v - 1 && prefix(v).bits == 0 }
+    // Symbol 4 stands for 5 and 6, symbol 5 for 7 and 8.
+    assert prefix(5).symbol == 4 && prefix(5).bits == 1 && prefix(5).extra == 0
+    assert prefix(8).symbol == 5 && prefix(8).extra == 1
+    assert prefix(4096).symbol == 23
+    assert prefix(1048576).symbol == 39
+}
+
+test "code lengths stay within the limit and form a full code" {
+    // Fibonacci counts would need a code far longer than 15 bits.
+    let counts = [0u32; 30]
+    let a: u32 = 1
+    let b: u32 = 1
+    for i in 0..30u64 { counts[i] = a; let c = a + b; a = b; b = c }
+    for limit in 7..16u32 {
+        let lengths = [0u8; 30]
+        code_lengths(counts, limit, mut lengths)
+        let room: u32 = 0
+        for l in lengths {
+            assert l > 0u8 && l.to_u32() <= limit
+            room += 1u32 << (limit - l.to_u32())
+        }
+        assert room == 1u32 << limit
+    }
+}
+
+test "close pixels get the short distance codes" {
+    assert distance_code(100, 100) == 1
+    assert distance_code(1, 100) == 2
+    assert distance_code(101, 100) == 3
+    assert distance_code(99, 100) == 4
+    assert distance_code(50, 100) == 170
+}
+
+test "a flat picture takes a few dozen bytes" {
+    let rgba: Vec<u8> = Vec.filled(200 * 100 * 4, 255u8)
+    let out = encode(rgba.view_of(), 200, 100, true)
+    assert out[0] == 0x2fu8
+    assert out.len() < 64
+}
+
+test "the file wrapper pads odd streams" {
+    let out = file([1u8, 2u8, 3u8])
+    assert out.len() == 24
+    assert out[4] == 16u8 && out[16] == 3u8 && out[23] == 0u8
+}

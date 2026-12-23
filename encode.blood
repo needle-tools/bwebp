@@ -165,15 +165,62 @@ priv fn dot(a: [u32], b: [u32]) -> u32 {
     sum
 }
 
+/// The symbols a tile uses, as `symbol << 32 | count`. Quiet tiles use few of them, and going
+/// through those beats going through the whole histogram. A busy tile keeps an empty list.
+priv struct Lists { items: Vec<u64>, ends: Vec<u64> }
+
+@overflow(wrap)
+priv fn lists_of(hists: [u32], tiles: u64) -> Lists {
+    let items: Vec<u64> = []
+    let ends: Vec<u64> = Vec.with_capacity(tiles + 1)
+    ends.push(0)
+    for t in 0..tiles {
+        let h = hists[t * TABLE..(t + 1) * TABLE]
+        let start = items.len()
+        let i: u64 = 0
+        while i < TABLE {
+            // Eight counts at a time, most of them zero.
+            let v = std.simd.u32x4.load_slice(h, i) | std.simd.u32x4.load_slice(h, i + 4)
+            if v.reduce_max() > 0 {
+                for k in i..i + 8 { if h[k] > 0 { items.push((k << 32) | h[k].to_u64()) } }
+            }
+            i += 8
+        }
+        if items.len() - start > 256 { items.truncate(start) }
+        ends.push(items.len())
+    }
+    Lists { items, ends }
+}
+
+/// `dot` for tile `t`, by its list if it has one.
+@inline(always)
+@overflow(wrap)
+priv fn tile_dot(hists: [u32], lists: Lists, t: u64, price: [u32]) -> u32 {
+    let list = lists.items.view_of()[lists.ends[t]..lists.ends[t + 1]]
+    if list.len() == 0 { return dot(hists[t * TABLE..(t + 1) * TABLE], price) }
+    let sum: u32 = 0
+    for x in list { sum += (x & 0xffffffff).to_u32() * price[x >> 32] }
+    sum
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tile_add(hists: [u32], lists: Lists, t: u64, mut to: [u32]) {
+    let list = lists.items.view_of()[lists.ends[t]..lists.ends[t + 1]]
+    if list.len() == 0 { add_table(hists[t * TABLE..(t + 1) * TABLE], mut to); return }
+    for x in list { to[x >> 32] += (x & 0xffffffff).to_u32() }
+}
+
 /// Sort tiles into groups that share Huffman codes: spread them by how busy they are, move each
 /// to the group that codes it best, then join groups whose codes don't pay for themselves.
 /// Returns the number of groups; `group[t]` is the group of tile `t`.
 @overflow(wrap)
 priv fn cluster(logs: [u32], hists: [u32], tiles: u64, mut group: [u8], mut merged: Vec<u32>) -> u64 {
     merged.clear()
+    let lists = lists_of(hists, tiles)
     let order: Vec<u64> = Vec.with_capacity(tiles)
     let whole = [0u32; 2112]
-    for t in 0..tiles { add_table(hists[t * TABLE..(t + 1) * TABLE], mut whole) }
+    for t in 0..tiles { tile_add(hists, lists, t, mut whole) }
     let price: Vec<u32> = Vec.filled(TABLE * MAX_GROUPS, 0u32)
     let costs = price.view_of_mut()
     prices(logs, whole, mut costs[0..TABLE])
@@ -181,7 +228,7 @@ priv fn cluster(logs: [u32], hists: [u32], tiles: u64, mut group: [u8], mut merg
         let h = hists[t * TABLE..(t + 1) * TABLE]
         let n: u32 = 0
         for i in 0..RED { n += h[i] }
-        if n > 0 { order.push(((dot(h, costs[0..TABLE]) / n).to_u64() << 32) | t) }
+        if n > 0 { order.push(((tile_dot(hists, lists, t, costs[0..TABLE]) / n).to_u64() << 32) | t) }
     }
     order.sort()
     let used = order.len()
@@ -194,16 +241,15 @@ priv fn cluster(logs: [u32], hists: [u32], tiles: u64, mut group: [u8], mut merg
         for o in order {
             let t = o & 0xffffffff
             let g = group[t].to_u64()
-            add_table(hists[t * TABLE..(t + 1) * TABLE], mut all[g * TABLE..(g + 1) * TABLE])
+            tile_add(hists, lists, t, mut all[g * TABLE..(g + 1) * TABLE])
         }
         if round == 4 { break }
         for g in 0..groups { prices(logs, all[g * TABLE..(g + 1) * TABLE], mut costs[g * TABLE..(g + 1) * TABLE]) }
         for o in order {
             let t = o & 0xffffffff
-            let h = hists[t * TABLE..(t + 1) * TABLE]
             let best: u32 = 0xffffffff
             for g in 0..groups {
-                let c = dot(h, costs[g * TABLE..(g + 1) * TABLE])
+                let c = tile_dot(hists, lists, t, costs[g * TABLE..(g + 1) * TABLE])
                 if c < best { best = c; group[t] = g.to_u8() }
             }
         }
