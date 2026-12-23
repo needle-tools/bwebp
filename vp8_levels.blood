@@ -288,7 +288,8 @@ priv fn read_blocks(mut from: Reader, data: [u8], probs: [u8; 4096], links: [u64
         side = (side & 255) | some
         if n > 0 {
             let m = [0i32; 16]
-            for i in 0..16u64 { m[i] = c[(i >> 2) * 16 + (i & 3)].to_i32() * (if i == 0 { s[2] } else { s[3] }); c[(i >> 2) * 16 + (i & 3)] = 0i16 }
+            // In damaged files these may not fit in 16 bits. Then only the lower ones count, as in libwebp.
+            for i in 0..16u64 { m[i] = (c[(i >> 2) * 16 + (i & 3)].to_i32() * (if i == 0 { s[2] } else { s[3] })).to_i16().to_i32(); c[(i >> 2) * 16 + (i & 3)] = 0i16 }
             let back = [0i32; 16]
             means_back(m, mut back)
             for b in 0..16u64 {

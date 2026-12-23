@@ -147,6 +147,7 @@ priv fn span_of(mode: u32, late: bool, px: [u8], stride: u64, row: u64, from: u6
 }
 
 /// Residuals for the bytes `from..to` of one row. Up to 12 bytes after `to` are overwritten too.
+@inline(always)
 priv fn residual_span(mode: u32, late: bool, px: [u8], stride: u64, row: u64, from: u64, to: u64, mut out: [u8]) {
     match mode {
         0 => span_of(0, late, px, stride, row, from, to, mut out),
@@ -353,17 +354,15 @@ priv fn quotient(a: i64, b: i64) -> i64 {
 /// A tile's colours are mixed when that saves at least 1 / 2^MIX_GAIN of its bits.
 const MIX_GAIN: u32 = 6
 
-/// Decorrelate the colours of every predicted tile of `px`, which holds residuals. The factors come
-/// from a least-squares fit and are kept only where they save bits. `mixes` receives the
-/// transform's own picture. Returns how many tiles use it.
+/// How to decorrelate the colours of every predicted tile of `px`, which holds residuals. The factors
+/// come from a least-squares fit and are kept only where they save bits. `mixes` receives the rows of
+/// the transform's own picture from `top` on.
 @overflow(wrap)
-priv fn mix_colours(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], mut mixes: [u8]) -> u64 {
+priv fn choose_mixes(tb: u64, px: [u8], w: u64, h: u64, modes: [u8], top: u64, mut mixes: [u8]) {
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
-    let th = (h + side - 1) >> tb
-    let used: u64 = 0
-    for t in 0..tw * th { mixes[t * 4 + 3] = 255u8 }
-    for ty in 0..th {
+    for t in 0..mixes.len() / 4 { mixes[t * 4 + 3] = 255u8 }
+    for ty in top..top + mixes.len() / 4 / tw {
         let y0 = ty * side
         let y1 = if y0 + side < h { y0 + side } else { h }
         for tx in 0..tw {
@@ -409,35 +408,52 @@ priv fn mix_colours(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], mut mixe
                 y += 4
             }
             if after.reduce_add() + (before.reduce_add() >> MIX_GAIN) + 8 >= before.reduce_add() { continue }
-            for row in y0..y1 {
-                let at = (row * w + x0) * 4
-                let end = (row * w + x1) * 4
-                while at < end {
-                    std.simd.u8x32.store(mixed8(std.simd.u8x32.load(px, at), by_green, by_red), mut px, at)
-                    at += 32
-                }
-            }
+            let t = t - top * tw
             mixes[t * 4] = (m.red & 255).to_u8()
             mixes[t * 4 + 1] = (m.blue & 255).to_u8()
             mixes[t * 4 + 2] = (m.blue_red & 255).to_u8()
-            used += 1
         }
     }
-    used
 }
+
+/// Mix the colours of `px`, the rows from `top` on, a multiple of a tile's side.
+@overflow(wrap)
+priv fn mix_colours(tb: u64, mut px: [u8], w: u64, top: u64, mixes: [u8]) {
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
+    for row in 0..px.len() / (w * 4) {
+        let tiles = ((top + row) >> tb) * tw
+        for tx in 0..tw {
+            let v = pixel(mixes, tiles + tx)
+            if (v & 0xffffff) == 0 { continue }
+            let x0 = tx * side
+            let x1 = if x0 + side < w { x0 + side } else { w }
+            let (by_green, by_red) = factors(Mix { red: signed8(v), blue: signed8(v >> 8), blue_red: signed8(v >> 16) })
+            let at = (row * w + x0) * 4
+            let end = (row * w + x1) * 4
+            while at < end {
+                std.simd.u8x32.store(mixed8(std.simd.u8x32.load(px, at), by_green, by_red), mut px, at)
+                at += 32
+            }
+        }
+    }
+}
+
+/// The lowest byte of `v` as a signed number.
+@inline(always)
+@overflow(wrap)
+priv fn signed8(v: u32) -> i64 { let k = (v & 255).to_i64(); if k > 127 { k - 256 } else { k } }
 
 /// Pick a predictor per tile. `raw[t]` is what tile `t` costs in 1/256 bits without one; a tile
 /// that already compresses well keeps mode 0, which leaves its pixels matchable.
-/// Returns how many tiles are predicted.
+/// `modes` are those of the rows of tiles from `top` on.
 @overflow(wrap)
-priv fn choose_modes(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool, mut modes: [u8]) -> u64 {
+priv fn choose_modes(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool, top: u64, mut modes: [u8]) {
     let stride = w * 4
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
-    let th = (h + side - 1) >> tb
-    let picked: u64 = 0
-    let last: u32 = 12
-    for ty in 0..th {
+    for ty in top..top + modes.len() / tw {
+        let last: u32 = 12
         let y0 = if ty == 0 { 1u64 } else { ty * side }
         let y1 = if (ty + 1) * side < h { (ty + 1) * side } else { h }
         for tx in 0..tw {
@@ -463,12 +479,56 @@ priv fn choose_modes(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, l
             // A channel costs about its bit length, plus a little to say which length it is.
             let bits = (best.to_u64() * 256 + sampled * 256 * 3) * area / sampled
             if bits < raw[t] {
-                modes[t] = mode.to_u8()
-                picked += 1
+                modes[t - top * tw] = mode.to_u8()
             }
         }
     }
-    picked
+}
+
+/// The same for `part`, the rows from `top` on, a multiple of a tile's side. `above` is the row before
+/// them as it was.
+@overflow(wrap)
+priv fn residuals_part(tb: u64, mut part: [u8], w: u64, top: u64, above: [u8], modes: [u8], late: bool) {
+    let stride = w * 4
+    let rows = part.len() / stride
+    // Two rows with room for whole vectors after them.
+    let held: Vec<u8> = Vec.filled(stride * 2 + PAD, 0u8)
+    let two = held.view_of_mut()
+    let room: Vec<u8> = Vec.filled(stride + PAD, 0u8)
+    let line = room.view_of_mut()
+    let y = rows
+    while y > 0 {
+        y -= 1
+        let row = y * stride
+        if y > 0 { for i in 0..stride * 2 { two[i] = part[row - stride + i] } }
+        else {
+            for i in 0..stride { two[i] = above[i] }
+            for i in 0..stride { two[stride + i] = part[i] }
+        }
+        residual_row(tb, two, w, top + y, stride, modes, late, mut line)
+        for i in 0..stride { part[row + i] = line[i] }
+    }
+}
+
+/// The residuals of row `y`, not the first one, which starts at byte `at` of `from` after the row above.
+@inline(always)
+@overflow(wrap)
+priv fn residual_row(tb: u64, from: [u8], w: u64, y: u64, at: u64, modes: [u8], late: bool, mut line: [u8]) {
+    let stride = w * 4
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
+    residual_span(2, late, from, stride, at, 0, 4, mut line)
+    let tiles = (y >> tb) * tw
+    let x: u64 = 1
+    while x < w {
+        let tx = x >> tb
+        let mode = modes[tiles + tx]
+        let end = tx + 1
+        while end < tw && modes[tiles + end] == mode { end += 1 }
+        let x1 = if end * side < w { end * side } else { w }
+        residual_span(mode.to_u32(), late, from, stride, at, x * 4, x1 * 4, mut line)
+        x = x1
+    }
 }
 
 /// Replace the picture by what its predictors get wrong. That goes from the last row up, because
@@ -476,8 +536,6 @@ priv fn choose_modes(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, l
 @overflow(wrap)
 priv fn residuals(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], late: bool) {
     let stride = w * 4
-    let side: u64 = 1 << tb
-    let tw = (w + side - 1) >> tb
     let room: Vec<u8> = Vec.filled(stride + PAD, 0u8)
     let line = room.view_of_mut()
     let y = h
@@ -492,18 +550,7 @@ priv fn residuals(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], late: bool
             std.simd.u8x16.store(residual4(0, late, from, 0, stride), mut line, 0)
             residual_span(1, late, from, stride, at, 4, stride, mut line)
         } else {
-            residual_span(2, late, from, stride, at, 0, 4, mut line)
-            let tiles = (y >> tb) * tw
-            let x: u64 = 1
-            while x < w {
-                let tx = x >> tb
-                let mode = modes[tiles + tx]
-                let end = tx + 1
-                while end < tw && modes[tiles + end] == mode { end += 1 }
-                let x1 = if end * side < w { end * side } else { w }
-                residual_span(mode.to_u32(), late, from, stride, at, x * 4, x1 * 4, mut line)
-                x = x1
-            }
+            residual_row(tb, from, w, y, at, modes, late, mut line)
         }
         let row = y * stride
         for i in 0..stride { px[row + i] = line[i] }

@@ -512,6 +512,22 @@ priv fn quick_into(px: [u8], n: u64, w: u64, price: [u32], mut cache: [u32], mut
                 }
             }
         }
+        // Where the copy ends, look for an earlier place that goes on alike, and take all of it from there.
+        let tries: u64 = 0
+        while best >= 4 && tries < 4 && i + best < n && best < 4095 {
+            tries += 1
+            let e = i + best - 3
+            let slot = hash4(px, e) & mask
+            let at = heads[slot].to_u64()
+            heads[slot] = (e + 1).to_u32()
+            if at == 0 || at > e { break }
+            let d = e + 1 - at
+            if d > i || d > MAX_DISTANCE || !equal4(px, e, at - 1, 2) || !equal4(px, i, i - d, 2) { break }
+            let l = same(px, i, i - d, if n - i < 4095 { n - i } else { 4095 })
+            if l <= best + 1 || l < least[63 - d.leading_zeros()] { break }
+            best = l
+            code = distance_code(d, w)
+        }
         if best > 0 && best < 16 && i + 5 < n && i >= w {
             // A literal first may allow a longer copy.
             let v = load(px, i * 4 + 4)

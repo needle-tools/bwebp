@@ -38,6 +38,21 @@ priv fn bits_put(mut b: Bits, value: u64, count: u64) {
     b.used = used & 7
 }
 
+/// Append everything in `more`.
+@overflow(wrap)
+priv fn bits_join(mut b: Bits, more: Bits) {
+    if more.at == 0 && more.used == 0 { return }
+    bits_reserve(mut b, more.at + 16)
+    let from = more.out.view_of()
+    let i: u64 = 0
+    while i + 7 <= more.at {
+        bits_put(mut b, std.bytes.load_u64_le(from, i) & 0xffffffffffffff, 56)
+        i += 7
+    }
+    while i < more.at { bits_put(mut b, from[i].to_u64(), 8); i += 1 }
+    bits_put(mut b, more.acc & ((1 << more.used) - 1), more.used)
+}
+
 /// Finish the last byte and return the written bytes.
 priv fn bits_finish(move b: Bits) -> Vec<u8> {
     let left = b.used

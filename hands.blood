@@ -1,0 +1,134 @@
+namespace bwebp
+
+/// The parts of encoding a lossless picture that several threads can share. What comes out is the same
+/// with any number of them. `PAD` spare bytes follow the pixels.
+service Hands {
+    /// Pick a predictor for every tile.
+    fn modes_of(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool, mut modes: [u8]) -> ()
+    /// Replace the pixels by what their predictors get wrong.
+    fn rest_of(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], late: bool) -> ()
+    /// Decorrelate the colours of the residuals.
+    fn mixes_of(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], mut mixes: [u8]) -> ()
+    /// How often every tile uses each kind of symbol, by every `skip + 1`th token.
+    fn kinds_of_tiles(tokens: [u64], w: u64, h: u64, shift: u64, kinds: [u8], skip: u64) -> Kinds
+    /// Find the group of Huffman codes that suits each tile best.
+    fn nearest_of(near: [u8], costs: [u8], spoilt: [u32], wide: u64, odd: [u8], mut group: [u8]) -> ()
+    /// The histogram of every group.
+    fn sums_of(tokens: [u64], parts: [u64], group: [u8], groups: u64) -> Vec<u32>
+    /// The coded tokens, in pieces to join.
+    fn coded_of(tokens: [u64], parts: [u64], group: [u8], table: [u32]) -> Vec<Bits>
+    /// Encode a picture in some ways: whole, or only bands of it, just for the sizes.
+    fn tries_of(ways: [Way], whole: bool, t: Trial, start: [u8], held: [u8], places: [u8], colours: [u32], logs: [u32], effort: Effort) -> Vec<Made>
+}
+
+/// Everything on one thread.
+layer Alone: Hands {
+    fn modes_of(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool, mut modes: [u8]) -> () { choose_modes(tb, px, w, h, raw, skip, late, 0, mut modes) }
+    fn rest_of(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], late: bool) -> () { residuals(tb, mut px, w, h, modes, late) }
+    fn mixes_of(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], mut mixes: [u8]) -> () {
+        choose_mixes(tb, px, w, h, modes, 0, mut mixes)
+        mix_colours(tb, mut px[0..w * h * 4], w, 0, mixes)
+    }
+    fn kinds_of_tiles(tokens: [u64], w: u64, h: u64, shift: u64, kinds: [u8], skip: u64) -> Kinds {
+        let (down, across) = share(shift, w, h, 1)
+        tile_kinds(tokens, Stretch { from: 0, end: tokens.len(), x: 0, y: 0 }, w, shift, across, 0, down, kinds, skip)
+    }
+    fn nearest_of(near: [u8], costs: [u8], spoilt: [u32], wide: u64, odd: [u8], mut group: [u8]) -> () { nearest(near, costs, spoilt, wide, odd, 0, mut group) }
+    fn sums_of(tokens: [u64], parts: [u64], group: [u8], groups: u64) -> Vec<u32> { group_sums(tokens, 0, parts, group, groups) }
+    fn coded_of(tokens: [u64], parts: [u64], group: [u8], table: [u32]) -> Vec<Bits> { [code_parts(tokens, 0, parts, group, table)] }
+    fn tries_of(ways: [Way], whole: bool, t: Trial, start: [u8], held: [u8], places: [u8], colours: [u32], logs: [u32], effort: Effort) -> Vec<Made> {
+        let made: Vec<Made> = []
+        for way in ways { made.push(try_alone(way, whole, t, start, held, places, colours, logs, effort)) }
+        made
+    }
+}
+
+/// Pixels below which one thread is quicker than several.
+const FEW_PIXELS: u64 = 40000
+
+/// Up to `most` threads.
+layer Several(most: u64): Hands needs { std.tasks.Tasks } {
+    fn modes_of(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool, mut modes: [u8]) -> () {
+        let (rows, across) = share(tb, w, h, most)
+        std.tasks.par_for_chunks_mut(mut modes, rows * across, |k: u64, mut part: [u8]| -> () { choose_modes(tb, px, w, h, raw, skip, late, k * rows, mut part) })
+    }
+    fn rest_of(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], late: bool) -> () {
+        let (rows, _) = share(tb, w, h, most)
+        let stride = w * 4
+        let each = (rows << tb) * stride
+        // The rows before the parts, as those change too.
+        let edges: Vec<u8> = []
+        let k = each
+        while k < h * stride { edges.push_bytes(px[k - stride..k]); k += each }
+        let above = edges.view_of()
+        // The first part has the first row, which is different.
+        if each < h * stride {
+            std.tasks.par_for_chunks_mut(mut px[0..h * stride], each, |k: u64, mut part: [u8]| -> () {
+                if k > 0 { residuals_part(tb, mut part, w, (k * rows) << tb, above[(k - 1) * stride..k * stride], modes, late) }
+                else {
+                    let copy: Vec<u8> = Vec.with_capacity(part.len() + PAD)
+                    copy.push_bytes(part)
+                    for _ in 0..PAD { copy.push(0u8) }
+                    residuals(tb, mut copy.view_of_mut(), w, rows << tb, modes, late)
+                    let from = copy.view_of()
+                    for i in 0..part.len() { part[i] = from[i] }
+                }
+            })
+        } else { residuals(tb, mut px, w, h, modes, late) }
+    }
+    fn mixes_of(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], mut mixes: [u8]) -> () {
+        let (rows, across) = share(tb, w, h, most)
+        let from: [u8] = px
+        std.tasks.par_for_chunks_mut(mut mixes, rows * across * 4, |k: u64, mut part: [u8]| -> () { choose_mixes(tb, from, w, h, modes, k * rows, mut part) })
+        let all: [u8] = mixes
+        std.tasks.par_for_chunks_mut(mut px[0..w * h * 4], (rows << tb) * w * 4, |k: u64, mut part: [u8]| -> () { mix_colours(tb, mut part, w, (k * rows) << tb, all) })
+    }
+    fn kinds_of_tiles(tokens: [u64], w: u64, h: u64, shift: u64, kinds: [u8], skip: u64) -> Kinds {
+        let (down, across) = share(shift, w, h, 1)
+        let n = if tokens.len() < FEW_PIXELS { 1u64 } else { most }
+        let rows = (down + n - 1) / n
+        let list = stretches(tokens, w, h, shift, rows)
+        let some = list.view_of()
+        let made = std.tasks.for_n_bounded<Kinds>(some.len(), most, |k: u64| -> Kinds { tile_kinds(tokens, some[k], w, shift, across, k * rows, if (k + 1) * rows < down { rows } else { down - k * rows }, kinds, skip) })
+        let counts: Vec<u8> = Vec.with_capacity(down * across * KINDS)
+        let parts: Vec<u64> = []
+        for m in made { counts.push_bytes(m.counts.view_of()); for p in m.parts { parts.push(p) } }
+        // Copies may leave the last rows without any token.
+        while counts.len() < down * across * KINDS { counts.push(0u8) }
+        Kinds { counts: move counts, parts: move parts }
+    }
+    fn nearest_of(near: [u8], costs: [u8], spoilt: [u32], wide: u64, odd: [u8], mut group: [u8]) -> () {
+        if group.len() < 1000 { nearest(near, costs, spoilt, wide, odd, 0, mut group); return }
+        let each = (group.len() + most - 1) / most
+        std.tasks.par_for_chunks_mut(mut group, each, |k: u64, mut part: [u8]| -> () { nearest(near, costs, spoilt, wide, odd, k * each, mut part) })
+    }
+    fn sums_of(tokens: [u64], parts: [u64], group: [u8], groups: u64) -> Vec<u32> {
+        let n = if tokens.len() < FEW_PIXELS { 1u64 } else { most }
+        let made = std.tasks.for_n_bounded<Vec<u32>>(n, most, |k: u64| -> Vec<u32> {
+            let from = parts.len() * k / n
+            group_sums(tokens, if from == 0 { 0 } else { parts[from - 1] & 0xffffffff }, parts[from..parts.len() * (k + 1) / n], group, groups)
+        })
+        let sums: Vec<u32> = Vec.filled(TABLE * groups, 0u32)
+        for m in made { for i in 0..sums.len() { sums[i] += m[i] } }
+        sums
+    }
+    fn coded_of(tokens: [u64], parts: [u64], group: [u8], table: [u32]) -> Vec<Bits> {
+        let n = if tokens.len() < FEW_PIXELS { 1u64 } else { most }
+        std.tasks.for_n_bounded<Bits>(n, most, |k: u64| -> Bits {
+            let from = parts.len() * k / n
+            code_parts(tokens, if from == 0 { 0 } else { parts[from - 1] & 0xffffffff }, parts[from..parts.len() * (k + 1) / n], group, table)
+        })
+    }
+    fn tries_of(ways: [Way], whole: bool, t: Trial, start: [u8], held: [u8], places: [u8], colours: [u32], logs: [u32], effort: Effort) -> Vec<Made> {
+        std.tasks.for_n_bounded<Made>(ways.len(), most, |k: u64| -> Made { try_alone(ways[k], whole, t, start, held, places, colours, logs, effort) })
+    }
+}
+
+/// How many rows of tiles each of `most` threads takes, and how many tiles there are to a row.
+@overflow(wrap)
+priv fn share(tb: u64, w: u64, h: u64, most: u64) -> (u64, u64) {
+    let side: u64 = 1 << tb
+    let down = (h + side - 1) >> tb
+    let n = if w * h < FEW_PIXELS { 1u64 } else { most }
+    ((down + n - 1) / n, (w + side - 1) >> tb)
+}

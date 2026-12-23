@@ -87,11 +87,16 @@ pub fn still(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8>
     file_of(picture(rgba, w, h, how).view_of(), w, h)
 }
 
-/// The same file made by up to `threads` threads. Only large lossy pictures use more than one.
+/// The same file made by up to `threads` threads. Small pictures don't use more than one.
 pub fn still_on(rgba: [u8], w: u64, h: u64, how: Options, threads: u64) -> Vec<u8> needs { std.tasks.Tasks }
     requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
-    if how.quality >= LOSSLESS || threads < 2 { return still(rgba, w, h, how) }
+    if threads < 2 { return still(rgba, w, h, how) }
     let out = std.bytes.Bytes.with_capacity(1024)
+    if how.quality >= LOSSLESS {
+        if w * h < FEW_PIXELS { return still(rgba, w, h, how) }
+        put_chunk(mut out, "VP8L", encode_on(rgba, w, h, how.exact, how.effort, threads).view_of())
+        return riff(out.view_of())
+    }
     let holes = see_through(rgba)
     if holes { put_alpha(mut out, rgba, w, h, how.effort) }
     put_chunk(mut out, "VP8 ", encode_lossy_on(rgba, w, h, how.quality.to_f32(), how.effort, holes, threads).view_of())
@@ -218,6 +223,8 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
         let across = (fw + size - 1) / size
         let moved: Vec<u8> = Vec.filled(across, 0u8)
         let kept = false
+        // Half transparent pixels that are sent again would mix with themselves.
+        let mixed = false
         for row in 0..(if lossless { 0 } else { (fh + size - 1) / size }) {
             let end = if (row + 1) * size > fh { fh } else { (row + 1) * size }
             for x in 0..across { moved[x] = 0u8 }
@@ -226,10 +233,19 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
                 if std.bytes.load_u32_le(before, i) != std.bytes.load_u32_le(now, i) { moved[x / size] = 1u8 }
             } }
             for y in row * size..end { for x in 0..fw {
-                if moved[x / size] != 0u8 { continue }
+                if moved[x / size] != 0u8 {
+                    let a = now[((top + y) * w + left + x) * 4 + 3]
+                    if a != 0u8 && a != 255u8 { mixed = true }
+                    continue
+                }
                 kept = true
                 for c in 0..4u64 { part[(y * fw + x) * 4 + c] = 0u8 }
             } }
+        }
+        if mixed {
+            kept = false
+            part.clear()
+            for y in top..bottom { part.push_bytes(now[(y * w + left) * 4..(y * w + right) * 4]) }
         }
         if lossless { kept = leave_out(before, now, w, left, top, fw, fh, mut part) }
         blend = kept
