@@ -11,33 +11,33 @@ priv fn splat(x: u8) -> simd<u8, 16> { std.simd.u8x16.splat(x) }
 @inline(always)
 priv fn load(px: [u8], at: u64) -> simd<u8, 16> { std.simd.u8x16.load(px, at) }
 
-/// RGBA bytes to VP8L's word order (B, G, R, A in memory), and whether every pixel is opaque.
+/// Turn RGBA bytes into VP8L's word order (B, G, R, A in memory). Returns whether every pixel is opaque.
 /// Without `exact`, fully transparent pixels lose their hidden colour.
 @overflow(wrap)
-priv fn to_bgra(rgba: [u8], exact: bool, mut out: [u8]) -> bool {
-    let n = rgba.len()
+priv fn to_bgra(mut px: [u8], exact: bool) -> bool {
+    let n = px.len()
     let order = std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
     let alpha = std.simd.u8x16.from_array([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15])
     let all = splat(255u8)
     let zero = splat(0u8)
     let at: u64 = 0
     while at + 16 <= n {
-        let v = load(rgba, at)
+        let v = load(px, at)
         let a = std.simd.u8x16.swizzle(v, alpha)
         all &= a
         let p = std.simd.u8x16.swizzle(v, order)
         let q = if exact { p } else { std.simd.u8x16.select(a == zero, zero, p) }
-        std.simd.u8x16.store(q, mut out, at)
+        std.simd.u8x16.store(q, mut px, at)
         at += 16
     }
     let opaque = (all == splat(255u8)).bitmask() == 0xffff
     while at < n {
-        let a = rgba[at + 3]
+        let a = px[at + 3]
         let keep = exact || a != 0u8
-        out[at] = if keep { rgba[at + 2] } else { 0u8 }
-        out[at + 1] = if keep { rgba[at + 1] } else { 0u8 }
-        out[at + 2] = if keep { rgba[at] } else { 0u8 }
-        out[at + 3] = a
+        let red = px[at]
+        px[at] = if keep { px[at + 2] } else { 0u8 }
+        if !keep { px[at + 1] = 0u8 }
+        px[at + 2] = if keep { red } else { 0u8 }
         if a != 255u8 { opaque = false }
         at += 4
     }
@@ -137,33 +137,34 @@ priv fn residual4(mode: u32, late: bool, px: [u8], at: u64, stride: u64) -> simd
     if late { green_out(d) } else { d }
 }
 
+/// Residuals of the bytes `from..to` of the row that starts at `row`.
 @inline(always)
 @overflow(wrap)
-priv fn span_of(mode: u32, late: bool, px: [u8], stride: u64, from: u64, to: u64, mut out: [u8]) {
+priv fn span_of(mode: u32, late: bool, px: [u8], stride: u64, row: u64, from: u64, to: u64, mut out: [u8]) {
     let at = from
     while at < to {
-        std.simd.u8x16.store(residual4(mode, late, px, at, stride), mut out, at)
+        std.simd.u8x16.store(residual4(mode, late, px, row + at, stride), mut out, at)
         at += 16
     }
 }
 
 /// Residuals for the bytes `from..to` of one row. Up to 12 bytes after `to` are overwritten too.
-priv fn residual_span(mode: u32, late: bool, px: [u8], stride: u64, from: u64, to: u64, mut out: [u8]) {
+priv fn residual_span(mode: u32, late: bool, px: [u8], stride: u64, row: u64, from: u64, to: u64, mut out: [u8]) {
     match mode {
-        0 => span_of(0, late, px, stride, from, to, mut out),
-        1 => span_of(1, late, px, stride, from, to, mut out),
-        2 => span_of(2, late, px, stride, from, to, mut out),
-        3 => span_of(3, late, px, stride, from, to, mut out),
-        4 => span_of(4, late, px, stride, from, to, mut out),
-        5 => span_of(5, late, px, stride, from, to, mut out),
-        6 => span_of(6, late, px, stride, from, to, mut out),
-        7 => span_of(7, late, px, stride, from, to, mut out),
-        8 => span_of(8, late, px, stride, from, to, mut out),
-        9 => span_of(9, late, px, stride, from, to, mut out),
-        10 => span_of(10, late, px, stride, from, to, mut out),
-        11 => span_of(11, late, px, stride, from, to, mut out),
-        12 => span_of(12, late, px, stride, from, to, mut out),
-        _ => span_of(13, late, px, stride, from, to, mut out),
+        0 => span_of(0, late, px, stride, row, from, to, mut out),
+        1 => span_of(1, late, px, stride, row, from, to, mut out),
+        2 => span_of(2, late, px, stride, row, from, to, mut out),
+        3 => span_of(3, late, px, stride, row, from, to, mut out),
+        4 => span_of(4, late, px, stride, row, from, to, mut out),
+        5 => span_of(5, late, px, stride, row, from, to, mut out),
+        6 => span_of(6, late, px, stride, row, from, to, mut out),
+        7 => span_of(7, late, px, stride, row, from, to, mut out),
+        8 => span_of(8, late, px, stride, row, from, to, mut out),
+        9 => span_of(9, late, px, stride, row, from, to, mut out),
+        10 => span_of(10, late, px, stride, row, from, to, mut out),
+        11 => span_of(11, late, px, stride, row, from, to, mut out),
+        12 => span_of(12, late, px, stride, row, from, to, mut out),
+        _ => span_of(13, late, px, stride, row, from, to, mut out),
     }
 }
 
@@ -472,28 +473,41 @@ priv fn choose_modes(px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool
     picked
 }
 
-/// The predicted picture.
+/// Replace the picture by what its predictors get wrong. That goes from the last row up, because
+/// predicting a row takes the original one above it.
 @overflow(wrap)
-priv fn residuals(px: [u8], w: u64, h: u64, modes: [u8], late: bool, mut out: [u8]) {
+priv fn residuals(mut px: [u8], w: u64, h: u64, modes: [u8], late: bool) {
     let stride = w * 4
     let side: u64 = 1 << TILE_BITS
     let tw = (w + side - 1) >> TILE_BITS
-    // The first pixel is predicted as opaque black, the rest of its row from the left.
-    std.simd.u8x16.store(residual4(0, late, px, 0, stride), mut out, 0)
-    residual_span(1, late, px, stride, 4, stride, mut out)
-    for y in 1..h {
-        let row = y * stride
-        residual_span(2, late, px, stride, row, row + 4, mut out)
-        let tiles = (y >> TILE_BITS) * tw
-        let x: u64 = 1
-        while x < w {
-            let tx = x >> TILE_BITS
-            let mode = modes[tiles + tx]
-            let end = tx + 1
-            while end < tw && modes[tiles + end] == mode { end += 1 }
-            let x1 = if end * side < w { end * side } else { w }
-            residual_span(mode.to_u32(), late, px, stride, row + x * 4, row + x1 * 4, mut out)
-            x = x1
+    let room: Vec<u8> = Vec.filled(stride + PAD, 0u8)
+    let line = room.view_of_mut()
+    let y = h
+    while y > 0 {
+        y -= 1
+        // The vectors around the row, with the row above in front of it.
+        let first = if y == 0 { 0u64 } else { (y - 1) * stride }
+        let at = y * stride - first
+        let from = px[first..px.len()]
+        if y == 0 {
+            // The first pixel is predicted as opaque black, the rest of its row from the left.
+            std.simd.u8x16.store(residual4(0, late, from, 0, stride), mut line, 0)
+            residual_span(1, late, from, stride, at, 4, stride, mut line)
+        } else {
+            residual_span(2, late, from, stride, at, 0, 4, mut line)
+            let tiles = (y >> TILE_BITS) * tw
+            let x: u64 = 1
+            while x < w {
+                let tx = x >> TILE_BITS
+                let mode = modes[tiles + tx]
+                let end = tx + 1
+                while end < tw && modes[tiles + end] == mode { end += 1 }
+                let x1 = if end * side < w { end * side } else { w }
+                residual_span(mode.to_u32(), late, from, stride, at, x * 4, x1 * 4, mut line)
+                x = x1
+            }
         }
+        let row = y * stride
+        for i in 0..stride { px[row + i] = line[i] }
     }
 }

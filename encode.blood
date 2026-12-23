@@ -197,86 +197,79 @@ priv fn tile_prices(logs: [u32], tokens: [u64], w: u64, h: u64, mut price: [u32]
     move out
 }
 
-@overflow(wrap)
-priv fn add_table(from: [u32], mut to: [u32]) {
-    let n = to.len()
-    let f = from[0..n]
-    for i in 0..n { to[i] += f[i] }
-}
+/// The symbols every tile uses, as `symbol << 16 | count`. Tile `t` has `items[ends[t]..ends[t + 1]]`.
+priv struct Lists { items: Vec<u32>, ends: Vec<u64> }
 
+/// Count the tokens starting in each tile of `1 << shift` pixels, `tw` tiles to a row. Only one row
+/// of tiles is ever held as whole histograms, which would take 8 KB a tile.
 @overflow(wrap)
-priv fn dot(a: [u32], b: [u32]) -> u32 {
-    let n = a.len()
-    let c = b[0..n]
-    let sum: u32 = 0
-    for i in 0..n { sum += a[i] * c[i] }
-    sum
-}
-
-/// The symbols a tile uses, as `symbol << 32 | count`. Quiet tiles use few of them, and going
-/// through those beats going through the whole histogram. A busy tile keeps an empty list.
-priv struct Lists { items: Vec<u64>, ends: Vec<u64> }
-
-@overflow(wrap)
-priv fn lists_of(hists: [u32], tiles: u64) -> Lists {
-    let items: Vec<u64> = []
+priv fn lists_of(tokens: [u64], w: u64, shift: u64, tw: u64, tiles: u64) -> Lists {
+    let items: Vec<u32> = Vec.with_capacity(tokens.len() / 2 + 1024)
     let ends: Vec<u64> = Vec.with_capacity(tiles + 1)
     ends.push(0)
-    for t in 0..tiles {
-        let h = hists[t * TABLE..(t + 1) * TABLE]
-        let start = items.len()
-        let i: u64 = 0
-        while i < TABLE {
-            // Eight counts at a time, most of them zero.
-            let v = std.simd.u32x4.load_slice(h, i) | std.simd.u32x4.load_slice(h, i + 4)
-            if v.reduce_max() > 0 {
-                for k in i..i + 8 { if h[k] > 0 { items.push((k << 32) | h[k].to_u64()) } }
-            }
-            i += 8
+    let row: Vec<u32> = Vec.filled(tw * TABLE, 0u32)
+    let all = row.view_of_mut()
+    let s = Spot { x: 0, y: 0 }
+    let i: u64 = 0
+    for ty in 0..tiles / tw {
+        while i < tokens.len() && s.y >> shift == ty {
+            let at = (s.x >> shift) * TABLE
+            count_token(tokens[i], mut all[at..at + TABLE])
+            s = step(s, tokens[i], w)
+            i += 1
         }
-        if items.len() - start > 256 { items.truncate(start) }
-        ends.push(items.len())
+        for tx in 0..tw {
+            let h = all[tx * TABLE..(tx + 1) * TABLE]
+            let k: u64 = 0
+            while k < TABLE {
+                // Eight counts at a time, most of them zero.
+                let v = std.simd.u32x4.load_slice(h, k) | std.simd.u32x4.load_slice(h, k + 4)
+                if v.reduce_max() > 0 {
+                    for j in k..k + 8 { if h[j] > 0 { items.push((j.to_u32() << 16) | h[j]) } }
+                }
+                k += 8
+            }
+            ends.push(items.len())
+        }
+        for k in 0..tw * TABLE { all[k] = 0 }
     }
     Lists { items, ends }
 }
 
-/// `dot` for tile `t`, by its list if it has one.
+/// What tile `t` costs at `price`.
 @inline(always)
 @overflow(wrap)
-priv fn tile_dot(hists: [u32], lists: Lists, t: u64, price: [u32]) -> u32 {
-    let list = lists.items.view_of()[lists.ends[t]..lists.ends[t + 1]]
-    if list.len() == 0 { return dot(hists[t * TABLE..(t + 1) * TABLE], price) }
+priv fn tile_dot(lists: Lists, t: u64, price: [u32]) -> u32 {
     let sum: u32 = 0
-    for x in list { sum += (x & 0xffffffff).to_u32() * price[x >> 32] }
+    for x in lists.items.view_of()[lists.ends[t]..lists.ends[t + 1]] { sum += (x & 0xffff) * price[(x >> 16).to_u64()] }
     sum
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn tile_add(hists: [u32], lists: Lists, t: u64, mut to: [u32]) {
-    let list = lists.items.view_of()[lists.ends[t]..lists.ends[t + 1]]
-    if list.len() == 0 { add_table(hists[t * TABLE..(t + 1) * TABLE], mut to); return }
-    for x in list { to[x >> 32] += (x & 0xffffffff).to_u32() }
+priv fn tile_add(lists: Lists, t: u64, mut to: [u32]) {
+    for x in lists.items.view_of()[lists.ends[t]..lists.ends[t + 1]] { to[(x >> 16).to_u64()] += x & 0xffff }
 }
 
 /// Sort tiles into groups that share Huffman codes: spread them by how busy they are, move each
 /// to the group that codes it best, then join groups whose codes don't pay for themselves.
 /// Returns the number of groups; `group[t]` is the group of tile `t`.
 @overflow(wrap)
-priv fn cluster(logs: [u32], hists: [u32], tiles: u64, effort: Effort, mut group: [u8], mut merged: Vec<u32>) -> u64 {
+priv fn cluster(logs: [u32], lists: Lists, tiles: u64, effort: Effort, mut group: [u8], mut merged: Vec<u32>) -> u64 {
     merged.clear()
-    let lists = lists_of(hists, tiles)
     let order: Vec<u64> = Vec.with_capacity(tiles)
     let whole = [0u32; 2112]
-    for t in 0..tiles { tile_add(hists, lists, t, mut whole) }
+    for t in 0..tiles { tile_add(lists, t, mut whole) }
     let price: Vec<u32> = Vec.filled(TABLE * effort.groups, 0u32)
     let costs = price.view_of_mut()
     prices(logs, whole, mut costs[0..TABLE])
     for t in 0..tiles {
-        let h = hists[t * TABLE..(t + 1) * TABLE]
         let n: u32 = 0
-        for i in 0..RED { n += h[i] }
-        if n > 0 { order.push(((tile_dot(hists, lists, t, costs[0..TABLE]) / n).to_u64() << 32) | t) }
+        for x in lists.items.view_of()[lists.ends[t]..lists.ends[t + 1]] {
+            if (x >> 16).to_u64() >= RED { break }
+            n += x & 0xffff
+        }
+        if n > 0 { order.push(((tile_dot(lists, t, costs[0..TABLE]) / n).to_u64() << 32) | t) }
     }
     order.sort()
     let used = order.len()
@@ -290,7 +283,7 @@ priv fn cluster(logs: [u32], hists: [u32], tiles: u64, effort: Effort, mut group
             for o in order {
                 let t = o & 0xffffffff
                 let g = group[t].to_u64()
-                tile_add(hists, lists, t, mut all[g * TABLE..(g + 1) * TABLE])
+                tile_add(lists, t, mut all[g * TABLE..(g + 1) * TABLE])
             }
             if round + 1 == effort.rounds { break }
             for g in 0..groups { prices(logs, all[g * TABLE..(g + 1) * TABLE], mut costs[g * TABLE..(g + 1) * TABLE]) }
@@ -298,7 +291,7 @@ priv fn cluster(logs: [u32], hists: [u32], tiles: u64, effort: Effort, mut group
                 let t = o & 0xffffffff
                 let best: u32 = 0xffffffff
                 for g in 0..groups {
-                    let c = tile_dot(hists, lists, t, costs[g * TABLE..(g + 1) * TABLE])
+                    let c = tile_dot(lists, t, costs[g * TABLE..(g + 1) * TABLE])
                     if c < best { best = c; group[t] = g.to_u8() }
                 }
             }
@@ -439,17 +432,10 @@ priv fn plan_groups(logs: [u32], tokens: [u64], w: u64, h: u64, effort: Effort) 
     let side: u64 = 1 << shift
     let tw = (w + side - 1) >> shift
     let tiles = tw * ((h + side - 1) >> shift)
-    let hists: Vec<u32> = Vec.filled(tiles * TABLE, 0u32)
-    let all = hists.view_of_mut()
-    let s = Spot { x: 0, y: 0 }
-    for t in tokens {
-        let at = ((s.y >> shift) * tw + (s.x >> shift)) * TABLE
-        count_token(t, mut all[at..at + TABLE])
-        s = step(s, t, w)
-    }
+    let lists = lists_of(tokens, w, shift, tw, tiles)
     let group: Vec<u8> = Vec.filled(tiles, 0u8)
     let merged: Vec<u32> = []
-    let groups = cluster(logs, hists.view_of(), tiles, effort, mut group.view_of_mut(), mut merged)
+    let groups = cluster(logs, lists, tiles, effort, mut group.view_of_mut(), mut merged)
     Plan { group: move group, sums: move merged, groups, shift, across: tw }
 }
 
@@ -514,7 +500,7 @@ priv fn write_picture(mut b: Bits, logs: [u32], tokens: [u64], w: u64, h: u64, c
     } else {
         bits_put(mut b, 0, 1)
     }
-    bits_reserve(mut b, groups * 4096 + tokens.len() * 8)
+    bits_reserve(mut b, groups * 4096)
     let codes: Vec<u32> = Vec.filled(groups * TABLE, 0u32)
     let made = codes.view_of_mut()
     for g in 0..groups {
@@ -522,7 +508,10 @@ priv fn write_picture(mut b: Bits, logs: [u32], tokens: [u64], w: u64, h: u64, c
     }
     let table = codes.view_of()
     let s = Spot { x: 0, y: 0 }
+    let room: u64 = 0
     for t in tokens {
+        if room == 0 { room = 4096; bits_reserve(mut b, room * 16) }
+        room -= 1
         let at = group[(s.y >> shift) * tw + (s.x >> shift)].to_u64() * TABLE
         put_token(mut b, table[at..at + TABLE], t)
         s = step(s, t, w)
@@ -634,10 +623,18 @@ priv struct Way { green: u32, predict: u32, mode: u32, indexed: bool, small: boo
 @overflow(wrap)
 pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     requires w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && rgba.len() == w * h * 4 {
+    let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
+    held.push_bytes(rgba)
+    for _ in 0..PAD { held.push(0u8) }
+    encode_over(mut held.view_of_mut(), w, h, exact, level)
+}
+
+/// `encode` for pixels that aren't needed afterwards: it works in `held`, which has `PAD` spare bytes.
+@overflow(wrap)
+priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> {
     let n = w * h
     let effort = effort_of(level)
-    let held: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
-    let opaque = to_bgra(rgba, exact, mut held.view_of_mut())
+    let opaque = to_bgra(mut held[0..n * 4], exact)
     let made = logs_new()
     let logs = made.table.view_of()
     let head = bits_new(64)
@@ -649,15 +646,15 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     let start = bits_finish(move head)
 
     let small = n <= effort.small
-    let palette = palette_of(held.view_of(), n)
+    let palette = palette_of(held, n)
     let colours = palette.colours.view_of()
     let none: Vec<u32> = []
     let pack = packing(colours.len())
     let across = (w + (1 << pack) - 1) >> pack
-    let places: Vec<u8> = if colours.len() > 0 { indexed(held.view_of(), w, h, colours, palette.slots.view_of()) } else { [] }
+    let places: Vec<u8> = if colours.len() > 0 { indexed(held, w, h, colours, palette.slots.view_of()) } else { [] }
     if !small {
-        if colours.len() > 0 { return attempt(start.view_of(), move places, across, h, colours, logs, effort, Way { green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }) }
-        return attempt(start.view_of(), move held, w, h, none.view_of(), logs, effort, Way { green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true })
+        if colours.len() > 0 { return attempt(start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, Way { green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }) }
+        return attempt(start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true })
     }
 
     // Estimates are poor for small pictures, so try everything quickly and then do the best one well.
@@ -669,7 +666,7 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     for green in 0..(if colours.len() > 0 { 1u32 } else { 3 }) {
         if green != AFTER { ways.push(Way { green, predict: 0, mode: 0, indexed: false, small, last: false }) }
         ways.push(Way { green, predict: 1, mode: 0, indexed: false, small, last: false })
-        ways.push(Way { green, predict: 1, mode: one_mode(logs, held.view_of(), w, h, green), indexed: false, small, last: false })
+        ways.push(Way { green, predict: 1, mode: one_mode(logs, held, w, h, green), indexed: false, small, last: false })
     }
     ways.push(Way { green: BEFORE, predict: 2, mode: 0, indexed: false, small, last: false })
     let best = ways[0]
@@ -684,7 +681,7 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     let rows = if bands == 3 { tall } else { h }
     for way in ways {
         let wide = if way.indexed { across } else { w }
-        let from = if way.indexed { places.view_of() } else { held.view_of() }
+        let from = if way.indexed { places.view_of() } else { held }
         let band: Vec<u8> = Vec.filled(rows * bands * wide * 4 + PAD, 0u8)
         let to = band.view_of_mut()
         let size_of_band = rows * wide * 4
@@ -692,12 +689,12 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
             let top = (h - rows) * (k * 2 + 1) / (bands * 2) * wide * 4
             for i in 0..size_of_band { to[k * size_of_band + i] = from[top + i] }
         }
-        let size = attempt(start.view_of(), move band, wide, rows * bands, if way.indexed { colours } else { none.view_of() }, logs, quick, way).len()
+        let size = attempt(start.view_of(), mut band.view_of_mut(), wide, rows * bands, if way.indexed { colours } else { none.view_of() }, logs, quick, way).len()
         if size < least { least = size; best = way }
     }
     best.last = true
-    if best.indexed { attempt(start.view_of(), move places, across, h, colours, logs, effort, best) }
-    else { attempt(start.view_of(), move held, w, h, none.view_of(), logs, effort, best) }
+    if best.indexed { attempt(start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, best) }
+    else { attempt(start.view_of(), mut held, w, h, none.view_of(), logs, effort, best) }
 }
 
 /// Pixels to judge a way of encoding by.
@@ -710,12 +707,12 @@ priv fn one_mode(logs: [u32], given: [u8], w: u64, h: u64, green: u32) -> u32 {
     let px = given.to_vec()
     if green == BEFORE { subtract_green(mut px.view_of_mut(), n) }
     let tiles = ((w + (1 << TILE_BITS) - 1) >> TILE_BITS) * ((h + (1 << TILE_BITS) - 1) >> TILE_BITS)
-    let rest: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
     let best: u32 = 1
     let least: u64 = 1 << 62
     for m in 1..14u32 {
         let modes: Vec<u8> = Vec.filled(tiles, m.to_u8())
-        residuals(px.view_of(), w, h, modes.view_of(), green == AFTER, mut rest.view_of_mut())
+        let rest = px.clone()
+        residuals(mut rest.view_of_mut(), w, h, modes.view_of(), green == AFTER)
         let counts = [0u32; 2112]
         let y: u64 = 0
         while y < h {
@@ -730,32 +727,31 @@ priv fn one_mode(logs: [u32], given: [u8], w: u64, h: u64, green: u32) -> u32 {
 
 /// Encode `held`, the picture or its places in the palette `colours`, one way. `start` is the header.
 @overflow(wrap)
-priv fn attempt(start: [u8], move held: Vec<u8>, w: u64, h: u64, colours: [u32], logs: [u32], given: Effort, way: Way) -> Vec<u8> {
+priv fn attempt(start: [u8], mut held: [u8], w: u64, h: u64, colours: [u32], logs: [u32], given: Effort, way: Way) -> Vec<u8> {
     let n = w * h
     let effort = given
     let side: u64 = 1 << TILE_BITS
     let tw = (w + side - 1) >> TILE_BITS
     let tiles = tw * ((h + side - 1) >> TILE_BITS)
     let busy: Vec<u8> = Vec.filled(tiles, 0u8)
-    if way.predict == 2 { find_busy(held.view_of(), w, h, effort.calm, mut busy.view_of_mut()) }
+    if way.predict == 2 { find_busy(held, w, h, effort.calm, mut busy.view_of_mut()) }
     // Green comes out of red and blue either now or after predicting.
     let green = way.green
-    if green == EITHER { green = if green_later(held.view_of(), w, h, busy.view_of()) { AFTER } else { BEFORE } }
+    if green == EITHER { green = if green_later(held, w, h, busy.view_of()) { AFTER } else { BEFORE } }
     let late = green == AFTER
-    if green == BEFORE { subtract_green(mut held.view_of_mut(), n) }
-    let px = held.view_of()
+    if green == BEFORE { subtract_green(mut held, n) }
 
-    let b = bits_new(n / 2 + 4096)
+    let b = bits_new(n / 8 + 4096)
     for v in start { bits_put(mut b, v.to_u64(), 8) }
     if colours.len() > 0 { write_palette(mut b, colours) }
 
     let tokens: Vec<u64> = Vec.with_capacity(n / 8 + 16)
     let price = [0u32; 2112]
     let cache = [0u32; 1024]
-    guess_prices(logs, px, w, h, mut price)
+    guess_prices(logs, held, w, h, mut price)
     let raw: Vec<u64> = []
     if way.predict == 2 || !way.small {
-        matches(px, n, w, price, effort.first, 0, busy.view_of(), true, false, mut cache, mut tokens)
+        matches(held, n, w, price, effort.first, 0, busy.view_of(), true, false, mut cache, mut tokens)
         raw = tile_prices(logs, tokens.view_of(), w, h, mut price)
     } else { raw = Vec.filled(tiles, 0u64) }
     let photos: u64 = 0
@@ -769,35 +765,36 @@ priv fn attempt(start: [u8], move held: Vec<u8>, w: u64, h: u64, colours: [u32],
         bits_put(mut b, 2, 2)
     }
     let predicted = if way.mode > 0 { for t in 0..tiles { modes[t] = way.mode.to_u8() }; tiles }
-        else { choose_modes(px, w, h, raw.view_of(), effort.rows, late, mut modes.view_of_mut()) }
+        else { choose_modes(held, w, h, raw.view_of(), effort.rows, late, mut modes.view_of_mut()) }
     if predicted == 0 {
         if copied {
-            sample_prices(logs, px, w, h, 4, 96, true, effort.hard, modes.view_of(), mut price, mut cache, mut tokens)
-            if way.last { split(logs, px, w, h, price, effort, mut cache, mut tokens) }
-            else { matches(px, n, w, price, effort.depth, 256, modes.view_of(), false, true, mut cache, mut tokens) }
+            sample_prices(logs, held, w, h, 4, 96, true, effort.hard, modes.view_of(), mut price, mut cache, mut tokens)
+            if way.last { split(logs, held, w, h, price, effort, mut cache, mut tokens) }
+            else { matches(held, n, w, price, effort.depth, 256, modes.view_of(), false, true, mut cache, mut tokens) }
         }
-        if way.small && way.last { bits = fit_cache(logs, px, mut tokens.view_of_mut()) }
+        if way.small && way.last { bits = fit_cache(logs, held, mut tokens.view_of_mut()) }
     } else {
-        let rest: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
-        residuals(px, w, h, modes.view_of(), late, mut rest.view_of_mut())
+        residuals(mut held, w, h, modes.view_of(), late)
         let mixes: Vec<u8> = Vec.filled(tiles * 4 + PAD, 0u8)
-        let mixed = if colours.len() > 0 { 0u64 } else { mix_colours(mut rest.view_of_mut(), w, h, modes.view_of(), mut mixes.view_of_mut()) }
+        let mixed = if colours.len() > 0 { 0u64 } else { mix_colours(mut held, w, h, modes.view_of(), mut mixes.view_of_mut()) }
         if copied {
-            if way.small { guess_prices(logs, rest.view_of(), w, h, mut price) }
-            sample_prices(logs, rest.view_of(), w, h, 4, 96, true, effort.hard, modes.view_of(), mut price, mut cache, mut tokens)
-            if way.last { split(logs, rest.view_of(), w, h, price, effort, mut cache, mut tokens) }
-            else { matches(rest.view_of(), n, w, price, effort.depth, 256, modes.view_of(), false, true, mut cache, mut tokens) }
+            if way.small { guess_prices(logs, held, w, h, mut price) }
+            sample_prices(logs, held, w, h, 4, 96, true, effort.hard, modes.view_of(), mut price, mut cache, mut tokens)
+            if way.last { split(logs, held, w, h, price, effort, mut cache, mut tokens) }
+            else { matches(held, n, w, price, effort.depth, 256, modes.view_of(), false, true, mut cache, mut tokens) }
         } else {
-            guess_prices(logs, rest.view_of(), w, h, mut price)
-            sample_prices(logs, rest.view_of(), w, h, 6, 16, false, effort.hard, modes.view_of(), mut price, mut cache, mut tokens)
-            matches(rest.view_of(), n, w, price, effort.depth, 256, modes.view_of(), false, effort.hard, mut cache, mut tokens)
+            // Photos turn into about one token per pixel.
+            tokens = Vec.with_capacity(tokens.len() + (photos << (TILE_BITS * 2)) + 64)
+            guess_prices(logs, held, w, h, mut price)
+            sample_prices(logs, held, w, h, 6, 16, false, effort.hard, modes.view_of(), mut price, mut cache, mut tokens)
+            matches(held, n, w, price, effort.depth, 256, modes.view_of(), false, effort.hard, mut cache, mut tokens)
             effort.tile = effort.photo_tile
             for _ in 0..effort.photo_again {
                 tile_prices(logs, tokens.view_of(), w, h, mut price)
-                matches(rest.view_of(), n, w, price, effort.depth, 256, modes.view_of(), false, effort.hard, mut cache, mut tokens)
+                matches(held, n, w, price, effort.depth, 256, modes.view_of(), false, effort.hard, mut cache, mut tokens)
             }
         }
-        if way.small && way.last { bits = fit_cache(logs, rest.view_of(), mut tokens.view_of_mut()) }
+        if way.small && way.last { bits = fit_cache(logs, held, mut tokens.view_of_mut()) }
         bits_put(mut b, 1, 1)
         bits_put(mut b, 0, 2)
         bits_put(mut b, TILE_BITS - 2, 3)
