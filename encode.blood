@@ -1386,7 +1386,7 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
         for green in 0..(if colours.len() > 0 { 1u32 } else { 3 }) {
             if green != AFTER { ways.push(Way { tile: 4, green, predict: 0, mode: 0, indexed: false, small, last: false }) }
             ways.push(Way { tile: 4, green, predict: 1, mode: 0, indexed: false, small, last: false })
-            ways.push(Way { tile: 4, green, predict: 1, mode: one_mode(5, logs, held, w, h, green), indexed: false, small, last: false })
+            ways.push(Way { tile: 4, green, predict: 1, mode: one_mode(logs, held, w, h, green), indexed: false, small, last: false })
         }
     } else {
         // The other ways to treat green follow for whichever of these is better.
@@ -1490,22 +1490,28 @@ const TRIAL: u64 = 24000
 
 /// The predictor that suits the whole picture best, judged by the residuals it leaves.
 @overflow(wrap)
-priv fn one_mode(tb: u64, logs: [u32], given: [u8], w: u64, h: u64, green: u32) -> u32 {
+priv fn one_mode(logs: [u32], given: [u8], w: u64, h: u64, green: u32) -> u32 {
     let n = w * h
     let px = given.to_vec()
     if green == BEFORE { subtract_green(mut px.view_of_mut(), n) }
-    let tiles = ((w + (1 << tb) - 1) >> tb) * ((h + (1 << tb) - 1) >> tb)
+    let stride = w * 4
+    let from = px.view_of()
+    let room: Vec<u8> = Vec.filled(stride + PAD, 0u8)
+    let line = room.view_of_mut()
+    if h < 2 { return 1 }
+    // Some rows are enough, all with the same predictor.
+    let step = if h > 512 { h / 128 } else { 4 }
     let best: u32 = 1
     let least: u64 = 1 << 62
     for m in 1..14u32 {
-        let modes: Vec<u8> = Vec.filled(tiles, m.to_u8())
-        let rest = px.clone()
-        residuals(tb, mut rest.view_of_mut(), w, h, modes.view_of(), green == AFTER)
         let counts = [0u32; 2112]
-        let y: u64 = 0
+        let y: u64 = if h < 8 { 1 } else { 4 }
         while y < h {
-            for i in y * w..(y + 1) * w { count_token(pixel(rest.view_of(), i).to_u64(), mut counts) }
-            y += 4
+            let at = (y - 1) * stride
+            let two = from[at..from.len()]
+            residual_span(m, green == AFTER, two, stride, stride, 4, stride, mut line)
+            for x in 1..w { count_token(pixel(line, x).to_u64(), mut counts) }
+            y += step
         }
         let size = size_of(logs, counts)
         if size < least { least = size; best = m }
