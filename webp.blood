@@ -96,7 +96,41 @@ priv fn probe(rgba: [u8], w: u64, h: u64) -> u64 {
 }
 
 /// Pixels to compare two versions of a frame by.
-const PROBE: u64 = 24000
+const PROBE: u64 = 12000
+
+/// Clear the pixels of `part`, which sits at `left` and `top`, that are the same as before.
+@overflow(wrap)
+priv fn leave_out(before: [u8], now: [u8], w: u64, left: u64, top: u64, fw: u64, fh: u64, mut part: Vec<u8>) -> bool {
+    let to = part.view_of_mut()
+    let next = std.simd.u8x16.from_array([1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12])
+    let second = std.simd.u8x16.from_array([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
+    let kept = false
+    for y in 0..fh {
+        let from = ((top + y) * w + left) * 4
+        let x: u64 = 0
+        while x + 4 <= fw {
+            let v = load(now, from + x * 4)
+            let d = v ^ load(before, from + x * 4)
+            d |= std.simd.u8x16.swizzle(d, next)
+            d |= std.simd.u8x16.swizzle(d, second)
+            let same = d == splat(0u8)
+            if same.bitmask() != 0 {
+                kept = true
+                std.simd.u8x16.store(std.simd.u8x16.select(same, splat(0u8), v), mut to, (y * fw + x) * 4)
+            }
+            x += 4
+        }
+        while x < fw {
+            let i = from + x * 4
+            if std.bytes.load_u32_le(before, i) == std.bytes.load_u32_le(now, i) {
+                kept = true
+                for c in 0..4u64 { to[(y * fw + x) * 4 + c] = 0u8 }
+            }
+            x += 1
+        }
+    }
+    kept
+}
 
 /// An `ANMF` chunk that turns the picture `before` into `now` and shows it for `ms` milliseconds.
 /// Without `before` it holds the whole picture. Empty if both are the same.
@@ -118,9 +152,20 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
         for y in 0..h {
             let from = y * w * 4
             if before[from..from + w * 4] == now[from..from + w * 4] { continue }
-            for x in 0..w {
+            let x: u64 = 0
+            while x < w {
                 let i = from + x * 4
+                if x + 4 <= w {
+                    let v = load(now, i)
+                    let same = v == load(before, i)
+                    let m = same.bitmask()
+                    if m == 0xffff { x += 4; continue }
+                    // Between the edges only see-through pixels are news.
+                    if x >= left && x + 4 <= right && ((v == splat(255u8)).bitmask() & 0x8888) == 0x8888 { x += 4; continue }
+                }
+                x += 1
                 if std.bytes.load_u32_le(before, i) == std.bytes.load_u32_le(now, i) { continue }
+                let x = x - 1
                 if x < left { left = x }
                 if x >= right { right = x + 1 }
                 if now[i + 3] != 255u8 { blend = false }
@@ -149,7 +194,7 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
         let across = (fw + size - 1) / size
         let moved: Vec<u8> = Vec.filled(across, 0u8)
         let kept = false
-        for row in 0..(fh + size - 1) / size {
+        for row in 0..(if lossless { 0 } else { (fh + size - 1) / size }) {
             let end = if (row + 1) * size > fh { fh } else { (row + 1) * size }
             for x in 0..across { moved[x] = 0u8 }
             for y in row * size..end { for x in 0..fw {
@@ -162,6 +207,7 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
                 for c in 0..4u64 { part[(y * fw + x) * 4 + c] = 0u8 }
             } }
         }
+        if lossless { kept = leave_out(before, now, w, left, top, fw, fh, mut part) }
         blend = kept
         if lossless && how.effort == 1 && kept {
             if probe(complete.view_of(), fw, fh) <= probe(part.view_of(), fw, fh) { part = move complete; blend = false }

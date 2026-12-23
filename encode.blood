@@ -1198,7 +1198,7 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     let photos: u64 = 0
     for t in 0..tiles { if busy[t] != 0u8 { photos += 1 } }
     if way.predict == 2 && (given.again == 0 || given.again == 1 && photos * 4 > tiles * 3) { raw = rough_prices(tb, held, w, h, price, busy.view_of()) }
-    else if way.predict == 2 || !way.small {
+    else if way.predict == 2 || !way.small && (way.predict > 0 || given.again == 0) {
         made = matches(tb, held, n, w, price, effort.first, 0, busy.view_of(), true, false, mut room[0..slots], mut tokens)
         raw = tile_prices(tb, logs, tokens[0..made], w, h, mut price)
     } else { raw = Vec.filled(tiles, 0u64) }

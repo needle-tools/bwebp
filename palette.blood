@@ -27,8 +27,12 @@ priv fn palette_of(px: [u8], n: u64) -> Palette {
     let before = pixel(px, 0)
     colours.push(before)
     slots[slot_of(before)] = 1
-    for i in 1..n {
+    let i: u64 = 1
+    while i < n {
+        // Runs are common.
+        if i + 4 <= n && (load(px, i * 4) == load(px, i * 4 - 4)).bitmask() == 0xffff { i += 4; continue }
         let p = pixel(px, i)
+        i += 1
         if p == before { continue }
         before = p
         let at = seek(p, colours.view_of(), slots.view_of())
@@ -68,6 +72,30 @@ priv fn indexed(px: [u8], w: u64, h: u64, colours: [u32], slots: [u32]) -> Vec<u
     let to = out.view_of_mut()
     let before = pixel(px, 0)
     let place = (slots[seek(before, colours, slots)] - 1).to_u64()
+    if pack == 0 {
+        let n = w * h
+        let i: u64 = 0
+        let filled = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+        let second = std.simd.u8x16.from_array([0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0])
+        let v = filled | splat(place.to_u8()) * second
+        while i < n {
+            if i > 0 && i + 4 <= n && (load(px, i * 4) == load(px, i * 4 - 4)).bitmask() == 0xffff {
+                std.simd.u8x16.store(v, mut to, i * 4)
+                i += 4
+                continue
+            }
+            let p = pixel(px, i)
+            if p != before {
+                before = p
+                place = (slots[seek(p, colours, slots)] - 1).to_u64()
+                v = filled | splat(place.to_u8()) * second
+            }
+            to[i * 4 + 1] = place.to_u8()
+            to[i * 4 + 3] = 255u8
+            i += 1
+        }
+        return out
+    }
     for y in 0..h {
         for x in 0..w {
             let p = pixel(px, y * w + x)
