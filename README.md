@@ -162,7 +162,7 @@ find images -name '*.png' | ./lossless > results.tsv && python3 bench/lossless.p
 
 **Animation.** Each frame is cut to the rectangle that changed. Inside it, bwebp either leaves unchanged pixels alone or stores them again, whichever is smaller.
 
-**Decoding.** `bwebp decode IN.webp OUT.rgba` reads lossless, lossy, alpha and animated files. All of libwebp's 131 test files come out pixel for pixel like libwebp's own, and 3,000 deliberately damaged files were decoded or refused without a crash (`test/decode.py`, `test/fuzz.py`). On every 20th picture of the suite, lossless files take 8% less processor time than with libwebp in total, though about half of them are a little slower, and lossy ones take 17% more.
+**Decoding.** `bwebp decode IN.webp OUT.rgba` reads lossless, lossy, alpha and animated files. All of libwebp's 131 test files come out pixel for pixel like libwebp's own, and 3,000 deliberately damaged files were decoded or refused without a crash (`test/decode.py`, `test/fuzz.py`). On every 20th picture of the suite, lossless files take less than half of libwebp's processor time in total, and none of the 143 is slower; lossy ones take 17% more. `decode_wide` gives the same pixels with the help of more threads, which pays off for animations, large lossless pictures and lossy ones with alpha.
 
 ## Before you bet the company on it
 
