@@ -289,6 +289,15 @@ priv fn contrast(luma: [u8; 256]) -> i32 {
     most.to_i32() - least.to_i32()
 }
 
+/// Whether every 4x4 block of a macroblock is nearly even, with all its pixels less than `most` from its first.
+@inline(always)
+@overflow(wrap)
+priv fn even_blocks(luma: [u8; 256], most: i32) -> bool {
+    let far = splat(0u8)
+    for k in 0..16u64 { far = std.simd.u8x16.max(far, far_apart(std.simd.u8x16.load(luma, k * 16), splat(luma[k * 16]))) }
+    !(far >= splat(if most > 255 { 255u8 } else { most.to_u8() })).any()
+}
+
 /// Predict luma whole by `mode` and see what that costs. Only the coefficients and the levels of plain
 /// rounding are kept.
 @overflow(wrap)
@@ -992,8 +1001,9 @@ priv fn code_blocks(f: Frame, bands: [Band], hidden: [u8], my: u64, from: u64, t
                     if other.score < choice.score { choice.levels = other.levels; choice.coefs = other.coefs; choice.ends = other.ends; choice.mode = m; choice.whole = true; choice.score = other.score }
                 }
             }
-            // Efforts 0 and 1 leave rough blocks to the small predictors, unless they are flat and just far off.
-            else if simple > 0 || least - WHOLE_RATE[mode.to_u64()] * t.light < t.luma.ac.to_u32() * (if t.refined { ROUGH_REFINED } else { ROUGH }) * 128 || contrast(own.luma) < t.luma.ac { try_whole(mode, own, around, t, r, above, beside, mut choice) }
+            // Efforts 0 and 1 leave rough blocks to the small predictors, unless they are flat and just far off,
+            // or made of flat blocks, which take a single level each.
+            else if simple > 0 || least - WHOLE_RATE[mode.to_u64()] * t.light < t.luma.ac.to_u32() * (if t.refined { ROUGH_REFINED } else { ROUGH }) * 128 || contrast(own.luma) < t.luma.ac || even_blocks(own.luma, t.luma.ac) { try_whole(mode, own, around, t, r, above, beside, mut choice) }
         }
         // Luma in small blocks.
         other.score = 0xffffffffffffffff

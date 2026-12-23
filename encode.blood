@@ -1528,7 +1528,7 @@ priv fn one_mode(logs: [u32], given: [u8], w: u64, h: u64, green: u32) -> u32 {
 priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [u32], logs: [u32], given: Effort, way: Way) -> Made needs { Hands } {
     let n = w * h
     let effort = given
-    if way.indexed && given.again == 1 { effort.depth = 2 }
+    if way.indexed && given.again == 1 { effort.depth = 8 }
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
     let tiles = tw * ((h + side - 1) >> tb)
@@ -1584,7 +1584,9 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
             picked
         }
     if predicted == 0 {
-        if copied {
+        // A code with a single symbol takes no bits, so nothing is smaller than a pixel at a time.
+        if colours.len() == 1 { literals(held, 0, n, mut tokens); made = n }
+        else if copied {
             if way.last && given.again > 0 { made = split(logs, held, w, h, price, effort, way.indexed, mut room[0..slots], mut tokens) }
             else {
                 made = if given.again == 0 && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) } else { matches(tb, held, n, w, price, effort.depth, if way.last { 0 } else { 256 }, modes.view_of(), false, true, mut room[0..slots], mut tokens) }
