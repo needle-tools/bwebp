@@ -219,6 +219,91 @@ priv fn tile_prices(tb: u64, logs: [u32], tokens: [u64], w: u64, h: u64, mut pri
     move out
 }
 
+/// How many of the pixels looked at in a tile are new, and how many of those were there before.
+@derive(Copy)
+priv struct Repeats { seen: u32, again: u32 }
+
+/// Look for repeated places by the pixels whose value happens to hash to 0, about 1 in 8. Those are
+/// the same ones wherever a place is repeated.
+@overflow(wrap)
+priv fn found_again(tb: u64, px: [u8], w: u64, h: u64, busy: [u8]) -> Vec<Repeats> {
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
+    let out: Vec<Repeats> = Vec.filled(tw * ((h + side - 1) >> tb), Repeats { seen: 0, again: 0 })
+    let held: Vec<u32> = Vec.filled(1 << 15, 0u32)
+    let table = held.view_of_mut()
+    let mix = std.simd.u32x4.splat(0x9e3779b1u32)
+    let low = std.simd.u32x4.splat(0x20000000u32)
+    for y in 1..h {
+        let tiles = (y >> tb) * tw
+        for tx in 0..tw {
+            if busy[tiles + tx] != 0u8 { continue }
+            let i = y * w + tx * side
+            let end = if (tx + 1) * side < w { i + side } else { (y + 1) * w }
+            while i < end {
+                let hits = (std.simd.u32x4.load(px, i * 4) * mix < low).bitmask()
+                while hits != 0 {
+                    let k = i + hits.trailing_zeros().to_u64()
+                    hits &= hits - 1
+                    let p = pixel(px, k)
+                    if p == pixel(px, k - 1) || p == pixel(px, k - w) { continue }
+                    let slot = hash4(px, k) & 0x7fff
+                    let at = table[slot].to_u64()
+                    let again: u32 = if at > 0 && (load(px, at * 4) == load(px, k * 4)).bitmask() == 0xffff { 1 } else { 0 }
+                    table[slot] = k.to_u32()
+                    let r = out[tiles + tx]
+                    out[tiles + tx] = Repeats { seen: r.seen + 1, again: r.again + again }
+                }
+                i += 4
+            }
+        }
+    }
+    move out
+}
+
+/// Roughly what the pixels of each tile that isn't `busy` cost at `price` without predicting them, in
+/// 1/256 bits, judged by every second row: those like the one to the left or above become copies.
+@overflow(wrap)
+priv fn rough_prices(tb: u64, px: [u8], w: u64, h: u64, price: [u32], busy: [u8]) -> Vec<u64> {
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
+    let th = (h + side - 1) >> tb
+    let out: Vec<u64> = Vec.filled(tw * th, 0u64)
+    let repeats = found_again(tb, px, w, h, busy)
+    for t in 0..tw * th {
+        if busy[t] != 0u8 { continue }
+        let y0 = (t / tw) << tb
+        let x0 = (t % tw) << tb
+        let x1 = if x0 + side < w { x0 + side } else { w }
+        let sum: u64 = 0
+        let rows: u64 = 0
+        let y = if y0 == 0 { 1u64 } else { y0 }
+        while y < y0 + side && y < h {
+            rows += 1
+            let inside = false
+            for i in y * w + (if x0 == 0 { 1u64 } else { x0 })..y * w + x1 {
+                let p = pixel(px, i)
+                if p == pixel(px, i - 1) || p == pixel(px, i - w) {
+                    if !inside { sum += COPIED }
+                    inside = true
+                } else {
+                    sum += alone(p, price, price[0..0])
+                    inside = false
+                }
+            }
+            y += 2
+        }
+        let all = if y0 + side < h { side } else { h - y0 }
+        // Pixels that were there before are copied too.
+        let r = repeats[t]
+        out[t] = if rows > 0 { sum * all / rows * (r.seen + 1 - r.again).to_u64() / (r.seen + 1).to_u64() } else { 0 }
+    }
+    move out
+}
+
+/// What a short copy costs, in 1/256 bits.
+const COPIED: u64 = 1500
+
 /// Kinds of symbols that tiles are compared by.
 const KINDS: u64 = 256
 /// Where the kinds of red, blue, alpha, distances and green start.
@@ -1126,12 +1211,14 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     let slots: u64 = if way.indexed || !suits_cache(logs, held, w, h) { 0 } else { 1024 }
     guess_prices(logs, held, w, h, mut price)
     let raw: Vec<u64> = []
-    if way.predict == 2 || !way.small {
+    let photos: u64 = 0
+    for t in 0..tiles { if busy[t] != 0u8 { photos += 1 } }
+    if way.predict == 2 && (given.again == 0 || given.again == 1 && photos * 4 > tiles * 3) { raw = rough_prices(tb, held, w, h, price, busy.view_of()) }
+    else if way.predict == 2 || !way.small {
         made = matches(tb, held, n, w, price, effort.first, 0, busy.view_of(), true, false, mut room[0..slots], mut tokens)
         raw = tile_prices(tb, logs, tokens[0..made], w, h, mut price)
     } else { raw = Vec.filled(tiles, 0u64) }
-    let photos: u64 = 0
-    for t in 0..tiles { if busy[t] != 0u8 { raw[t] = 1 << 40; photos += 1 } }
+    for t in 0..tiles { if busy[t] != 0u8 { raw[t] = 1 << 40 } }
     if way.predict < 2 { for t in 0..tiles { raw[t] = way.predict.to_u64() << 40 } }
     let copied = way.predict == 0 || way.small && (!way.last || given.again > 1 || given.again > 0 && n <= 16384) || way.predict == 2 && made + (photos << (tb * 2)) < n / 16
     let modes: Vec<u8> = Vec.filled(tiles, 0u8)
