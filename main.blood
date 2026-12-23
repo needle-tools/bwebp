@@ -18,8 +18,14 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
     let args = std.os.args()
     let exact = !(args.len() > 0 && args[0] == "--blend")
     if !exact { let _ = try args.remove(0) }
+    let level: u32 = 1
+    if args.len() > 0 && args[0].starts_with("--effort=") {
+        let asked: view str = args[0][9..]
+        level = std.num.parse_u64(asked)?.to_u32()
+        let _ = try args.remove(0)
+    }
     if args.len() < 4 {
-        std.sys.Stdio.eprintln("usage: bwebp [--blend] WIDTH HEIGHT IN.rgba OUT.webp [RUNS]")
+        std.sys.Stdio.eprintln("usage: bwebp [--blend] [--effort=0|1|2] WIDTH HEIGHT IN.rgba OUT.webp [RUNS]")
         return
     }
     let w = std.num.parse_u64(args[0])?
@@ -34,7 +40,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
     let out: Vec<u8> = []
     for _ in 0..runs {
         let start = std.perf.now_ns()
-        out = encode(rgba.view_of(), w, h, exact, 1)
+        out = encode(rgba.view_of(), w, h, exact, level)
         let took = std.perf.now_ns() - start
         if took < best { best = took }
     }
