@@ -15,6 +15,173 @@ priv fn move_up(mut px: [u8], to: u64, from: u64, count: u64) {
     while i < count { std.simd.u8x32.store(std.simd.u8x32.load(px, from + i), mut px, to + i); i += 32 }
 }
 
+/// What the header says about all macroblocks, by segment where there are four of something. `steps` has
+/// those for the first and other levels of luma, of means and of chroma. `smooth` has the filter's
+/// strength, for macroblocks predicted as a whole and in parts.
+@derive(Copy)
+priv struct Look { across: u64, steps: [[i32; 6]; 4], smooth: [[u8; 2]; 4], simple: bool, filtered: bool, sharp: i32 }
+
+/// What it takes to read the macroblocks, beside the probabilities of levels.
+@derive(Copy)
+priv struct Rules { mapped: bool, tree: [u64; 3], skips: bool, skip_prob: u64, dense: bool }
+
+/// A macroblock as read. `small` has the predictors of its 16 blocks unless it is predicted as a `whole`.
+/// `has` and `further` tell which blocks have levels, and which more than the first.
+@derive(Copy)
+priv struct Block { part: u8, whole: bool, mode: u8, colour: u8, has: u32, further: u32, small: [u8; 16] }
+
+/// A row of macroblocks, with the levels of those that have any, one after the other.
+priv struct Row { blocks: Vec<Block>, levels: Vec<[i16; 512]> }
+
+priv fn row_of(across: u64) -> Row {
+    Row { blocks: Vec.filled(across, Block { part: 0u8, whole: true, mode: 0u8, colour: 0u8, has: 0, further: 0, small: [0u8; 16] }), levels: Vec.filled(across, [0i16; 512]) }
+}
+
+/// Where reading stands. `up_some` and `up_small` have what the macroblocks above say about those below,
+/// whether they have levels and their predictors.
+priv struct Progress { first: Reader, others: Vec<Reader>, up_some: Vec<u32>, up_small: Vec<u8> }
+
+/// Read row `my`.
+@overflow(wrap)
+priv fn read_row(data: [u8], rules: Rules, look: Look, probs: [u8; 4096], links: [u64; 4096], my: u64, mut now: Progress, mut row: Row) fails { Broken } {
+    let r = now.first
+    let own = my & (now.others.len() - 1)
+    let beside: u32 = 0
+    let left = [0u8; 4]
+    let used: u64 = 0
+    for mx in 0..look.across {
+        // The predictors.
+        let part = if !rules.mapped { 0u64 } else if bit(mut r, data, rules.tree[0]) { if bit(mut r, data, rules.tree[2]) { 3 } else { 2 } } else if bit(mut r, data, rules.tree[1]) { 1 } else { 0 }
+        let empty = rules.skips && bit(mut r, data, rules.skip_prob)
+        let whole = bit(mut r, data, 145)
+        let mode: u32 = 0
+        if whole {
+            mode = if bit(mut r, data, 156) { if bit(mut r, data, 128) { BY_SLOPE } else { BY_LEFT } } else if bit(mut r, data, 163) { BY_TOP } else { BY_DC }
+            for x in 0..4u64 { now.up_small[mx * 4 + x] = mode.to_u8(); left[x] = mode.to_u8() }
+        } else {
+            let alone = r
+            for b in 0..16u64 {
+                let v = read_small(mut alone, data, now.up_small[mx * 4 + (b & 3)], left[b >> 2])
+                row.blocks[mx].small[b] = v
+                now.up_small[mx * 4 + (b & 3)] = v
+                left[b >> 2] = v
+            }
+            r = alone
+        }
+        let colour = if !bit(mut r, data, 142) { BY_DC } else if !bit(mut r, data, 114) { BY_TOP } else if bit(mut r, data, 183) { BY_SLOPE } else { BY_LEFT }
+        if r.missing > 9 { fail Broken { at: r.at } }
+
+        // The levels.
+        let has: u32 = 0
+        let further: u32 = 0
+        if empty {
+            // Blocks without means don't say anything about them.
+            let keep = if whole { 0u32 } else { 256 }
+            now.up_some[mx] = now.up_some[mx] & keep
+            beside = beside & keep
+        } else {
+            let (a, b) = if rules.dense { read_many(mut now.others[own], data, probs, links, whole, look.steps[part], mut now.up_some[mx], mut beside, mut row.levels[used]) }
+                else { read_few(mut now.others[own], data, probs, links, whole, look.steps[part], mut now.up_some[mx], mut beside, mut row.levels[used]) }
+            has = a
+            further = b
+            if has != 0 { used += 1 }
+            if now.others[own].missing > 9 { fail Broken { at: now.others[own].at } }
+        }
+        row.blocks[mx].part = part.to_u8()
+        row.blocks[mx].whole = whole
+        row.blocks[mx].mode = mode.to_u8()
+        row.blocks[mx].colour = colour.to_u8()
+        row.blocks[mx].has = has
+        row.blocks[mx].further = further
+    }
+    now.first = r
+}
+
+/// The pixels while they are worked on. Only the last few rows of macroblocks are kept in `px`, first the
+/// luma of all of them, then from `chroma` on U and V side by side, V `apart` bytes after U. There is room
+/// for a row more above, and for pixels to the left and right. `slot` is where the current row is.
+priv struct Canvas { w: u64, h: u64, down: u64, stride: u64, apart: u64, chroma: u64, slot: u64, done: u64, px: Vec<u8>, smooth: Vec<u8>, before: Vec<u8>, spare: Vec<u8>, by: [Strength; 64], ways: Ways }
+
+@overflow(wrap)
+priv fn canvas_of(w: u64, h: u64, look: Look) -> Canvas {
+    let stride = look.across * 16 + 128
+    Canvas {
+        w, h, down: (h + 15) >> 4, stride, apart: look.across * 8 + 32, chroma: (KEPT + 1) * 16 * stride + 32, slot: 1, done: 0,
+        px: Vec.filled((KEPT + 1) * 24 * stride, 127u8),
+        // For each macroblock the strength of its filter, plus 64 if its inside is filtered too.
+        smooth: Vec.filled(look.across, 0u8), before: Vec.filled(look.across, 0u8),
+        spare: Vec.filled(256, 0u8), by: strengths(look.sharp), ways: ways_of() }
+}
+
+/// Predict row `my` and add what its levels say, which are 0 afterwards.
+@overflow(wrap)
+priv fn paint_row(mut c: Canvas, look: Look, my: u64, mut row: Row) {
+    let stride = c.stride
+    let apart = c.apart
+    let luma = c.slot * 16 * stride + 32
+    let small_at = c.chroma + c.slot * 8 * stride
+    let ways = c.ways
+    let px = c.px.view_of_mut()
+    for y in 0..16u64 { px[luma + y * stride - 1] = 129u8 }
+    for y in 0..8u64 { px[small_at + y * stride - 1] = 129u8; px[small_at + apart + y * stride - 1] = 129u8 }
+    let used: u64 = 0
+    for mx in 0..look.across {
+        let b = row.blocks[mx]
+        let s = look.steps[b.part.to_u64()]
+        let ac = s[1].to_i16()
+        let at = luma + mx * 16
+        if b.whole { paint_whole(b.mode.to_u32(), mut px, at, stride, my > 0, mx > 0, mut row.levels[used], 1i16, ac, b.has, b.further) }
+        else {
+            let right = if my == 0 { 0x7f7f7f7fu32 } else if mx + 1 < look.across { std.bytes.load_u32_le(px, at - stride + 16) } else { px[at - stride + 15].to_u32() * 0x01010101 }
+            paint_small(b.small, ways, mut px, at, stride, right, mut row.levels[used], s[0].to_i16(), ac, b.has, b.further)
+        }
+        paint_colour(b.colour.to_u32(), mut px, small_at + mx * 8, apart, stride, my > 0, mx > 0, mut row.levels[used], s[4].to_i16(), s[5].to_i16(), b.has, b.further)
+        if b.has != 0 && used + 1 < look.across { used += 1 }
+        c.smooth[mx] = look.smooth[b.part.to_u64()][if b.whole { 0u64 } else { 1u64 }] | (if b.has != 0 || !b.whole { 64u8 } else { 0u8 })
+    }
+}
+
+/// Smooth what can be after painting row `my`, put it out and make room for the next row.
+@overflow(wrap)
+priv fn finish_rows(mut c: Canvas, look: Look, my: u64, mut out: Vec<u8>) {
+    let stride = c.stride
+    let apart = c.apart
+    let luma = c.slot * 16 * stride + 32
+    let small_at = c.chroma + c.slot * 8 * stride
+    // Predictions use unfiltered pixels, so the filter stays a row behind.
+    let end = my + 1 == c.down
+    if look.filtered {
+        if my > 0 { smooth_row(mut c.px.view_of_mut(), luma - 16 * stride, small_at - 8 * stride, apart, stride, c.before.view_of(), c.by, look.simple, my > 1) }
+        if end { smooth_row(mut c.px.view_of_mut(), luma, small_at, apart, stride, c.smooth.view_of(), c.by, look.simple, my > 0) }
+        else { std.mem.swap(mut c.smooth, mut c.before) }
+    }
+    // The filter may still change the last three rows. Rows of pixels go in pairs that lie between two
+    // rows of chroma, after the first one, which has only one.
+    let ready = if end { c.h } else if my == 0 { 0 } else { my * 16 - 7 }
+    let last = (c.w + 1) / 2 - 1
+    while c.done < ready {
+        let done = c.done
+        let first = luma + (done - my * 16) * stride
+        let one = small_at + ((if done == 0 { 0u64 } else { done - 1 }) / 2 - my * 8) * stride
+        let pair = done > 0 && done + 1 < c.h
+        let two = if pair { one + stride } else { one }
+        for k in 0..2u64 {
+            let i = two + k * apart
+            c.px[i - 1] = c.px[i]
+            c.px[i + last + 1] = c.px[i + last]
+        }
+        convert_rows(c.px, first, one, two, apart, stride, c.w, pair, mut out.view_of_mut(), done * c.w * 4, mut c.spare.view_of_mut())
+        c.done += if pair { 2 } else { 1 }
+    }
+    c.slot += 1
+    if c.slot > KEPT {
+        // Back to the start with the last two rows.
+        c.slot = 2
+        move_up(mut c.px.view_of_mut(), 0, (KEPT - 1) * 16 * stride, 32 * stride)
+        move_up(mut c.px.view_of_mut(), c.chroma - 32, c.chroma - 32 + (KEPT - 1) * 8 * stride, 16 * stride)
+    }
+}
+
 /// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels to RGBA.
 @overflow(wrap)
 priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
@@ -91,123 +258,22 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
     let skips = bit(mut r, data, 128)
     let skip_prob = if skips { prob_of(mut r, data) } else { 1u64 }
 
-
     let across = (w + 15) >> 4
-    let down = (h + 15) >> 4
-    // Only the last few rows of macroblocks are kept, first the luma of all of them, then U and V side by
-    // side. There is room for a row more above, and for pixels to the left and right.
-    let stride = across * 16 + 128
-    let apart = across * 8 + 32
-    let chroma = (KEPT + 1) * 16 * stride + 32
-    let px_: Vec<u8> = Vec.filled((KEPT + 1) * 24 * stride, 127u8)
-    let px = px_.view_of_mut()
+    let smooth = [[0u8; 2]; 4]
+    for k in 0..4u64 {
+        let l = levels[k] + by_ref[0]
+        smooth[k] = [pinned(l, 63).to_u8(), pinned(l + by_mode[0], 63).to_u8()]
+    }
+    let look = Look { across, steps, smooth, simple, filtered: strength != 0, sharp }
+    let rules = Rules { mapped, tree, skips, skip_prob, dense }
+    let now = Progress { first: r, others: move readers, up_some: Vec.filled(across, 0u32), up_small: Vec.filled(across * 4, 0u8) }
+    let row = row_of(across)
+    let c = canvas_of(w, h, look)
     let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
-    let spare: Vec<u8> = Vec.filled(256, 0u8)
-    let up_some: Vec<u32> = Vec.filled(across, 0u32)
-    let up_small: Vec<u8> = Vec.filled(across * 4, 0u8)
-    // For each macroblock the strength of its filter, plus 64 if its inside is filtered too.
-    let levels_: Vec<u8> = Vec.filled(across, 0u8)
-    let before: Vec<u8> = Vec.filled(across, 0u8)
-    let by = strengths(sharp)
-    let ways = ways_of()
-    let coefs = [0i16; 512]
-    let last = (w + 1) / 2 - 1
-    // Where the current row of macroblocks is kept, and the next row of pixels to put out.
-    let slot: u64 = 1
-    let done: u64 = 0
-    for my in 0..down {
-        let luma = slot * 16 * stride + 32
-        let small_at = chroma + slot * 8 * stride
-        for y in 0..16u64 { px[luma + y * stride - 1] = 129u8 }
-        for y in 0..8u64 { px[small_at + y * stride - 1] = 129u8; px[small_at + apart + y * stride - 1] = 129u8 }
-        let beside: u32 = 0
-        let left = [0u8; 4]
-        for mx in 0..across {
-            // The predictors.
-            let part_ = if !mapped { 0u64 } else if bit(mut r, data, tree[0]) { if bit(mut r, data, tree[2]) { 3 } else { 2 } } else if bit(mut r, data, tree[1]) { 1 } else { 0 }
-            let empty = skips && bit(mut r, data, skip_prob)
-            let whole = bit(mut r, data, 145)
-            let mode: u32 = 0
-            let small = [0u8; 16]
-            if whole {
-                mode = if bit(mut r, data, 156) { if bit(mut r, data, 128) { BY_SLOPE } else { BY_LEFT } } else if bit(mut r, data, 163) { BY_TOP } else { BY_DC }
-                for x in 0..4u64 { up_small[mx * 4 + x] = mode.to_u8(); left[x] = mode.to_u8() }
-            } else {
-                let own = r
-                for b in 0..16u64 {
-                    let v = read_small(mut own, data, up_small[mx * 4 + (b & 3)], left[b >> 2])
-                    small[b] = v
-                    up_small[mx * 4 + (b & 3)] = v
-                    left[b >> 2] = v
-                }
-                r = own
-            }
-            let colour = if !bit(mut r, data, 142) { BY_DC } else if !bit(mut r, data, 114) { BY_TOP } else if bit(mut r, data, 183) { BY_SLOPE } else { BY_LEFT }
-            if r.missing > 9 { fail Broken { at: r.at } }
-
-            // The levels.
-            let has: u32 = 0
-            let further: u32 = 0
-            let some = false
-            if empty {
-                // Blocks without means don't say anything about them.
-                let keep = if whole { 0u32 } else { 256 }
-                up_some[mx] = up_some[mx] & keep
-                beside = beside & keep
-            } else {
-                let k = my & (count - 1)
-                let (a, b) = if dense { read_many(mut readers[k], data, probs, links, whole, steps[part_], mut up_some[mx], mut beside, mut coefs) }
-                    else { read_few(mut readers[k], data, probs, links, whole, steps[part_], mut up_some[mx], mut beside, mut coefs) }
-                has = a
-                further = b
-                if readers[k].missing > 9 { fail Broken { at: readers[k].at } }
-            }
-
-            // The pixels.
-            let s = steps[part_]
-            let ac = s[1].to_i16()
-            let at = luma + mx * 16
-            if whole { paint_whole(mode, mut px, at, stride, my > 0, mx > 0, mut coefs, 1i16, ac, has, further) }
-            else {
-                let right = if my == 0 { 0x7f7f7f7fu32 } else if mx + 1 < across { std.bytes.load_u32_le(px, at - stride + 16) } else { px[at - stride + 15].to_u32() * 0x01010101 }
-                paint_small(small, ways, mut px, at, stride, right, mut coefs, s[0].to_i16(), ac, has, further)
-            }
-            paint_colour(colour, mut px, small_at + mx * 8, apart, stride, my > 0, mx > 0, mut coefs, s[4].to_i16(), s[5].to_i16(), has, further)
-            let f = levels[part_] + by_ref[0] + (if whole { 0i32 } else { by_mode[0] })
-            levels_[mx] = pinned(f, 63).to_u8() | (if has != 0 || !whole { 64u8 } else { 0u8 })
-        }
-
-        // Predictions use unfiltered pixels, so the filter stays a row behind.
-        let end = my + 1 == down
-        if strength != 0 {
-            if my > 0 { smooth_row(mut px, luma - 16 * stride, small_at - 8 * stride, apart, stride, before.view_of(), by, simple, my > 1) }
-            if end { smooth_row(mut px, luma, small_at, apart, stride, levels_.view_of(), by, simple, my > 0) }
-            else { let t = move before; before = move levels_; levels_ = move t }
-        }
-        // The filter may still change the last three rows. Rows of pixels go in pairs that lie between two
-        // rows of chroma, after the first one, which has only one.
-        let ready = if end { h } else { my * 16 - 7 }
-        if my == 0 && !end { ready = 0 }
-        while done < ready {
-            let first = luma + (done - my * 16) * stride
-            let one = small_at + ((if done == 0 { 0u64 } else { done - 1 }) / 2 - my * 8) * stride
-            let pair = done > 0 && done + 1 < h
-            let two = if pair { one + stride } else { one }
-            for k in 0..2u64 {
-                let c = two + k * apart
-                px[c - 1] = px[c]
-                px[c + last + 1] = px[c + last]
-            }
-            convert_rows(px, first, one, two, apart, stride, w, pair, mut out.view_of_mut(), done * w * 4, mut spare.view_of_mut())
-            done += if pair { 2 } else { 1 }
-        }
-        slot += 1
-        if slot > KEPT {
-            // Back to the start with the last two rows.
-            slot = 2
-            move_up(mut px, 0, (KEPT - 1) * 16 * stride, 32 * stride)
-            move_up(mut px, chroma - 32, chroma - 32 + (KEPT - 1) * 8 * stride, 16 * stride)
-        }
+    for my in 0..c.down {
+        read_row(data, rules, look, probs, links, my, mut now, mut row)?
+        paint_row(mut c, look, my, mut row)
+        finish_rows(mut c, look, my, mut out)
     }
     out
 }
