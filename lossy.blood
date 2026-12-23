@@ -117,6 +117,9 @@ priv fn planes_of(rgba: [u8], w: u64, h: u64) -> Planes {
 
 const COLOUR_FINER: u64 = 4
 
+/// More tokens than this go into four partitions.
+const MANY: u64 = 100000
+
 /// The step index for a quality from 0 to 100, on the same scale as libwebp's.
 @overflow(wrap)
 priv fn index_of(quality: f32) -> u64 {
@@ -400,27 +403,32 @@ priv fn try_colour(mode: u32, src: [u8], pred: [u8], t: Tuning, r: Rates, above:
     error + rate.to_u64() * t.worth.to_u64()
 }
 
+/// The tokens that name each 4x4 predictor, with the places for neighbours that are both 0.
+const NAMED: [i16; 80] = [
+    1312, 1312, 1312, 1312, 1312, 1312, 1312, 1312,
+    -31456, 1313, 1312, 1312, 1312, 1312, 1312, 1312,
+    -31456, -31455, 1314, 1312, 1312, 1312, 1312, 1312,
+    -31456, -31455, -31454, 1315, 1316, 1312, 1312, 1312,
+    -31456, -31455, -31454, 1315, -31452, 1317, 1312, 1312,
+    -31456, -31455, -31454, 1315, -31452, -31451, 1312, 1312,
+    -31456, -31455, -31454, -31453, 1318, 1312, 1312, 1312,
+    -31456, -31455, -31454, -31453, -31450, 1319, 1312, 1312,
+    -31456, -31455, -31454, -31453, -31450, -31449, 1320, 1312,
+    -31456, -31455, -31454, -31453, -31450, -31449, -31448, 1312,
+]
+const NAMED_LEN: [u8; 10] = [
+    1, 2, 3, 5, 6, 6, 5, 6, 7, 7,
+]
+
 /// Send the predictor of a 4x4 block.
+@inline(always)
 @overflow(wrap)
-priv fn code_small(mut c: Coder, mode: u32, above: u8, beside: u8) {
-    let at = above.to_u64() * 90 + beside.to_u64() * 9
-    let p = SUBMODE_PROB[at..at + 9]
-    code(mut c, mode != 0, p[0].to_u32())
-    if mode == 0 { return }
-    code(mut c, mode != 1, p[1].to_u32())
-    if mode == 1 { return }
-    code(mut c, mode != 2, p[2].to_u32())
-    if mode == 2 { return }
-    code(mut c, mode >= 6, p[3].to_u32())
-    if mode < 6 {
-        code(mut c, mode != 3, p[4].to_u32())
-        if mode != 3 { code(mut c, mode != 4, p[5].to_u32()) }
-    } else {
-        code(mut c, mode != 6, p[6].to_u32())
-        if mode == 6 { return }
-        code(mut c, mode != 7, p[7].to_u32())
-        if mode != 7 { code(mut c, mode != 8, p[8].to_u32()) }
-    }
+priv fn put_small(mut t: Tokens, mode: u8, above: u8, beside: u8) {
+    let m = mode.to_u64()
+    let base = std.simd.i16x8.splat((above.to_u64() * 90 + beside.to_u64() * 9).to_i16())
+    let list = t.list.view_of_mut()
+    std.simd.i16x8.store(std.simd.i16x8.load_slice(NAMED, m * 8) + base, mut list, t.count * 2)
+    t.count += NAMED_LEN[m].to_u64()
 }
 
 /// Which macroblocks are fully transparent, or nothing if none are. In the others the hidden pixels
@@ -533,10 +541,12 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     let blue = planes.u.view_of()
     let red = planes.v.view_of()
 
-    let tokens = Tokens { list: Vec.with_capacity(w * h / 4 + 1024), seen: Vec.filled(PROBS, 0u64) }
-    // For each macroblock its predictors and whether it has anything to send, and the 4x4 predictors.
-    let kinds: Vec<u8> = Vec.with_capacity(across * down * 4)
-    let smalls: Vec<u8> = Vec.with_capacity(across * down * 16)
+    let tokens = tokens_new(across * down * 100 + 12000)
+    // Where the tokens of each row start.
+    let rows: Vec<u64> = [0u64]
+    // The predictors of all macroblocks go into the first partition.
+    let names = tokens_new(across * down * 24 + 12000)
+    let parts = indexes[0] != indexes[1] || indexes[1] != indexes[2] || indexes[2] != indexes[3]
     // The last rows of the macroblocks above.
     let up_y: Vec<u8> = Vec.filled(stride + 8, 127u8)
     let up_u: Vec<u8> = Vec.filled(half, 127u8)
@@ -552,7 +562,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     let skipped: u64 = 0
     for my in 0..down {
         if my > 0 {
-            fit_probs(r, tokens.seen.view_of(), mut probs, mut changed)
+            fit_probs(r, tokens_seen(tokens), mut probs, mut changed)
             rates_update(mut r, probs)
         }
         let beside = Near { flags: [0u8; 9] }
@@ -667,6 +677,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
             } else { try_colour(mode, src, pred, t, r, above, beside, mut px, mut choice) }
 
             // Send it.
+            tokens_reserve(mut tokens)
             let some = false
             for i in 0..25u64 { if choice.ends[i] > (if choice.whole && i < 16 { 1u64 } else { 0 }) { some = true } }
             let a = above
@@ -697,11 +708,27 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
                 if choice.whole { a.flags[8] = 0u8; beside.flags[8] = 0u8 }
             }
             up_near[mx] = a
-            kinds.push(if choice.whole { 1u8 } else { 0u8 })
-            kinds.push(choice.mode.to_u8())
-            kinds.push(choice.colour.to_u8())
-            kinds.push(if some { 0u8 } else { 1u8 })
-            for i in 0..16u64 { smalls.push(choice.small[i]) }
+            tokens_reserve(mut names)
+            if parts {
+                let v = which[my * across + mx].to_u64()
+                put(mut names, TREE, v >= 2)
+                put(mut names, TREE + 1 + (v >> 1), v & 1 != 0)
+            }
+            put(mut names, SKIPPED, !some)
+            put(mut names, GIVEN + 145, choice.whole)
+            if choice.whole {
+                let m = choice.mode
+                put(mut names, GIVEN + 156, m == BY_SLOPE || m == BY_LEFT)
+                if m == BY_SLOPE || m == BY_LEFT { put(mut names, GIVEN + 128, m == BY_SLOPE) } else { put(mut names, GIVEN + 163, m == BY_TOP) }
+            } else {
+                for b in 0..16u64 { put_small(mut names, choice.small[b], if b < 4 { up_small[mx * 4 + b] } else { choice.small[b - 4] }, if b & 3 == 0 { left[b >> 2] } else { choice.small[b - 1] }) }
+            }
+            let m = choice.colour
+            put(mut names, GIVEN + 142, m != BY_DC)
+            if m != BY_DC {
+                put(mut names, GIVEN + 114, m != BY_TOP)
+                if m != BY_TOP { put(mut names, GIVEN + 183, m != BY_LEFT) }
+            }
             for i in 0..4u64 { up_small[mx * 4 + i] = choice.small[12 + i]; left[i] = choice.small[i * 4 + 3] }
 
             // The edges the next macroblocks see.
@@ -711,14 +738,14 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
             for y in 0..16u64 { px[LUMA + y * SPAN8 - 1] = px[LUMA + y * SPAN8 + 15] }
             for y in 0..8u64 { px[CHROMA_U + y * SPAN8 - 1] = px[CHROMA_U + y * SPAN8 + 7]; px[CHROMA_V + y * SPAN8 - 1] = px[CHROMA_V + y * SPAN8 + 7] }
         }
+        rows.push(tokens.count)
     }
 
     // The header and predictors go into the first partition.
-    fit_probs(r, tokens.seen.view_of(), mut probs, mut changed)
-    let c = coder_new(across * down * 6 + 1024)
+    fit_probs(r, tokens_seen(tokens), mut probs, mut changed)
+    let c = lane_new(names.count / 32 + 1024)
     code_bits(mut c, 0, 2)
     // Segments: which macroblock is in which, their step indexes and filter strengths.
-    let parts = indexes[0] != indexes[1] || indexes[1] != indexes[2] || indexes[2] != indexes[3]
     let tree = [255u32; 3]
     code_bits(mut c, if parts { 1 } else { 0 }, 1)
     if parts {
@@ -741,8 +768,10 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     code_bits(mut c, filter_of(index), 6)
     code_bits(mut c, 0, 3)
     code_bits(mut c, 0, 1)
-    // One partition of tokens, one step index, no differences from it.
-    code_bits(mut c, 0, 2)
+    // How many partitions of tokens, one step index, no differences from it. Every further partition
+    // takes 3 bytes, which has to be next to nothing.
+    let ways: u64 = if tokens.count > MANY { 4 } else { 1 }
+    code_bits(mut c, if ways > 1 { 2 } else { 0 }, 2)
     code_bits(mut c, index.to_u32(), 7)
     code_bits(mut c, 0, 3)
     for _ in 0..2u32 {
@@ -756,53 +785,23 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
         if changed[i] != 0u8 { code_bits(mut c, probs[i].to_u32(), 8) }
     }
     let all = across * down
-    code_bits(mut c, if skipped > 0 { 1 } else { 0 }, 1)
+    code_bits(mut c, 1, 1)
     let sent = (all - skipped) * 255 / all
     let skip_prob = (if sent < 1 { 1u64 } else { sent }).to_u32()
-    if skipped > 0 { code_bits(mut c, skip_prob, 8) }
-    for i in 0..up_small.len() { up_small[i] = 0u8 }
-    for my in 0..down {
-        let left = [0u8; 4]
-        for mx in 0..across {
-            let i = my * across + mx
-            let k = kinds.view_of()[i * 4..i * 4 + 4]
-            let own = smalls.view_of()[i * 16..i * 16 + 16]
-            if parts {
-                let v = which[i].to_u64()
-                code(mut c, v >= 2, tree[0])
-                code(mut c, v & 1 != 0, tree[1 + (v >> 1)])
-            }
-            if skipped > 0 { code(mut c, k[3] != 0u8, skip_prob) }
-            code(mut c, k[0] != 0u8, 145)
-            if k[0] != 0u8 {
-                let m = k[1].to_u32()
-                code(mut c, m == BY_SLOPE || m == BY_LEFT, 156)
-                if m == BY_SLOPE || m == BY_LEFT { code(mut c, m == BY_SLOPE, 128) } else { code(mut c, m == BY_TOP, 163) }
-                for x in 0..4u64 { up_small[mx * 4 + x] = k[1]; left[x] = k[1] }
-            } else {
-                for b in 0..16u64 {
-                    let v = own[b]
-                    code_small(mut c, v.to_u32(), up_small[mx * 4 + (b & 3)], left[b >> 2])
-                    up_small[mx * 4 + (b & 3)] = v
-                    left[b >> 2] = v
-                }
-            }
-            let m = k[2].to_u32()
-            code(mut c, m != BY_DC, 142)
-            if m != BY_DC {
-                code(mut c, m != BY_TOP, 114)
-                if m != BY_TOP { code(mut c, m != BY_LEFT, 183) }
-            }
-        }
-    }
-    let head = coder_finish(move c)
+    code_bits(mut c, skip_prob, 8)
+    let table = [0u8; 4096]
+    for i in 0..PROBS { table[i] = probs[i] }
+    for i in 0..256u64 { table[GIVEN + i] = i.to_u8() }
+    for i in 0..900u64 { table[NAMES + i] = SUBMODE_PROB[i] }
+    for i in 0..3u64 { table[TREE + i] = tree[i].to_u8() }
+    table[SKIPPED] = skip_prob.to_u8()
+    let bodies = code_all(tokens.list.view_of()[0..tokens.count * 2], rows.view_of(), ways, mut c, names.list.view_of()[0..names.count * 2], table)
+    let head = lane_finish(move c)
     // The file has 19 bits for this size.
     if head.len() >= 1 << 19 { return [] }
-    let c = coder_new(tokens.list.len() / 8 + 1024)
-    code_tokens(mut c, tokens.list.view_of(), probs)
-    let body = coder_finish(move c)
-
-    let out = std.bytes.Bytes.with_capacity(head.len() + body.len() + 16)
+    let total = head.len() + 32
+    for k in 0..ways { total += bodies[k].len() }
+    let out = std.bytes.Bytes.with_capacity(total)
     let first = (head.len().to_u32() << 5) | 0x10
     out.push_byte((first & 255).to_u8())
     out.push_byte(((first >> 8) & 255).to_u8())
@@ -813,7 +812,13 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     out.push_u16_le(w.to_u16())
     out.push_u16_le(h.to_u16())
     out.push_bytes(head)
-    out.push_bytes(body)
+    for k in 0..ways - 1 {
+        let n = bodies[k].len()
+        out.push_byte((n & 255).to_u8())
+        out.push_byte(((n >> 8) & 255).to_u8())
+        out.push_byte(((n >> 16) & 255).to_u8())
+    }
+    for k in 0..ways { out.push_bytes(bodies[k].view_of()) }
     std.bytes.Bytes.into_vec(move out)
 }
 

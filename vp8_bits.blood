@@ -1,90 +1,268 @@
 namespace bwebp
 
-/// VP8's arithmetic coder: every bit comes with the probability, out of 256, that it is 0.
-priv struct Coder {
-    priv out: Vec<u8>
-    priv range: u32
-    priv value: u64
-    /// Bits waiting in `value`, less 8.
-    priv bits: i32
-    /// Bytes of 0xff held back in case a carry comes.
-    priv run: u64
+/// Where VP8's arithmetic coder is: every bit comes with the probability, out of 256, that it is 0.
+@derive(Copy)
+priv struct Stand {
+    range: u32
+    /// Bits waiting in `value`, less 16.
+    bits: i32
+    value: u64
 }
 
-priv fn coder_new(capacity: u64) -> Coder { Coder { out: Vec.with_capacity(capacity), range: 254, value: 0, bits: 0 - 8, run: 0 } }
+/// A coder with its output in words of 32 bits, each with a carry into the one before still on top.
+priv struct Lane { stand: Stand, words: Vec<u64> }
 
+priv fn lane_new(capacity: u64) -> Lane { Lane { stand: Stand { range: 254, bits: 0 - 8, value: 0 }, words: Vec.with_capacity(capacity) } }
+
+/// Code one bit, given as 0 or all ones. Bits are hard to predict, so nothing here branches on them.
+@inline(always)
 @overflow(wrap)
-priv fn coder_flush(mut c: Coder) {
-    let s = (8 + c.bits).to_u64()
-    let b = c.value >> s
-    c.value -= b << s
-    c.bits -= 8
-    if b & 0xff == 0xff { c.run += 1; return }
-    let carry = b & 0x100 != 0
-    let n = c.out.len()
-    if carry && n > 0 { c.out[n - 1] = c.out[n - 1] + 1 }
-    while c.run > 0 { c.out.push(if carry { 0u8 } else { 255u8 }); c.run -= 1 }
-    c.out.push((b & 0xff).to_u8())
+priv fn after_bit(c: Stand, one: u32, prob: u32) -> Stand {
+    let split = (c.range * prob) >> 8
+    let value = c.value + ((split + 1) & one).to_u64()
+    let left = (if one != 0 { c.range - split - 1 } else { split }) + 1
+    // Shift until the range fills 7 bits again.
+    let shift = left.leading_zeros() - 24
+    Stand { range: (left << shift) - 1, bits: c.bits + shift.to_i32(), value: value << shift.to_u64() }
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn code(mut c: Coder, bit: bool, prob: u32) {
-    // Bits are hard to predict, so nothing here branches on them.
-    let split = (c.range * prob) >> 8
-    let one = if bit { 0xffffffffu32 } else { 0 }
-    c.value += ((split + 1) & one).to_u64()
-    let left = (split & ~one) | ((c.range - split - 1) & one)
-    // Shift until the range fills 7 bits again.
-    let shift = (left + 1).leading_zeros() - 24
-    c.range = ((left + 1) << shift) - 1
-    c.value = c.value << shift.to_u64()
-    c.bits += shift.to_i32()
-    if c.bits > 0 { coder_flush(mut c) }
+priv fn after_token(c: Stand, tokens: [u8], i: u64, probs: [u8; 4096]) -> Stand {
+    let v = std.bytes.load_u16_le(tokens, i * 2).to_u32()
+    after_bit(c, 0 - (v >> 15), probs[(v & 4095).to_u64()].to_u32())
 }
 
-/// Code every token of a picture. The coder's state stays in registers for some 32 bits at a time.
+/// Put 32 bits away if there are that many. This has to happen after every other bit.
+@inline(always)
 @overflow(wrap)
-priv fn code_tokens(mut c: Coder, tokens: [u16], probs: [u8; 1056]) {
-    let range = c.range
-    let value = c.value
-    let bits = c.bits
-    for t in tokens {
-        let v = t.to_u32()
-        let prob = if v & GIVEN != 0 { v & 255 } else { probs[(v & 0x3fff).to_u64()].to_u32() }
-        let split = (range * prob) >> 8
-        let one = 0 - (v >> 15)
-        value += ((split + 1) & one).to_u64()
-        let left = (split & ~one) | ((range - split - 1) & one)
-        let shift = (left + 1).leading_zeros() - 24
-        range = ((left + 1) << shift) - 1
-        value = value << shift.to_u64()
-        bits += shift.to_i32()
-        if bits > 32 {
-            c.value = value
-            c.bits = bits
-            while c.bits > 0 { coder_flush(mut c) }
-            value = c.value
-            bits = c.bits
-        }
+priv fn settle(c: Stand, mut words: Vec<u64>) -> Stand {
+    if c.bits < 24 { return c }
+    let s = (c.bits - 16).to_u64()
+    let w = c.value >> s
+    words.push(w)
+    Stand { range: c.range, bits: c.bits - 32, value: c.value - (w << s) }
+}
+
+/// The bytes a lane has coded.
+@overflow(wrap)
+priv fn lane_finish(move c: Lane) -> Vec<u8> {
+    // Everything up to the last bit of `value` counts. After that a decoder reads zeros.
+    let width = (16 + c.stand.bits).to_u64()
+    let v = c.stand.value << (56 - width)
+    let size = c.words.len() * 4 + (width + 7) / 8
+    c.words.push(v >> 24)
+    c.words.push((v & 0xffffff) << 8)
+    let out: Vec<u8> = Vec.filled(c.words.len() * 4, 0u8)
+    let to = out.view_of_mut()
+    let i = c.words.len()
+    let carry: u64 = 0
+    while i > 0 {
+        i -= 1
+        let w = c.words[i] + carry
+        carry = w >> 32
+        std.bytes.store_u32_le_slice(mut to, i * 4, std.u32.swap_bytes((w & 0xffffffff).to_u32()))
     }
-    c.range = range
-    c.value = value
-    c.bits = bits
-    while c.bits > 0 { coder_flush(mut c) }
+    out.truncate(size)
+    move out
+}
+
+/// Tokens that are coded one after the other: every `step`th row from `row` on.
+@derive(Copy)
+priv struct Course { row: u64, step: u64, at: u64, end: u64 }
+
+/// Move on to the next row that has tokens. Returns whether there is one.
+@overflow(wrap)
+priv fn course_next(mut c: Course, rows: [u64]) -> bool {
+    while c.at == c.end {
+        if c.row + 1 >= rows.len() { return false }
+        c.at = rows[c.row]
+        c.end = rows[c.row + 1]
+        c.row += c.step
+    }
+    true
+}
+
+/// Code the first `n` tokens of each: four rows and part of the first partition.
+@inline(never)
+@overflow(wrap)
+priv fn code_five(mut a: Lane, mut b: Lane, mut c: Lane, mut d: Lane, mut head: Lane, ta: [u8], tb: [u8], tc: [u8], td: [u8], th: [u8], n: u64, probs: [u8; 4096]) {
+    let sa = a.stand
+    let sb = b.stand
+    let sc = c.stand
+    let sd = d.stand
+    let sh = head.stand
+    let i: u64 = 0
+    while i + 1 < n {
+        sa = after_token(sa, ta, i, probs)
+        sb = after_token(sb, tb, i, probs)
+        sc = after_token(sc, tc, i, probs)
+        sd = after_token(sd, td, i, probs)
+        sh = after_token(sh, th, i, probs)
+        sa = after_token(sa, ta, i + 1, probs)
+        sb = after_token(sb, tb, i + 1, probs)
+        sc = after_token(sc, tc, i + 1, probs)
+        sd = after_token(sd, td, i + 1, probs)
+        sh = after_token(sh, th, i + 1, probs)
+        sa = settle(sa, mut a.words)
+        sb = settle(sb, mut b.words)
+        sc = settle(sc, mut c.words)
+        sd = settle(sd, mut d.words)
+        sh = settle(sh, mut head.words)
+        i += 2
+    }
+    if i < n {
+        sa = settle(after_token(sa, ta, i, probs), mut a.words)
+        sb = settle(after_token(sb, tb, i, probs), mut b.words)
+        sc = settle(after_token(sc, tc, i, probs), mut c.words)
+        sd = settle(after_token(sd, td, i, probs), mut d.words)
+        sh = settle(after_token(sh, th, i, probs), mut head.words)
+    }
+    a.stand = sa
+    b.stand = sb
+    c.stand = sc
+    d.stand = sd
+    head.stand = sh
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn code_four(mut a: Lane, mut b: Lane, mut c: Lane, mut d: Lane, ta: [u8], tb: [u8], tc: [u8], td: [u8], n: u64, probs: [u8; 4096]) {
+    let sa = a.stand
+    let sb = b.stand
+    let sc = c.stand
+    let sd = d.stand
+    let i: u64 = 0
+    while i + 1 < n {
+        sa = after_token(sa, ta, i, probs)
+        sb = after_token(sb, tb, i, probs)
+        sc = after_token(sc, tc, i, probs)
+        sd = after_token(sd, td, i, probs)
+        sa = after_token(sa, ta, i + 1, probs)
+        sb = after_token(sb, tb, i + 1, probs)
+        sc = after_token(sc, tc, i + 1, probs)
+        sd = after_token(sd, td, i + 1, probs)
+        sa = settle(sa, mut a.words)
+        sb = settle(sb, mut b.words)
+        sc = settle(sc, mut c.words)
+        sd = settle(sd, mut d.words)
+        i += 2
+    }
+    if i < n {
+        sa = settle(after_token(sa, ta, i, probs), mut a.words)
+        sb = settle(after_token(sb, tb, i, probs), mut b.words)
+        sc = settle(after_token(sc, tc, i, probs), mut c.words)
+        sd = settle(after_token(sd, td, i, probs), mut d.words)
+    }
+    a.stand = sa
+    b.stand = sb
+    c.stand = sc
+    d.stand = sd
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn code_two(mut a: Lane, mut b: Lane, ta: [u8], tb: [u8], n: u64, probs: [u8; 4096]) {
+    let sa = a.stand
+    let sb = b.stand
+    let i: u64 = 0
+    while i + 1 < n {
+        sa = after_token(sa, ta, i, probs)
+        sb = after_token(sb, tb, i, probs)
+        sa = after_token(sa, ta, i + 1, probs)
+        sb = after_token(sb, tb, i + 1, probs)
+        sa = settle(sa, mut a.words)
+        sb = settle(sb, mut b.words)
+        i += 2
+    }
+    if i < n {
+        sa = settle(after_token(sa, ta, i, probs), mut a.words)
+        sb = settle(after_token(sb, tb, i, probs), mut b.words)
+    }
+    a.stand = sa
+    b.stand = sb
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn code_one(mut a: Lane, ta: [u8], n: u64, probs: [u8; 4096]) {
+    let sa = a.stand
+    let i: u64 = 0
+    while i + 1 < n {
+        sa = after_token(sa, ta, i, probs)
+        sa = after_token(sa, ta, i + 1, probs)
+        sa = settle(sa, mut a.words)
+        i += 2
+    }
+    if i < n {
+        sa = settle(after_token(sa, ta, i, probs), mut a.words)
+    }
+    a.stand = sa
+}
+
+/// Code the tokens of a picture in `parts` partitions, 1 or 4, and those of `head`, which has a coder
+/// that has started already. `rows` says where each row's tokens start. A coder spends its time
+/// waiting for its own last step, so five of them side by side take little longer than one.
+@overflow(wrap)
+priv fn code_all(tokens: [u8], rows: [u64], parts: u64, mut head: Lane, first: [u8], probs: [u8; 4096]) -> Vec<Vec<u8>> {
+    let room = tokens.len() / 32 / parts + 64
+    let more = if parts > 1 { room } else { 1 }
+    let a = lane_new(room)
+    let b = lane_new(more)
+    let c = lane_new(more)
+    let d = lane_new(more)
+    let ways = [Course { row: rows.len(), step: parts, at: 0, end: 0 }; 4]
+    for k in 0..parts { ways[k].row = k }
+    let at: u64 = 0
+    let size = first.len() / 2
+    while parts > 1 && course_next(mut ways[0], rows) && course_next(mut ways[1], rows) && course_next(mut ways[2], rows) && course_next(mut ways[3], rows) {
+        let n = ways[0].end - ways[0].at
+        for k in 1..4u64 { if ways[k].end - ways[k].at < n { n = ways[k].end - ways[k].at } }
+        if at < size && size - at < n { n = size - at }
+        let ta = tokens[ways[0].at * 2..(ways[0].at + n) * 2]
+        let tb = tokens[ways[1].at * 2..(ways[1].at + n) * 2]
+        let tc = tokens[ways[2].at * 2..(ways[2].at + n) * 2]
+        let td = tokens[ways[3].at * 2..(ways[3].at + n) * 2]
+        if at < size {
+            code_five(mut a, mut b, mut c, mut d, mut head, ta, tb, tc, td, first[at * 2..(at + n) * 2], n, probs)
+            at += n
+        } else { code_four(mut a, mut b, mut c, mut d, ta, tb, tc, td, n, probs) }
+        for k in 0..4u64 { ways[k].at += n }
+    }
+    // What is left of each, together with the head if that has more to come.
+    code_rest(mut a, mut ways[0], tokens, rows, mut head, first, mut at, probs)
+    code_rest(mut b, mut ways[1], tokens, rows, mut head, first, mut at, probs)
+    code_rest(mut c, mut ways[2], tokens, rows, mut head, first, mut at, probs)
+    code_rest(mut d, mut ways[3], tokens, rows, mut head, first, mut at, probs)
+    if at < size { code_one(mut head, first[at * 2..size * 2], size - at, probs) }
+    let out: Vec<Vec<u8>> = []
+    out.push(lane_finish(move a))
+    if parts > 1 { out.push(lane_finish(move b)); out.push(lane_finish(move c)); out.push(lane_finish(move d)) }
+    move out
+}
+
+@overflow(wrap)
+priv fn code_rest(mut c: Lane, mut way: Course, tokens: [u8], rows: [u64], mut head: Lane, first: [u8], mut at: u64, probs: [u8; 4096]) {
+    let size = first.len() / 2
+    while course_next(mut way, rows) {
+        let n = way.end - way.at
+        if at < size && size - at < n { n = size - at }
+        let ta = tokens[way.at * 2..(way.at + n) * 2]
+        if at < size {
+            code_two(mut c, mut head, ta, first[at * 2..(at + n) * 2], n, probs)
+            at += n
+        } else { code_one(mut c, ta, n, probs) }
+        way.at += n
+    }
 }
 
 /// `count` bits of `value`, highest first, each as likely as not.
 @overflow(wrap)
-priv fn code_bits(mut c: Coder, value: u32, count: u32) {
+priv fn code_bits(mut c: Lane, value: u32, count: u32) {
     let i = count
     while i > 0 { i -= 1; code(mut c, (value >> i) & 1 != 0, 128) }
 }
 
-@overflow(wrap)
-priv fn coder_finish(move c: Coder) -> Vec<u8> {
-    code_bits(mut c, 0, (9 - c.bits).to_u32())
-    c.bits = 0
-    coder_flush(mut c)
-    move c.out
+priv fn code(mut c: Lane, bit: bool, prob: u32) {
+    c.stand = settle(after_bit(c.stand, if bit { 0xffffffffu32 } else { 0 }, prob), mut c.words)
 }
