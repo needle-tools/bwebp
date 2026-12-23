@@ -93,6 +93,48 @@ Sizes are from WebKit; Chrome's are within 2%. For lossless, bwebp was faster on
 - **Quick and rough lossy, by a hair.** `-m 0` and effort 0 take about the same time, but its files are 29% larger at the same quality.
 - **Age.** libwebp has been through more than a decade of other people's pictures. bwebp hasn't.
 
+## How we got here
+
+An AI agent (Claude Opus 5.6 in Claude Code) wrote all of bwebp in about ten hours, breaks included, and 1.5 million tokens, while a person kept asking annoying questions. The questions turned out to matter most, so here's the whole ride, including the parts where we were wrong.
+
+We went back, rebuilt 34 versions from the git history and raced them on the same pictures.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/lossless-dark.svg">
+  <img src="docs/lossless-light.svg" alt="Speed and file size of the lossless encoder over tokens written. Speed goes from 7 to 12 times libwebp's, falls to about 3.5 while files shrink from 109% to 100% of libwebp's size, then climbs back to 10 times.">
+</picture>
+
+**1. The first version was amazing. On 14 pictures.** After 37 minutes it was "finished". An hour later it had a README full of numbers from the same 14 pictures. This is how both hold up on 143 pictures from a public suite:
+
+| What we said | Pictures | Speed | Size | On the public suite |
+| --- | --- | --- | --- | --- |
+| "Finished" | 14 | 6× faster | 1% larger | 7.4× faster, **6.4% larger** |
+| First README | 14 | 7× faster | 2% smaller | **3.9× faster, 1.8% larger** |
+
+Nothing in there was made up. The pictures were just the ones we happened to have, mostly large screenshots, and we had tuned for exactly those. We had also raced a libwebp build without SIMD.
+
+**2. More pictures, less glory.** "14 pictures is way too few" and "isn't that unfair?" led to the 2,848 pictures of the QOI suite and a native libwebp with all its SIMD. Every kind of picture we added found something we were bad at: icons, cut-outs, game textures, GIFs. Fixing file sizes cost most of the early speed.
+
+**3. The wall.** Several rounds of polishing followed. The lossless encoder went from 3.2× to 3.5×, the lossy one from 1.6× to 1.7×, and the lossy decoder was still slower than libwebp. The agent's verdict: no single big win left.
+
+**4. "Make it 5× faster."** So the first agent handed one part each to four fresh ones, with that goal, while noting that it was a stretch. They threw out data layouts that it had only been tuning, and most of the speed in this README is from those two and a half hours. Nothing got 5× faster on one core. But the encoders got about 3× faster, the lossless decoder 2×, and the lossy decoder finally passed libwebp.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/others-dark.svg">
+  <img src="docs/others-light.svg" alt="Speed of the lossy encoder and both decoders over tokens written. All three hardly move at first and then climb: the lossy encoder from 1.7 to 5.3 times libwebp's speed, the lossless decoder from 1.1 to 2.3, the lossy decoder from 0.8 to 1.2.">
+</picture>
+
+**5. Check their work, too.** Merging what the agents made broke the lossy decoder, and the full benchmark showed that our most thorough setting had stopped making smaller files than the default. The tests and the suite caught both.
+
+What we'd tell anyone doing this:
+
+- **The first version isn't it.** It looks finished because you only tested what you thought of. Benchmarks other people built over years are full of things you didn't.
+- **Race the strongest version of the opponent**, with its SIMD on, and at a setting that does the same job.
+- **Measure what you give up.** Being 12× faster was easy while the files were 10% larger.
+- **When it's stuck, start fresh and ask for too much.** Four new agents with a silly goal got further than more polishing. They also wrote more tokens than everything before them, so it wasn't free.
+
+The numbers are in [`docs/history.tsv`](docs/history.tsv), from every 20th picture of the suite for lossless files and decoding, and every 8th of the 275 lossy ones. Each is against libwebp in the same run, on one thread at default settings. Tokens are what the agents wrote. They also read about 210 million, nearly all of it the same context again from a cache. The decoders are on the `decoder` branch.
+
 ## Try it
 
 You need Blood 0.0.19 and, for WebAssembly, `wasm-ld`.
