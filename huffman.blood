@@ -3,6 +3,12 @@ namespace bwebp
 const MAX_BITS: u32 = 15
 const LENGTH_ORDER: [u8; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
+/// Whether the eight counts from `i` on are all zero.
+@inline(always)
+priv fn nothing(counts: [u32], i: u64) -> bool {
+    ((std.simd.u32x4.load_slice(counts, i) | std.simd.u32x4.load_slice(counts, i + 4)) == std.simd.u32x4.splat(0u32)).bitmask() == 15
+}
+
 /// Code lengths of a Huffman code for `counts`, no longer than `limit`.
 @overflow(wrap)
 priv fn code_lengths(counts: [u32], limit: u32, mut lengths: [u8]) {
@@ -11,12 +17,15 @@ priv fn code_lengths(counts: [u32], limit: u32, mut lengths: [u8]) {
     let floor: u64 = 1
     loop {
         keys.clear()
-        for i in 0..n {
-            lengths[i] = 0
+        for i in 0..n { lengths[i] = 0 }
+        let i: u64 = 0
+        while i < n {
+            if i + 8 <= n && nothing(counts, i) { i += 8; continue }
             if counts[i] > 0 {
                 let c = counts[i].to_u64()
                 keys.push(((if c < floor { floor } else { c }) << 16) | i)
             }
+            i += 1
         }
         let used = keys.len()
         if used == 0 { return }
@@ -62,7 +71,8 @@ priv fn code_lengths(counts: [u32], limit: u32, mut lengths: [u8]) {
     }
 }
 
-/// Canonical codes, bit-reversed for a little-endian writer, packed as `code | length << 16`.
+/// Canonical codes, bit-reversed for a little-endian writer, packed as `code | length << 16`,
+/// for symbols that have one. The others stay as they are.
 /// A code with one symbol costs nothing to send.
 @overflow(wrap)
 priv fn canonical(lengths: [u8], mut codes: [u32]) {
@@ -75,16 +85,17 @@ priv fn canonical(lengths: [u8], mut codes: [u32]) {
         code = (code + count[b - 1]) << 1
         next[b] = code
     }
-    for i in 0..lengths.len() {
+    let i: u64 = 0
+    while i < lengths.len() {
+        // Most symbols of most codes aren't used.
+        if i + 16 <= lengths.len() && (load(lengths, i) == splat(0u8)).bitmask() == 0xffff { i += 16; continue }
         let l = lengths[i].to_u32()
-        codes[i] = 0
         if l > 0 && used > 1 {
             let c = next[l.to_u64()]
             next[l.to_u64()] = c + 1
-            let r: u32 = 0
-            for b in 0..l { r |= ((c >> b) & 1) << (l - 1 - b) }
-            codes[i] = r | (l << 16)
+            codes[i] = (c.reverse_bits() >> (32 - l)) | (l << 16)
         }
+        i += 1
     }
 }
 
@@ -95,12 +106,15 @@ priv fn write_code(mut b: Bits, counts: [u32], mut codes: [u32]) {
     let used: u64 = 0
     let first: u64 = 0
     let last: u64 = 0
-    for i in 0..n {
+    let i: u64 = 0
+    while i < n {
+        if i + 8 <= n && nothing(counts, i) { i += 8; continue }
         if counts[i] > 0 {
             if used == 0 { first = i }
             last = i
             used += 1
         }
+        i += 1
     }
     for i in 0..n { codes[i] = 0 }
     if used <= 2 && last < 256 {
@@ -128,7 +142,7 @@ priv fn write_code(mut b: Bits, counts: [u32], mut codes: [u32]) {
     // Run-length code the lengths: symbol | extra << 8.
     let runs: Vec<u32> = []
     let tally = [0u32; 19]
-    let i: u64 = 0
+    i = 0
     let prev: u8 = 8
     while i <= last {
         let v = lengths[i]

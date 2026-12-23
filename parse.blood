@@ -176,10 +176,10 @@ priv fn length_prices(prices: [u32], count: u64) -> Vec<u32> {
 
 /// The cheapest split of the pixels from `from` to `to`. For each of them there is how long the copies
 /// from the row above, from the left and from further away are, the code of the last one and, unless
-/// only green counts, its token as a single pixel. Returns how many tokens it put into `out`.
+/// only green counts, its token as a single pixel. `blank` is a pixel without its green. Returns how many tokens it put into `out`.
 @inline(always)
 @overflow(wrap)
-priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [u16], left: [u16], far: [u16], code: [u32], singles: [u64], prices: [u32], lengths: [u32], plan: Plan, mut cost: [u32], mut choice: [u32], mut out: [u64]) -> u64 {
+priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [u16], left: [u16], far: [u16], code: [u32], singles: [u64], blank: u64, prices: [u32], lengths: [u32], plan: Plan, mut cost: [u32], mut choice: [u32], mut out: [u64]) -> u64 {
     let n = to - from
     for k in n..n + 8 { cost[k] = 0 }
     let i = n
@@ -221,7 +221,7 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
         let length = lengths[g * PRICED..(g + 1) * PRICED]
         let row = price[DIST]
         let next = price[DIST + 1]
-        let rest = price[RED] + price[BLUE] + price[ALPHA + 255]
+        let rest = price[RED] + price[BLUE] + price[ALPHA + (blank >> 24)]
         while i > start {
             i -= 1
             let a = above[i].to_u64()
@@ -268,7 +268,7 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
     while i < n {
         let c = choice[i].to_u64()
         if c == 12 {
-            out[made] = if wide == 0 { 0xff000000 | (px[from + i].to_u64() << 8) } else { singles[i] }
+            out[made] = if wide == 0 { blank | (px[from + i].to_u64() << 8) } else { singles[i] }
             i += 1
         } else {
             let m = if c < 4 { above[i].to_u64() } else if c < 8 { left[i].to_u64() } else { far[i].to_u64() }
@@ -286,7 +286,7 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
 /// `again` further ones by the codes the last one led to. With `indexed` only green tells pixels apart.
 @overflow(wrap)
 priv fn split(logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effort, indexed: bool, mut cache: [u32], mut tokens: [u64]) -> u64 {
-    if !indexed { return split_as(2, logs, px, w, h, price, effort, mut cache, mut tokens) }
+    if !indexed { return split_as(2, logs, px, w, h, price, effort, 0, mut cache, mut tokens) }
     let n = w * h
     let held: Vec<u8> = Vec.filled(n + PAD, 0u8)
     let small = held.view_of_mut()
@@ -297,12 +297,13 @@ priv fn split(logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effor
         i += 4
     }
     for k in n..n + PAD { small[k] = 0u8 }
-    split_as(0, logs, small, w, h, price, effort, mut cache, mut tokens)
+    // Alpha is the same everywhere: 255, or 0 once predicted.
+    split_as(0, logs, small, w, h, price, effort, (pixel(px, 0) & 0xff000000).to_u64(), mut cache, mut tokens)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effort, mut cache: [u32], mut tokens: [u64]) -> u64 {
+priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effort, blank: u64, mut cache: [u32], mut tokens: [u64]) -> u64 {
     let n = w * h
     let table: Vec<u32> = Vec.filled(slots_for(n), 0u32)
     let chain: Vec<u32> = Vec.filled(if n <= WINDOW { n } else { WINDOW + 1 }, 0u32)
@@ -359,7 +360,7 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
             for b in 0..4u64 {
                 let p = (seen - part) * (b * 2 + 1) / 8
                 let q = p + part
-                let got = cheapest_block(px, w, p, q, wide, above[p..q], left[p..q], far[p..q], code[p..q], singles[if wide > 0 { p } else { 0 }..if wide > 0 { q } else { 0 }], guess, lengths.view_of(), plan, mut cost[0..COSTS], mut choice, mut tokens)
+                let got = cheapest_block(px, w, p, q, wide, above[p..q], left[p..q], far[p..q], code[p..q], singles[if wide > 0 { p } else { 0 }..if wide > 0 { q } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost[0..COSTS], mut choice, mut tokens)
                 for t in tokens[0..got] { count_token(t, mut counts) }
             }
             prices(logs, counts, mut guess)
@@ -367,7 +368,7 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
         }
         let at = if again > 0 { from } else { 0u64 }
         let end = at + to - from
-        made += cheapest_block(px, w, from, to, wide, above[at..end], left[at..end], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], guess, lengths.view_of(), plan, mut cost[0..COSTS], mut choice, mut tokens[made..n + 8])
+        made += cheapest_block(px, w, from, to, wide, above[at..end], left[at..end], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost[0..COSTS], mut choice, mut tokens[made..n + 8])
         from = to
     }
     for _ in 0..again {
@@ -382,7 +383,7 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
         from = 0
         while from < n {
             let to = if from + STRETCH < n { from + STRETCH } else { n }
-            made += cheapest_block(px, w, from, to, wide, above[from..to], left[from..to], far[from..to], code[from..to], singles[if wide > 0 { from } else { 0 }..if wide > 0 { to } else { 0 }], all, lengths.view_of(), plan, mut cost[0..COSTS], mut choice, mut tokens[made..n + 8])
+            made += cheapest_block(px, w, from, to, wide, above[from..to], left[from..to], far[from..to], code[from..to], singles[if wide > 0 { from } else { 0 }..if wide > 0 { to } else { 0 }], blank, all, lengths.view_of(), plan, mut cost[0..COSTS], mut choice, mut tokens[made..n + 8])
             from = to
         }
     }

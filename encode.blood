@@ -145,7 +145,7 @@ priv fn size_of(logs: [u32], counts: [u32]) -> u64 {
         let end = bounds[a + 1]
         while i < end {
             // Most counts are zero, so look at eight at once.
-            if i + 8 <= end && (std.simd.u32x4.load_slice(counts, i) | std.simd.u32x4.load_slice(counts, i + 4)).reduce_max() == 0 { gap += 8; i += 8; continue }
+            if i + 8 <= end && nothing(counts, i) { gap += 8; i += 8; continue }
             let c = counts[i]
             i += 1
             if c == 0 { gap += 1; continue }
@@ -792,6 +792,30 @@ priv fn drop_cache(logs: [u32], mut tokens: [u64]) -> bool {
     true
 }
 
+/// How many bytes these tokens take with a single Huffman group, and with a colour cache only if it helps.
+@overflow(wrap)
+priv fn guess_size(logs: [u32], tokens: [u64]) -> u64 {
+    let with = [0u32; 2112]
+    let without = [0u32; 2112]
+    let extra: u64 = 0
+    let cached = false
+    for t in tokens {
+        if t < CACHED { count_token(t, mut with) }
+        else if t < COPY { count_token(t, mut with); count_token(t & 0xffffffff, mut without); cached = true }
+        else {
+            count_token(t, mut with)
+            extra += prefix((t >> 32) & 0xffff).bits + prefix(t & 0xffffffff).bits
+        }
+    }
+    let size = size_of(logs, with)
+    if cached {
+        for i in 0..CACHE { without[i] += with[i] }
+        let plain = size_of(logs, without)
+        if plain < size { size = plain }
+    }
+    (size + extra * 256) >> 11
+}
+
 /// The picture itself: cache size, Huffman groups, then every token.
 @overflow(wrap)
 priv fn write_picture(mut b: Bits, logs: [u32], tokens: [u64], w: u64, h: u64, cache: u64, effort: Effort) {
@@ -947,6 +971,9 @@ const BEFORE: u32 = 1
 const AFTER: u32 = 2
 const EITHER: u32 = 3
 
+/// What an attempt came to: the file, and its size in bytes. Trials only guess the size.
+priv struct Made { file: Vec<u8>, size: u64 }
+
 /// One way to encode a picture: the size of the squares that share a predictor, when to take out
 /// green, whether to predict no tile (0), every tile (1) or those that look worth it (2), the
 /// predictor all tiles share or 0, whether the picture holds places in the palette, whether to spend
@@ -1048,10 +1075,10 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
     // With so few colours only unusual pictures do better without the palette. Those are
     // textures, large enough for trying to be quick.
     if colours.len() > 0 && (!small || level == 0 || level == 1 && (n <= 65536 || flat(held, w, h))) {
-        return attempt(effort.square, start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true })
+        return attempt(effort.square, start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }).file
     }
-    if !small { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }) }
-    if level == 0 { return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, guess_way(logs, held, w, h)) }
+    if !small { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }).file }
+    if level == 0 { return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, guess_way(logs, held, w, h)).file }
 
     // Estimates are poor for small pictures, so try everything quickly and then do the best one well.
     let thorough = level > 1
@@ -1075,6 +1102,8 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
     quick.calm = effort.calm
     quick.rows = 2
     quick.depth = 2
+    // The size with a single Huffman group will do to compare them.
+    if !thorough { quick.groups = 1 }
     // Three bands tell enough about larger ones.
     let side: u64 = if thorough || w <= 256 { 32 } else { 16 }
     let trial = if thorough { TRIAL } else { TRIAL / 4 }
@@ -1090,14 +1119,14 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
         let way = ways[i]
         let wide = if way.indexed { across } else { w }
         let from = if way.indexed { places.view_of() } else { held }
-        let band: Vec<u8> = Vec.filled(rows * bands * wide * 4 + PAD, 0u8)
-        let to = band.view_of_mut()
-        let part = rows * wide * 4
+        let band: Vec<u8> = Vec.with_capacity(rows * bands * wide * 4 + PAD)
         for k in 0..bands {
             let top = (h - rows) * (k * 2 + 1) / (bands * 2) * wide * 4
-            for j in 0..part { to[k * part + j] = from[top + j] }
+            band.push_bytes(from[top..top + rows * wide * 4])
         }
-        let size = attempt(way.tile, start.view_of(), mut to, wide, rows * bands, if way.indexed { colours } else { none.view_of() }, logs, quick, way).len()
+        for _ in 0..PAD { band.push(0u8) }
+        let to = band.view_of_mut()
+        let size = attempt(way.tile, start.view_of(), mut to, wide, rows * bands, if way.indexed { colours } else { none.view_of() }, logs, quick, way).size
         order.push((size << 8) | i)
         i += 1
         if i == first && !thorough && colours.len() == 0 {
@@ -1130,7 +1159,7 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
         let from = if way.indexed { places.view_of() } else { held }
         let copy = from.to_vec()
         let made = attempt(way.tile, start.view_of(), mut copy.view_of_mut(), if way.indexed { across } else { w }, h, if way.indexed { colours } else { none.view_of() }, logs, effort, way)
-        if best.len() == 0 || made.len() < best.len() { best = move made }
+        if best.len() == 0 || made.size < best.len() { best = move made.file }
     }
     best
 }
@@ -1165,7 +1194,7 @@ priv fn one_mode(tb: u64, logs: [u32], given: [u8], w: u64, h: u64, green: u32) 
 
 /// Encode `held`, the picture or its places in the palette `colours`, one way. `start` is the header.
 @overflow(wrap)
-priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [u32], logs: [u32], given: Effort, way: Way) -> Vec<u8> {
+priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [u32], logs: [u32], given: Effort, way: Way) -> Made {
     let n = w * h
     let effort = given
     if way.indexed && given.again == 1 { effort.patient = true; effort.depth = 8 }
@@ -1261,8 +1290,9 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
         }
     }
     bits_put(mut b, 0, 1)
-    if slots == 0 { bits = 0 }
-    else if !fitted && drop_cache(logs, mut tokens[0..made]) { bits = 0 }
+    if !way.last && effort.groups == 1 { return Made { file: [], size: b.at + guess_size(logs, tokens[0..made]) } }
+    // A fitted cache doesn't depend on whether the search had one.
+    if !fitted && (slots == 0 || drop_cache(logs, mut tokens[0..made])) { bits = 0 }
     if way.small && way.last && given.again > 1 {
         // See which tile size suits the Huffman groups.
         let best: Vec<u8> = []
@@ -1273,8 +1303,9 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
             let one = bits_finish(move c)
             if best.len() == 0 || one.len() < best.len() { best = move one }
         }
-        return best
+        return Made { size: best.len(), file: move best }
     }
     write_picture(mut b, logs, tokens[0..made], w, h, bits, effort)
-    bits_finish(move b)
+    let file = bits_finish(move b)
+    Made { size: file.len(), file: move file }
 }
