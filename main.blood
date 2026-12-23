@@ -45,7 +45,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
     }
     let start = std.perf.now_ns()
     let out: Vec<u8> = []
-    if frames == 1 { out = still(rgba.view_of(), w, h, how) }
+    if frames == 1 { provide { std.tasks.PoolTasks } { out = still_on(rgba.view_of(), w, h, how, threads) } }
     else {
         let size = w * h * 4
         let all = rgba.view_of()

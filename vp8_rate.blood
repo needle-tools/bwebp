@@ -1,6 +1,9 @@
 namespace bwebp
 
 const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+/// Where the levels of a place's band start in `Rates.level`.
+const BAND_AT: [u16; 17] = [0, 204, 408, 612, 1224, 816, 1020, 1224, 1224, 1224, 1224, 1224, 1224, 1224, 1224, 1428, 0]
+const PER_KIND: u64 = 1632
 /// What blocks hold: luma without its mean, the means, chroma, and whole luma.
 const AFTER_MEAN: u64 = 0
 const MEANS: u64 = 1
@@ -25,20 +28,21 @@ const EXTRA_PROB: [u8; 44] = [
 /// What things cost in 1/256 bits.
 priv struct Rates {
     /// A 0 at each probability; a 1 costs `zero[256 - p]`.
-    zero: Vec<u32>
-    /// Sign and extra bits of each level.
-    fixed: Vec<u32>
-    /// Every level up to `TOP_LEVEL` in every context, and the end of a block there.
-    level: Vec<u32>
-    end: Vec<u32>, more: Vec<u32>
+    zero: [u32; 257]
+    /// Sign and extra bits of each level up to `TOP_LEVEL`, which stands for all from there on.
+    fixed: [u32; 68]
+    /// Every level up to `TOP_LEVEL` in every context, with all its bits.
+    level: [i32; 6528]
+    /// The end of a block in every context, at the same places as level 0, and going on.
+    end: [i32; 6528], more: [i32; 96]
 }
 
 @overflow(wrap)
 priv fn rates_new(logs: [u32]) -> Rates {
-    let zero: Vec<u32> = Vec.filled(257, 0u32)
+    let zero = [0u32; 257]
     for p in 0..257u32 { zero[p.to_u64()] = 2048 - log2(logs, if p == 0 { 1 } else { p }) }
-    let fixed: Vec<u32> = Vec.filled(2048, 256u32)
-    for v in 5..2048u32 {
+    let fixed = [256u32; 68]
+    for v in 5..68u32 {
         let sum: u32 = 256
         if v < 7 { sum += zero[if v == 6 { 97u64 } else { 159 }] }
         else if v < 11 { sum += zero[if v >= 9 { 91u64 } else { 165 }] + zero[if v & 1 == 0 { 111u64 } else { 145 }] }
@@ -53,7 +57,7 @@ priv fn rates_new(logs: [u32]) -> Rates {
         fixed[v.to_u64()] = sum
     }
     fixed[0] = 0
-    Rates { zero, fixed, level: Vec.filled(96 * PER_CONTEXT, 0u32), end: Vec.filled(96, 0u32), more: Vec.filled(96, 0u32) }
+    Rates { zero, fixed, level: [0i32; 6528], end: [0i32; 6528], more: [0i32; 96] }
 }
 
 /// Work out the rates for `probs`.
@@ -61,10 +65,9 @@ priv fn rates_new(logs: [u32]) -> Rates {
 priv fn rates_update(mut r: Rates, probs: [u8]) {
     for c in 0..96u64 {
         let p = probs[c * 11..c * 11 + 11]
-        let zero = r.zero.view_of()
         let n = [0u32; 11]
         let y = [0u32; 11]
-        for i in 0..11u64 { n[i] = zero[p[i].to_u64()]; y[i] = zero[256 - p[i].to_u64()] }
+        for i in 0..11u64 { n[i] = r.zero[p[i].to_u64()]; y[i] = r.zero[256 - p[i].to_u64()] }
         // After a zero a block can't end, so nothing is sent about it.
         let go = if c % 3 > 0 { y[0] } else { 0u32 }
         let small = y[1] + go
@@ -78,9 +81,9 @@ priv fn rates_update(mut r: Rates, probs: [u8]) {
             to[v] = small + y[2] + y[3] + (if v < 7 { n[6] + n[7] } else if v < 11 { n[6] + y[7] } else if v < 19 { y[6] + n[8] + n[9] }
                 else if v < 35 { y[6] + n[8] + y[9] } else if v < 67 { y[6] + y[8] + n[10] } else { y[6] + y[8] + y[10] })
         }
-        r.end[c] = n[0]
-        r.more[c] = y[0]
-        for v in 0..68u64 { r.level[c * PER_CONTEXT + v] = to[v] }
+        r.end[c * PER_CONTEXT] = n[0].to_i32()
+        r.more[c] = y[0].to_i32()
+        for v in 0..68u64 { r.level[c * PER_CONTEXT + v] = (to[v] + r.fixed[v]).to_i32() }
     }
 }
 
@@ -89,168 +92,405 @@ priv fn rates_update(mut r: Rates, probs: [u8]) {
 @overflow(wrap)
 priv fn rate_of(r: Rates, kind: u64, levels: [i16; 16], first: u64, end: u64, near: u64) -> u32 {
     let c = (kind * 8 + first) * 3 + near
-    if end <= first { return r.end[c] }
-    let level = r.level.view_of()
-    let fixed = r.fixed.view_of()
+    let at = c * PER_CONTEXT
+    if end <= first { return r.end[at].to_u32() }
     // Whether the block goes on is only part of the level's rate in later contexts.
-    let sum = if near == 0 { r.more[c] } else { 0u32 }
+    let sum = if near == 0 { r.more[c] } else { 0i32 }
     let n = first
     while n < end {
         let l = levels[n].to_i32()
         let v = (if l < 0 { 0 - l } else { l }).to_u64()
-        sum += fixed[v] + level[c * PER_CONTEXT + (if v > TOP_LEVEL { TOP_LEVEL } else { v })]
+        sum += r.level[at + (if v > TOP_LEVEL { TOP_LEVEL } else { v })]
         n += 1
-        c = (kind * 8 + BANDS[n].to_u64()) * 3 + (if v > 2 { 2u64 } else { v })
+        at = kind * PER_KIND + BAND_AT[n].to_u64() + (if v > 2 { 2 * PER_CONTEXT } else { v * PER_CONTEXT })
     }
-    if n < 16 { sum += r.end[c] }
-    sum
+    if n < 16 { sum += r.end[at] }
+    sum.to_u32()
 }
 
-/// What an error in each coefficient counts, in sending order.
-const SEEN: [i64; 16] = [34, 29, 29, 18, 22, 18, 9, 14, 14, 9, 7, 9, 7, 5, 5, 4]
-const SEEN_BY: i64 = 24
+/// What an error in each coefficient counts, in sending order, in 1/24.
+const SEEN: [i32; 16] = [34, 29, 29, 18, 22, 18, 9, 14, 14, 9, 7, 9, 7, 5, 5, 4]
 
-/// Quantize `c` like `quantize`, but choose each level by what it costs to send against the error it
-/// leaves: the cheapest path through the levels just below and above every coefficient. `weight` is
-/// what a squared error counts, `worth` a bit. Errors in fine detail show less, so they count less.
+/// What a squared error in each coefficient is worth in 1/256 bits, 4 at a time.
+@derive(Copy)
+priv struct Weights { a: simd<f32, 8>, b: simd<f32, 8> }
+
+/// `weight` is what a squared error counts, `worth` a bit. Errors in fine detail show less, so they
+/// count less.
+priv fn weights_of(weight: i32, worth: u32, plain: bool) -> Weights {
+    let w = [0.0f32; 16]
+    for n in 0..16u64 { w[n] = (weight * (if plain { 24i32 } else { SEEN[n] })).to_f32() / 24.0 / worth.to_f32() }
+    let a = [0.0f32; 8]
+    let b = [0.0f32; 8]
+    for n in 0..8u64 { a[n] = w[n]; b[n] = w[8 + n] }
+    Weights { a: std.simd.f32x8.from_array(a), b: std.simd.f32x8.from_array(b) }
+}
+
+/// What it's worth to have coefficients of `size` restored as `made` rather than as nothing.
+@inline(always)
 @overflow(wrap)
-priv fn refine(mut c: [i32; 16], s: Steps, r: Rates, kind: u64, first: u64, near: u64, weight: i64, worth: i64, mut levels: [i16; 16]) -> u64 {
-    let level = r.level.view_of()
-    let fixed = r.fixed.view_of()
-    let stop: u64 = 0
-    for n in first..16u64 {
-        let v = c[ZIGZAG[n].to_u64()]
-        let step = if n == 0 { s.dc } else { s.ac }
-        if (if v < 0 { 0 - v } else { v }) * 2 > step { stop = n + 1 }
-    }
+priv fn gains(size: simd<i16, 16>, made: simd<i16, 16>, w: Weights, mut out: [i32; 16]) {
+    let m = halves(made)
+    let d = halves(size + size - made)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.a)) * std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(d.a)) * w.a), mut out, 0)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.b)) * std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(d.b)) * w.b), mut out, 8)
+}
+
+/// More than any score.
+const DEAR: i32 = 1 << 30
+
+/// Quantize `c` like `levels_of`, but choose each level by what it costs to send against the error it
+/// leaves: the cheapest path through the levels just below and above every coefficient. Returns how
+/// many levels have to be sent.
+@overflow(wrap)
+priv fn refine(c: simd<i16, 16>, s: Steps, w: Weights, r: Rates, kind: u64, first: u64, near: u64, mut levels: [i16; 16]) -> u64 {
+    let size = sizes(c)
+    let none = std.simd.i16x16.splat(0i16)
+    std.simd.i16x16.store_slice(none, mut levels, 0)
+    let stop = (32 - std.simd.boolx16.bitmask(size + size > s.step).leading_zeros()).to_u64()
+    if stop <= first { return 0 }
+    let under = std.simd.i16x16.min(times16(size, s.by), std.simd.i16x16.splat(2046i16))
+    let made = under * s.step
+    let two = std.simd.boolx16.bitmask(size - made > (s.step >> std.simd.i16x16.splat(2i16)))
+    let low = std.simd.i16x16.to_array(under)
+    let gain = [0i32; 16]
+    let more = [0i32; 16]
+    gains(size, made, w, mut gain)
+    gains(size, made + s.step, w, mut more)
     // For the lower and the upper level of every place: the best score, the context it leads to and
     // which of the two levels before it came from.
-    let from = [0u8; 32]
-    let value = [0i32; 32]
-    let score = [0i64; 2]
-    let at = [0u64; 2]
     let begin = (kind * 8 + first) * 3 + near
-    let ready: u64 = 1
-    at[0] = begin
-    score[0] = if near == 0 { r.more[begin].to_i64() * worth } else { 0i64 }
+    let from0: u32 = 0
+    let from1: u32 = 0
+    let at0 = begin * PER_CONTEXT
+    let at1 = at0
+    let score0 = if near == 0 { r.more[begin] } else { 0i32 }
+    let score1 = DEAR
     // Scores are relative to sending nothing, whose only cost is saying so.
-    let best = r.end[begin].to_i64() * worth
+    let best = r.end[at0]
     let best_n: u64 = 16
-    let best_k: u64 = 0
-    for n in first..stop {
-        let v = c[ZIGZAG[n].to_u64()]
-        let size = if v < 0 { 0 - v } else { v }
-        let step = if n == 0 { s.dc } else { s.ac }
-        let low = size * (if n == 0 { s.dc_by } else { s.ac_by }) >> 17
-        let next = [0i64; 2]
-        let place = [0u64; 2]
-        let count: u64 = if size - low * step > step / 4 { 2 } else { 1 }
-        for k in 0..count {
-            let l = low + k.to_i32()
-            if l > 2047 { l = 2047 }
-            let q = l.to_u64()
-            let row = if q > TOP_LEVEL { TOP_LEVEL } else { q }
-            let a = score[0] + level[at[0] * PER_CONTEXT + row].to_i64() * worth
-            let pick = 0u8
-            if ready > 1 {
-                let b = score[1] + level[at[1] * PER_CONTEXT + row].to_i64() * worth
-                if b < a { a = b; pick = 1u8 }
-            }
-            let miss = (size - l * step).to_i64()
-            a += (miss * miss - size.to_i64() * size.to_i64()) * weight * (if kind == MEANS { SEEN_BY } else { SEEN[n] }) / SEEN_BY + fixed[q].to_i64() * worth
-            next[k] = a
-            place[k] = (kind * 8 + BANDS[n + 1].to_u64()) * 3 + (if q > 2 { 2u64 } else { q })
-            from[n * 2 + k] = pick
-            value[n * 2 + k] = l
-            if l > 0 {
-                let whole = a + (if n < 15 { r.end[place[k]].to_i64() * worth } else { 0i64 })
-                if whole < best { best = whole; best_n = n; best_k = k }
-            }
+    let best_k: u32 = 0
+    let n = first
+    while n < stop {
+        let l = low[n].to_i32().to_u64()
+        let band = kind * PER_KIND + BAND_AT[n + 1].to_u64()
+        let q = if l > TOP_LEVEL { TOP_LEVEL } else { l }
+        let a = score0 + r.level[at0 + q]
+        let b = score1 + r.level[at1 + q]
+        let next = (if b < a { b } else { a }) - gain[n]
+        from0 |= (if b < a { 1u32 } else { 0 }) << n.to_u32()
+        let to = band + (if l > 2 { 2 * PER_CONTEXT } else { l * PER_CONTEXT })
+        if l > 0 {
+            let all = next + (if n < 15 { r.end[to] } else { 0i32 })
+            if all < best { best = all; best_n = n; best_k = 0 }
         }
-        score = next
-        at = place
-        ready = count
+        if (two >> n.to_u32()) & 1 != 0 {
+            let p = if l + 1 > TOP_LEVEL { TOP_LEVEL } else { l + 1 }
+            let e = score0 + r.level[at0 + p]
+            let f = score1 + r.level[at1 + p]
+            score1 = (if f < e { f } else { e }) - more[n]
+            from1 |= (if f < e { 1u32 } else { 0 }) << n.to_u32()
+            at1 = band + (if l > 0 { 2 * PER_CONTEXT } else { PER_CONTEXT })
+            let all = score1 + (if n < 15 { r.end[at1] } else { 0i32 })
+            if all < best { best = all; best_n = n; best_k = 1 }
+        } else { score1 = DEAR; at1 = to }
+        score0 = next
+        at0 = to
+        n += 1
     }
-    for n in 0..16u64 { levels[n] = 0 }
-    let kept = c
-    for n in 0..16u64 { c[n] = 0 }
     if best_n == 16 { return 0 }
-    let n = best_n
+    let kept = [0i16; 16]
     let k = best_k
+    n = best_n
     loop {
-        let z = ZIGZAG[n].to_u64()
-        let l = if kept[z] < 0 { 0 - value[n * 2 + k] } else { value[n * 2 + k] }
-        levels[n] = l.to_i16()
-        c[z] = l * (if n == 0 { s.dc } else { s.ac })
+        kept[n] = low[n] + (if k != 0 { 1i16 } else { 0i16 })
         if n == first { break }
-        k = from[n * 2 + k].to_u64()
+        k = ((if k != 0 { from1 } else { from0 }) >> n.to_u32()) & 1
         n -= 1
     }
+    std.simd.i16x16.store_slice(signed_like(std.simd.i16x16.from_array(kept), c), mut levels, 0)
     best_n + 1
 }
 
-/// The tokens of a picture in the order they are sent: the bit in the top, then either a place in
-/// the probability table or, with `GIVEN`, the probability itself. `seen` counts how often each
-/// place was used, in the upper half, and how often with a 1.
-priv struct Tokens { list: Vec<u16>, seen: Vec<u64> }
+/// Places in the table of probabilities: `PROBS` that a picture sets itself, all 256 that are given,
+/// those of the 4x4 predictors, the three of the segments and that of skipped macroblocks.
+const GIVEN: u64 = 1056
+const NAMES: u64 = 1312
+const TREE: u64 = 2212
+const SKIPPED: u64 = 2215
 
-const GIVEN: u32 = 0x4000
+/// Tokens in the order they are sent, 2 bytes each: the bit on top of a place in the table of
+/// probabilities. `count` is how many there are.
+priv struct Tokens { list: Vec<u8>, count: u64 }
 
+/// What a picture has used so far.
+priv struct Uses {
+    /// How often the small levels came up in each of the 96 contexts, by their place in `SPELLED`, and
+    /// last how often a block ended there.
+    met: [u32; 4096]
+    /// For each probability how often it was used, in the upper half, and how often with a 1. This only
+    /// has the levels that `met` doesn't.
+    seen: [u64; 1056]
+}
+
+priv fn uses_new() -> Uses { Uses { met: [0u32; 4096], seen: [0u64; 1056] } }
+priv fn tokens_new(size: u64) -> Tokens { Tokens { list: Vec.filled(size * 2, 0u8), count: 0 } }
+
+/// Make room for the tokens of another macroblock.
 @inline(always)
-@overflow(wrap)
-priv fn put(mut t: Tokens, place: u64, bit: bool) {
-    let b = if bit { 1u32 } else { 0u32 }
-    t.seen[place] += (1 << 32) | b.to_u64()
-    t.list.push(((b << 15) | place.to_u32()).to_u16())
+priv fn tokens_reserve(mut t: Tokens) {
+    if t.list.len() < t.count * 2 + 20000 { tokens_grow(mut t) }
+}
+
+@inline(never)
+priv fn tokens_grow(mut t: Tokens) {
+    let more: Vec<u8> = Vec.filled(t.list.len() * 2 + 40000, 0u8)
+    let to = more.view_of_mut()
+    let from = t.list.view_of()
+    for i in 0..t.count * 2 { to[i] = from[i] }
+    t.list = move more
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn put_given(mut t: Tokens, prob: u32, bit: bool) { t.list.push(((if bit { 0x8000u32 } else { 0 }) | GIVEN | prob).to_u16()) }
+priv fn put_plain(mut list: [u8], mut at: u64, place: u64, bit: bool) {
+    std.bytes.store_u16_le_slice(mut list, at * 2, ((if bit { 0x8000u32 } else { 0 }) | place.to_u32()).to_u16())
+    at += 1
+}
 
-/// Send a block's levels. Returns whether there were any.
+/// Send a bit whose probability doesn't depend on how often it's used.
+@inline(always)
+priv fn put(mut t: Tokens, place: u64, bit: bool) {
+    let list = t.list.view_of_mut()
+    put_plain(mut list, mut t.count, place, bit)
+}
+
+/// Send a bit with one of the first `PROBS` probabilities.
+@inline(always)
 @overflow(wrap)
-priv fn put_levels(mut t: Tokens, kind: u64, levels: [i16], first: u64, end: u64, near: u64) -> bool {
-    let p = ((kind * 8 + first) * 3 + near) * 11
-    if end <= first { put(mut t, p, false); return false }
-    put(mut t, p, true)
+priv fn put_seen(mut list: [u8], mut at: u64, mut u: Uses, place: u64, bit: bool) {
+    u.seen[place] += (1 << 32) | (if bit { 1u64 } else { 0 })
+    put_plain(mut list, mut at, place, bit)
+}
+
+/// The tokens of the levels from 0 to 6: for each level first with a plus, then with a minus, and for
+/// both first without and then with the one that says that the block goes on. Places count from those
+/// of the context where `SHIFTED` says so. Number 28 is the end of a block, 31 is nothing.
+const SPELLED: [i16; 256] = [
+    1, 0, 0, 0, 0, 0, 0, 0,
+    -32768, 1, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    -32768, 1, 0, 0, 0, 0, 0, 0,
+    -32767, 2, 1184, 0, 0, 0, 0, 0,
+    -32768, -32767, 2, 1184, 0, 0, 0, 0,
+    -32767, 2, -31584, 0, 0, 0, 0, 0,
+    -32768, -32767, 2, -31584, 0, 0, 0, 0,
+    -32767, -32766, 3, 4, 1184, 0, 0, 0,
+    -32768, -32767, -32766, 3, 4, 1184, 0, 0,
+    -32767, -32766, 3, 4, -31584, 0, 0, 0,
+    -32768, -32767, -32766, 3, 4, -31584, 0, 0,
+    -32767, -32766, 3, -32764, 5, 1184, 0, 0,
+    -32768, -32767, -32766, 3, -32764, 5, 1184, 0,
+    -32767, -32766, 3, -32764, 5, -31584, 0, 0,
+    -32768, -32767, -32766, 3, -32764, 5, -31584, 0,
+    -32767, -32766, 3, -32764, -32763, 1184, 0, 0,
+    -32768, -32767, -32766, 3, -32764, -32763, 1184, 0,
+    -32767, -32766, 3, -32764, -32763, -31584, 0, 0,
+    -32768, -32767, -32766, 3, -32764, -32763, -31584, 0,
+    -32767, -32766, -32765, 6, 7, 1215, 1184, 0,
+    -32768, -32767, -32766, -32765, 6, 7, 1215, 1184,
+    -32767, -32766, -32765, 6, 7, 1215, -31584, 0,
+    -32768, -32767, -32766, -32765, 6, 7, 1215, -31584,
+    -32767, -32766, -32765, 6, 7, -31553, 1184, 0,
+    -32768, -32767, -32766, -32765, 6, 7, -31553, 1184,
+    -32767, -32766, -32765, 6, 7, -31553, -31584, 0,
+    -32768, -32767, -32766, -32765, 6, 7, -31553, -31584,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+]
+const SHIFTED: [i16; 256] = [
+    -1, 0, 0, 0, 0, 0, 0, 0,
+    -1, -1, 0, 0, 0, 0, 0, 0,
+    -1, 0, 0, 0, 0, 0, 0, 0,
+    -1, -1, 0, 0, 0, 0, 0, 0,
+    -1, -1, 0, 0, 0, 0, 0, 0,
+    -1, -1, -1, 0, 0, 0, 0, 0,
+    -1, -1, 0, 0, 0, 0, 0, 0,
+    -1, -1, -1, 0, 0, 0, 0, 0,
+    -1, -1, -1, -1, 0, 0, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, 0, 0, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, -1, -1, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, -1, -1, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, -1, -1, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, -1, -1, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, -1, -1, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, -1, -1, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, -1, -1, 0, 0,
+    -1, -1, -1, -1, -1, 0, 0, 0,
+    -1, -1, -1, -1, -1, -1, 0, 0,
+    -1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+]
+const SPELLED_LEN: [u8; 32] = [
+    1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6, 6, 7, 6, 7, 6, 7, 6, 7, 7, 8, 7, 8, 7, 8, 7, 8, 1, 0, 0, 0,
+]
+
+/// The contexts of each place's band, and lanes to put something into the first or second place.
+const BANDS_BY_3: [u8; 16] = [0, 3, 6, 9, 18, 12, 15, 18, 18, 18, 18, 18, 18, 18, 18, 21]
+const PLACES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+const AT_FIRST: [u8; 32] = [255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// The lower byte of every lane.
+@inline(always)
+priv fn low_bytes(v: simd<i16, 16>) -> simd<u8, 16> {
+    let b = [0u8; 32]
+    std.simd.i16x16.store(v, mut b, 0)
+    let x = std.simd.u8x16.to_array(std.simd.u8x16.load(b, 0))
+    let y = std.simd.u8x16.to_array(std.simd.u8x16.load(b, 16))
+    std.simd.u8x16.from_array([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14], y[0], y[2], y[4], y[6], y[8], y[10], y[12], y[14]])
+}
+
+/// Send the levels of a block at `from`. What to send for each and in which context is worked out for
+/// all 16 at once. After the last level nothing is sent, so the loop can run past it: how many levels
+/// a block has is hard to predict.
+@inline(always)
+@overflow(wrap)
+priv fn put_levels(mut list: [u8], mut count: u64, mut u: Uses, kind: u64, levels: [i16; 400], from: u64, first: u64, end: u64, near: u64) {
+    if end <= first {
+        let c = (kind * 8 + first) * 3 + near
+        put_plain(mut list, mut count, c * 11, false)
+        u.met[c * 32 + 28] += 1
+        return
+    }
+    let v = std.simd.i16x16.load_slice(levels, from)
+    let size = sizes(v)
+    if std.simd.boolx16.any(size > std.simd.i16x16.splat(6i16)) {
+        put_any(mut list, mut count, mut u, kind, levels[from..from + 16], first, end, near)
+        return
+    }
+    let small = low_bytes(size)
+    let before = std.simd.u8x16.alignr(splat(0u8), std.simd.u8x16.min(small, splat(2u8)), 15)
+    let start = load(AT_FIRST, first * 16)
+    let context = splat((kind * 24).to_u8()) + load(BANDS_BY_3, 0) + (before | (start & splat(near.to_u8())))
+    let go = std.simd.u8x16.min(before | start, splat(1u8))
+    let spelled = (small << splat(2u8)) | (low_bytes(v >> std.simd.i16x16.splat(15i16)) & splat(2u8)) | go
+    let places = load(PLACES, 0)
+    let last = splat(end.to_u8())
+    let what = std.simd.u8x16.to_array(std.simd.u8x16.select((places < last) & (places >= splat(first.to_u8())), spelled, std.simd.u8x16.select(places == last, splat(28u8), splat(31u8))))
+    let where = std.simd.u8x16.to_array(context)
+    let at = count
+    let n = first & 1
+    while n <= end && n < 16 {
+        for k in 0..CHUNK {
+            let i = (what[(n + k) & 15] & 31u8).to_u64()
+            let c = (where[(n + k) & 15] & 127u8).to_u64()
+            let p = std.simd.i16x8.splat((c * 11).to_i16())
+            std.simd.i16x8.store(std.simd.i16x8.load_slice(SPELLED, i * 8) + (std.simd.i16x8.load_slice(SHIFTED, i * 8) & p), mut list, at * 2)
+            at += SPELLED_LEN[i].to_u64()
+            u.met[c * 32 + i] += 1
+        }
+        n += CHUNK
+    }
+    count = at
+}
+
+/// How many levels are sent in one go.
+const CHUNK: u64 = 2
+
+/// Send the levels of any block.
+@inline(never)
+@overflow(wrap)
+priv fn put_any(mut list: [u8], mut count: u64, mut u: Uses, kind: u64, levels: [i16], first: u64, end: u64, near: u64) {
+    let c = (kind * 8 + first) * 3 + near
+    let at = count
+    let go: u64 = 1
     let n = first
     while n < end {
         let l = levels[n].to_i32()
-        let v = (if l < 0 { 0 - l } else { l }).to_u32()
+        let v = (if l < 0 { 0 - l } else { l }).to_u64()
         n += 1
-        let next = (kind * 8 + BANDS[n].to_u64()) * 33
-        if v == 0 { put(mut t, p + 1, false); p = next; continue }
-        put(mut t, p + 1, true)
-        put(mut t, p + 2, v > 1)
-        if v == 1 { p = next + 11 }
-        else {
-            put(mut t, p + 3, v > 4)
-            if v <= 4 {
-                put(mut t, p + 4, v != 2)
-                if v != 2 { put(mut t, p + 5, v == 4) }
-            } else {
-                put(mut t, p + 6, v > 10)
-                if v <= 10 {
-                    put(mut t, p + 7, v > 6)
-                    if v <= 6 { put_given(mut t, 159, v == 6) }
-                    else { put_given(mut t, 165, v >= 9); put_given(mut t, 145, v & 1 == 0) }
-                } else {
-                    let c: u64 = if v < 19 { 0 } else if v < 35 { 1 } else if v < 67 { 2 } else { 3 }
-                    put(mut t, p + 8, c > 1)
-                    put(mut t, p + (if c > 1 { 10u64 } else { 9 }), c & 1 != 0)
-                    let rest = v - EXTRA_AT[c]
-                    for i in 0..EXTRA_BITS[c] { put_given(mut t, EXTRA_PROB[c * 11 + i.to_u64()].to_u32(), (rest >> (EXTRA_BITS[c] - 1 - i)) & 1 != 0) }
-                }
-            }
-            p = next + 22
-        }
-        put_given(mut t, 128, l < 0)
-        if n < 16 { put(mut t, p, n < end) }
+        if v < 7 {
+            let i = v * 4 + (if l < 0 { 2u64 } else { 0 }) + go
+            let p = std.simd.i16x8.splat((c * 11).to_i16())
+            std.simd.i16x8.store(std.simd.i16x8.load_slice(SPELLED, i * 8) + (std.simd.i16x8.load_slice(SHIFTED, i * 8) & p), mut list, at * 2)
+            at += SPELLED_LEN[i].to_u64()
+            u.met[c * 32 + i] += 1
+        } else { at = put_large(mut list, at, mut u, c * 11, go > 0, v.to_u32(), l < 0) }
+        c = (kind * 8 + BANDS[n].to_u64()) * 3 + (if v > 2 { 2u64 } else { v })
+        go = if v > 0 { 1 } else { 0 }
     }
-    true
+    if n < 16 {
+        put_plain(mut list, mut at, c * 11, false)
+        u.met[c * 32 + 28] += 1
+    }
+    count = at
 }
 
+/// Send a level from 7 on. Returns where the next token goes.
+@inline(never)
+@overflow(wrap)
+priv fn put_large(mut list: [u8], from: u64, mut u: Uses, p: u64, go: bool, v: u32, minus: bool) -> u64 {
+    let at = from
+    if go { put_seen(mut list, mut at, mut u, p, true) }
+    put_seen(mut list, mut at, mut u, p + 1, true)
+    put_seen(mut list, mut at, mut u, p + 2, true)
+    put_seen(mut list, mut at, mut u, p + 3, true)
+    put_seen(mut list, mut at, mut u, p + 6, v > 10)
+    if v <= 10 {
+        put_seen(mut list, mut at, mut u, p + 7, true)
+        put_plain(mut list, mut at, GIVEN + 165, v >= 9)
+        put_plain(mut list, mut at, GIVEN + 145, v & 1 == 0)
+    } else {
+        let c: u64 = if v < 19 { 0 } else if v < 35 { 1 } else if v < 67 { 2 } else { 3 }
+        put_seen(mut list, mut at, mut u, p + 8, c > 1)
+        put_seen(mut list, mut at, mut u, p + (if c > 1 { 10u64 } else { 9 }), c & 1 != 0)
+        let rest = v - EXTRA_AT[c]
+        for i in 0..EXTRA_BITS[c] { put_plain(mut list, mut at, GIVEN + EXTRA_PROB[c * 11 + i.to_u64()].to_u64(), (rest >> (EXTRA_BITS[c] - 1 - i)) & 1 != 0) }
+    }
+    put_plain(mut list, mut at, GIVEN + 128, minus)
+    at
+}
+
+/// Add up how often each probability was used, like `seen` does.
+@overflow(wrap)
+priv fn uses_add(t: Uses, mut out: [u64]) {
+    for i in 0..PROBS { out[i] += t.seen[i] }
+    let one: u64 = 1 << 32
+    for c in 0..96u64 {
+        let p = c * 11
+        let own = t.met[c * 32..c * 32 + 32]
+        let of = [0u64; 7]
+        let gone: u64 = 0
+        for v in 0..7u64 {
+            let with = own[v * 4 + 1].to_u64() + own[v * 4 + 3].to_u64()
+            gone += with
+            of[v] = with + own[v * 4].to_u64() + own[v * 4 + 2].to_u64()
+        }
+        let high = of[5] + of[6]
+        let several = of[2] + of[3] + of[4] + high
+        out[p] += (gone + own[28].to_u64()) * one + gone
+        out[p + 1] += (of[0] + of[1] + several) * one + of[1] + several
+        out[p + 2] += (of[1] + several) * one + several
+        out[p + 3] += several * one + high
+        out[p + 4] += (of[2] + of[3] + of[4]) * one + of[3] + of[4]
+        out[p + 5] += (of[3] + of[4]) * one + of[4]
+        out[p + 6] += high * one
+        out[p + 7] += high * one
+    }
+}
 /// Move `probs` to what the tokens so far suggest, where that pays for sending the change.
 /// `changed` receives which ones moved from the defaults.
 @overflow(wrap)
@@ -261,9 +501,8 @@ priv fn fit_probs(r: Rates, seen: [u64], mut probs: [u8], mut changed: [u8]) {
         let old = TOKEN_PROB[i].to_u64()
         let new = if all == 0 { old } else { let v = 255 - ones * 255 / all; if v == 0 { 1u64 } else { v } }
         let flag = UPDATE_PROB[i].to_u64()
-        let zero = r.zero.view_of()
-        let stay = (all - ones) * zero[old].to_u64() + ones * zero[256 - old].to_u64() + zero[flag].to_u64()
-        let move_ = (all - ones) * zero[new].to_u64() + ones * zero[256 - new].to_u64() + zero[256 - flag].to_u64() + 8 * 256
+        let stay = (all - ones) * r.zero[old].to_u64() + ones * r.zero[256 - old].to_u64() + r.zero[flag].to_u64()
+        let move_ = (all - ones) * r.zero[new].to_u64() + ones * r.zero[256 - new].to_u64() + r.zero[256 - flag].to_u64() + 8 * 256
         let better = move_ < stay
         probs[i] = (if better { new } else { old }).to_u8()
         changed[i] = if better { 1u8 } else { 0u8 }

@@ -99,13 +99,14 @@ You need Blood 0.0.19 and, for WebAssembly, `wasm-ld`.
 
 ```sh
 ./build.sh   # dist/bwebp, dist/bwebp.wasm and dist/bwebp.js
-dist/bwebp [--quality=0..100] [--effort=0|1|2] [--blend] [--frames=COUNT] [--ms=TIME] WIDTH HEIGHT IN.rgba OUT.webp
+dist/bwebp [--quality=0..100] [--effort=0|1|2] [--threads=COUNT] [--blend] [--frames=COUNT] [--ms=TIME] WIDTH HEIGHT IN.rgba OUT.webp
 ```
 
 `IN.rgba` holds plain RGBA bytes, one frame after the other.
 
 - `--quality`: makes the file lossy. Without it, every pixel survives.
 - `--effort`: 0 is the quickest, 1 the default, 2 makes the smallest files.
+- `--threads`: up to 4 for large lossy pictures, 1 by default. The file is the same.
 - `--frames` and `--ms`: how many frames there are and how long each is shown.
 - `--blend`: lossless pictures lose the hidden color of fully transparent pixels, which makes them smaller.
 
