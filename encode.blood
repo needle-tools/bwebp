@@ -12,7 +12,7 @@ const TABLE: u64 = 2112
 /// Huffman groups are assigned to tiles of 64 pixels.
 const GROUP_BITS: u64 = 6
 const MAX_GROUPS: u64 = 16
-const FIRST_DEPTH: u64 = 8
+const FIRST_DEPTH: u64 = 3
 
 @derive(Copy)
 priv struct Prefix { symbol: u64, bits: u64, extra: u64 }
@@ -302,7 +302,7 @@ priv fn write_small(mut b: Bits, values: [u8], w: u64) {
     let flat = [512u32; 2112]
     let none: Vec<u32> = []
     let empty = none.view_of_mut()
-    matches(px.view_of(), n, w, flat, DEPTH, mut empty, mut tokens)
+    matches(px.view_of(), n, w, flat, DEPTH, 256, mut empty, mut tokens)
     bits_put(mut b, 0, 1)
     let counts = [0u32; 2112]
     for t in tokens { count_token(t, mut counts) }
@@ -391,7 +391,7 @@ priv fn sample_prices(logs: [u32], px: [u8], w: u64, h: u64, mut price: [u32], m
     let counts = [0u32; 2112]
     for b in 0..bands {
         let from = (h - rows) * (b * 2 + 1) / (bands * 2) * w * 4
-        matches(px[from..px.len()], rows * w, w, price, 4, mut cache, mut tokens)
+        matches(px[from..px.len()], rows * w, w, price, 4, 256, mut cache, mut tokens)
         for t in tokens { count_token(t, mut counts) }
     }
     prices(logs, counts, mut price)
@@ -420,7 +420,7 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8>
     let price = [0u32; 2112]
     let cache = [0u32; 1024]
     guess_prices(logs, px, w, h, mut price)
-    matches(px, n, w, price, FIRST_DEPTH, mut cache, mut tokens)
+    matches(px, n, w, price, FIRST_DEPTH, 0, mut cache, mut tokens)
     let raw = tile_prices(logs, tokens.view_of(), w, h, mut price)
     let modes: Vec<u8> = Vec.filled(raw.len(), 0u8)
     if choose_modes(px, w, h, raw.view_of(), mut modes.view_of_mut()) == 0 {
@@ -433,7 +433,7 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8>
         } else {
             guess_prices(logs, rest.view_of(), w, h, mut price)
             sample_prices(logs, rest.view_of(), w, h, mut price, mut cache, mut tokens)
-            matches(rest.view_of(), n, w, price, DEPTH, mut cache, mut tokens)
+            matches(rest.view_of(), n, w, price, DEPTH, 256, mut cache, mut tokens)
         }
         let side: u64 = 1 << TILE_BITS
         bits_put(mut b, 1, 1)

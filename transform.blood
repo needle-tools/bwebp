@@ -231,7 +231,7 @@ priv fn choose_modes(px: [u8], w: u64, h: u64, raw: [u64], mut modes: [u8]) -> u
             last = mode
             let sampled = (rows + step - 1) / step * (x1 - x0)
             // A channel costs about its bit length, plus a little to say which length it is.
-            let bits = (best.to_u64() * 256 + sampled * 256 * 2) * area / sampled
+            let bits = (best.to_u64() * 256 + sampled * 256 * 3) * area / sampled
             if bits < raw[t] {
                 modes[t] = mode.to_u8()
                 picked += 1
