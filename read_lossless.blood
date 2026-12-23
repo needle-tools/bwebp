@@ -17,7 +17,12 @@ priv fn fill(mut s: Source, data: [u8]) {
         s.held |= std.bytes.load_u64_le(data, s.at) << s.count
         s.at += (63 - s.count) >> 3
         s.count |= 56
-    } else { fill_last(mut s, data) }
+    } else {
+        // Lending a copy keeps `s` itself in registers.
+        let copy = s
+        fill_last(mut copy, data)
+        s = copy
+    }
 }
 
 @inline(never)
@@ -270,7 +275,7 @@ const HALVES: u64 = 2
 
 /// Bits of an entry in a main table. The low five say how many bits it takes, and what it has starts at bit 8.
 /// `OTHER` is anything but a plain pixel, `FROM_CACHE` with it is one from the cache, and `LONGER` one that
-/// doesn't fit.
+/// doesn't fit. In tables of plain or cached pixels, `LONGER` marks two of those.
 const OTHER: u32 = 128
 const LONGER: u32 = 64
 const FROM_CACHE: u32 = 32
@@ -318,8 +323,11 @@ priv fn build_main(t: [u32], mut g: Group, k: u64, cache: bool, mut to: [u32]) {
         let l = e & 15
         let made = long
         if e & 128 == 0 {
-            if e >= 280 << 8 { made = (e - (280 << 8)) | OTHER | FROM_CACHE }
-            else if e >= 256 << 8 { made = e | OTHER }
+            if e >= 280 << 8 {
+                made = (e - (280 << 8)) | OTHER | FROM_CACHE
+                let f = green[(bits >> l.to_u64()) & ((1 << wide) - 1)]
+                if f & 128 == 0 && f >= 280 << 8 && l + (f & 15) <= most { made = made + (f & 15) | (((f >> 8) - 280) << 19) | LONGER }
+            } else if e >= 256 << 8 { made = e | OTHER }
             else {
                 let f = red[(bits >> l.to_u64()) & rw]
                 let both = l + (f & 15)
@@ -375,6 +383,15 @@ priv fn repeat(mut out: [u8], i: u64, far: u64, length: u64) {
 @overflow(wrap)
 priv fn cache_pixel(mut cache: [u32], shift: u32, p: u32) { cache[((p * 0x1e35a7bd) >> shift).to_u64()] = p }
 
+/// A pixel from the cache. It's in its place already, except for the zeros the cache starts with.
+@inline(always)
+@overflow(wrap)
+priv fn cached_pixel(mut cache: [u32], k: u32) -> u32 {
+    let p = cache[k.to_u64()]
+    if p == 0 && k != 0 { cache[0] = 0 }
+    p
+}
+
 /// Put pixels `i` to `end` in the cache.
 @inline(always)
 @overflow(wrap)
@@ -383,34 +400,36 @@ priv fn cache_pixels(mut cache: [u32], shift: u32, out: [u8], i: u64, end: u64) 
     let last = get_pixel(out, k)
     cache_pixel(mut cache, shift, last)
     k += 1
-    while k < end {
-        let p = get_pixel(out, k)
+    let all = std.simd.u32x8.splat(last)
+    while k + 8 <= end {
         // Runs of one colour are common, and storing it once is enough.
-        if p != last { cache_pixel(mut cache, shift, p); last = p }
-        k += 1
+        if std.simd.boolx8.all(std.simd.u32x8.load(out, k * 4) == all) { k += 8; continue }
+        for j in k..k + 8 { cache_pixel(mut cache, shift, get_pixel(out, j)) }
+        k += 8
+        last = get_pixel(out, k - 1)
+        all = std.simd.u32x8.splat(last)
     }
+    while k < end { cache_pixel(mut cache, shift, get_pixel(out, k)); k += 1 }
 }
 
 /// Read `w` x `h` pixels to `out`. `main` is set for the picture itself, which may use several groups of codes.
 @overflow(wrap)
 priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mut d: Desk, mut out: [u8]) fails { Broken } {
-    // A copy stays in registers.
-    let s = from
     let cache_bits: u64 = 0
-    if take(mut s, data, 1) == 1 {
-        cache_bits = take(mut s, data, 4).to_u64()
-        if cache_bits < 1 || cache_bits > 11 { fail Broken { at: s.at } }
+    if take(mut from, data, 1) == 1 {
+        cache_bits = take(mut from, data, 4).to_u64()
+        if cache_bits < 1 || cache_bits > 11 { fail Broken { at: from.at } }
     }
     let tile: u64 = 0
     let across: u64 = 1
     let which: Vec<u8> = []
     let many: u64 = 1
-    if main && take(mut s, data, 1) == 1 {
-        tile = take(mut s, data, 3).to_u64() + 2
+    if main && take(mut from, data, 1) == 1 {
+        tile = take(mut from, data, 3).to_u64() + 2
         across = (w + (1 << tile) - 1) >> tile
         let down = (h + (1 << tile) - 1) >> tile
         which = Vec.filled(across * down * 4, 0u8)
-        read_pixels(mut s, data, across, down, false, mut d, mut which.view_of_mut())?
+        read_pixels(mut from, data, across, down, false, mut d, mut which.view_of_mut())?
         for i in 0..across * down {
             let g = ((get_pixel(which, i) >> 8) & 0xffff).to_u64()
             if g >= many { many = g + 1 }
@@ -430,8 +449,8 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
         let g = Group { kind: HALVES, main: room, first: [0u64; 5], wide: [0u64; 5], fixed: 0u32 }
         for c in 0..5u64 {
             g.first[c] = d.used
-            let wide = read_code(mut s, data, if c == 0 { green } else if c == 4 { 40 } else { 256 }, k, mut d)
-            if wide == NO_CODE || ran_out(s) { fail Broken { at: s.at } }
+            let wide = read_code(mut from, data, if c == 0 { green } else if c == 4 { 40 } else { 256 }, k, mut d)
+            if wide == NO_CODE || ran_out(from) { fail Broken { at: from.at } }
             g.wide[c] = wide
         }
         if g.wide[1] + g.wide[2] + g.wide[3] == 0 {
@@ -444,6 +463,8 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
         build_main(d.tables.view_of(), mut g, k, cached, mut to[g.main..room])
         groups.push(g)
     }
+    // A copy stays in registers.
+    let s = from
     let t = d.tables.view_of()
     let store: Vec<u32> = Vec.filled(1 << cache_bits, 0u32)
     let cache = store.view_of_mut()
@@ -480,13 +501,13 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
                 let l = (e & 31).to_u64()
                 if e & OTHER != 0 {
                     if e & FROM_CACHE == 0 { break }
+                    // Usually there are two of them, and otherwise the next pixel goes over the second.
+                    if i + 1 == stop { e = OTHER | LONGER; break }
                     s.held >>= l
                     s.count -= l
-                    let p = cache[(e >> 8).to_u64()]
-                    // Nothing changes in the cache, except that nobody put in the zeros it starts with.
-                    if p == 0 { cache[0] = 0 }
-                    set_pixel(mut out, i, p)
-                    i += 1
+                    set_pixel(mut out, i, cached_pixel(mut cache, (e >> 8) & 2047))
+                    set_pixel(mut out, i + 1, cached_pixel(mut cache, e >> 19))
+                    i += 1 + ((e >> 6) & 1).to_u64()
                     continue
                 }
                 let f = two[(s.held >> l) & mask]
@@ -506,12 +527,13 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
                 let l = (e & 31).to_u64()
                 if e & OTHER != 0 {
                     if e & FROM_CACHE == 0 { break }
+                    // Usually there are two of them, and otherwise the next pixel goes over the second.
+                    if i + 1 == stop { e = OTHER | LONGER; break }
                     s.held >>= l
                     s.count -= l
-                    let p = cache[(e >> 8).to_u64()]
-                    if p == 0 { cache[0] = 0 }
-                    set_pixel(mut out, i, p)
-                    i += 1
+                    set_pixel(mut out, i, cached_pixel(mut cache, (e >> 8) & 2047))
+                    set_pixel(mut out, i + 1, cached_pixel(mut cache, e >> 19))
+                    i += 1 + ((e >> 6) & 1).to_u64()
                     continue
                 }
                 s.held >>= l
