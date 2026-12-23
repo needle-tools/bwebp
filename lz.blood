@@ -441,6 +441,99 @@ priv fn split_into(tb: u64, px: [u8], n: u64, w: u64, price: [u32], deepest: u64
     made
 }
 
+/// Split a picture quickly: at each pixel the longest copy from the left, from above or from the last
+/// place that began alike is taken without weighing it, if copies that long usually pay at `price`.
+@overflow(wrap)
+priv fn quick_split(px: [u8], n: u64, w: u64, price: [u32], mut cache: [u32], mut out: [u64]) -> u64 {
+    if cache.len() == 0 { quick_into(px, n, w, price, mut cache[0..0], mut out) } else { quick_into(px, n, w, price, mut cache[0..1024], mut out) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quick_into(px: [u8], n: u64, w: u64, price: [u32], mut cache: [u32], mut out: [u64]) -> u64 {
+    let table: Vec<u32> = Vec.filled(slots_for(n), 0u32)
+    let heads = table.view_of_mut()
+    let mask = heads.len() - 1
+    // What some pixels cost on their own tells how long copies have to be.
+    let sum: u64 = 0
+    let seen: u64 = 0
+    let step = n / 512 + 1
+    let last: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        let p = pixel(px, i)
+        if p != last { sum += alone(p, price, cache); seen += 1 }
+        last = p
+        i += step
+    }
+    let each = if seen == 0 { 2048u64 } else { sum / seen + 1 }
+    for k in 0..cache.len() { cache[k] = 0 }
+    // By the bits of the distance.
+    let least = [4u64; 21]
+    for b in 0..21u64 {
+        let l = (copy_price(6, (1 << b) + 120, price) * 2 + each) / each
+        least[b] = if l < 4 { 4 } else if l > 24 { 24 } else { l }
+    }
+    let made: u64 = 0
+    let noise: u64 = 0
+    i = 0
+    while i < n {
+        let p = pixel(px, i)
+        let best: u64 = 0
+        let code: u64 = 0
+        if i + 4 <= n {
+            let v = load(px, i * 4)
+            let most = if n - i < 4095 { n - i } else { 4095u64 }
+            let even = false
+            if i > 0 {
+                let m = (v == load(px, i * 4 - 4)).bitmask()
+                if (m & 0xfff) == 0xfff {
+                    best = 3
+                    code = 2
+                    if m == 0xffff { best = same(px, i, i - 1, most); even = true }
+                }
+            }
+            if i >= w {
+                let m = (v == load(px, (i - w) * 4)).bitmask()
+                if (m & 0xfff) == 0xfff {
+                    let l = if m == 0xffff { same(px, i, i - w, most) } else { 3 }
+                    if l >= best { best = l; code = 1 }
+                }
+            }
+            if best < 32 && !even {
+                let slot = hash4(px, i) & mask
+                let at = heads[slot].to_u64()
+                heads[slot] = (i + 1).to_u32()
+                if at > 0 && (load(px, at * 4 - 4) == v).bitmask() == 0xffff && i - at < MAX_DISTANCE {
+                    let from = at - 1
+                    let l = same(px, i, from, most)
+                    if l > best + 1 && l >= least[63 - (i - from).leading_zeros()] { best = l; code = distance_code(i - from, w) }
+                }
+            }
+        }
+        if best == 0 {
+            out[made] = single(p, mut cache)
+            made += 1
+            i += 1
+            noise += 1
+            // Among pixels that never repeat, look at every other one.
+            if noise > 64 && i < n { out[made] = single(pixel(px, i), mut cache); made += 1; i += 1 }
+            continue
+        }
+        noise = 0
+        out[made] = COPY | (best << 32) | code
+        made += 1
+        if code != 2 {
+            remember(px, i, best, mut cache)
+            if i + best + 4 <= n {
+                for k in i + 1..i + (if best < 32 { best } else { 4u64 }) { heads[hash4(px, k) & mask] = (k + 1).to_u32() }
+            }
+        }
+        i += best
+    }
+    made
+}
+
 /// Which group each square tile of `1 << shift` pixels is in, `across` tiles to a row. The groups'
 /// histograms follow one another in `sums`, and `parts` are the stretches of tokens in one tile.
 priv struct Plan { group: Vec<u8>, sums: Vec<u32>, parts: Vec<u64>, groups: u64, shift: u64, across: u64 }
