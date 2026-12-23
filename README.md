@@ -1,6 +1,6 @@
 # 🩸 bwebp
 
-**A WebP encoder written from scratch in [Blood](https://github.com/anomalyco/blood).** Lossless, lossy, alpha and animation, as a command-line tool and 250 KB of WebAssembly with no imports.
+**A WebP encoder and decoder written from scratch in [Blood](https://github.com/anomalyco/blood).** Lossless, lossy, alpha and animation, as a command-line tool, with the encoder also as 330 KB of WebAssembly with no imports.
 
 Against libwebp 1.6.0, both native, both on one thread, both at their default effort:
 
@@ -128,12 +128,14 @@ Nothing in there was made up. The pictures were just the ones we happened to hav
 
 What we'd tell anyone doing this:
 
-- **The first version isn't it.** It looks finished because you only tested what you thought of. Benchmarks other people built over years are full of things you didn't.
-- **Race the strongest version of the opponent**, with its SIMD on, and at a setting that does the same job.
+- **Find more test data.** Then find more. Benchmarks other people built over years are full of things you didn't think of.
+- **Don't trust the agent.** It says "finished" when its own tests pass. Ask what it compared with, on what, and whether that's fair. Ours raced a libwebp without SIMD until someone asked.
+- **Don't trust your first test data either.** You picked it, so it has your blind spots, and the agent tunes for exactly that.
+- **Let an agent look for data that breaks it.** One that wants to prove the first one wrong, not one that wants to be done.
 - **Measure what you give up.** Being 12× faster was easy while the files were 10% larger.
 - **When it's stuck, start fresh and ask for too much.** Four new agents with a silly goal got further than more polishing. They also wrote more tokens than everything before them, so it wasn't free.
 
-The numbers are in [`docs/history.tsv`](docs/history.tsv), from every 20th picture of the suite for lossless files and decoding, and every 8th of the 275 lossy ones. Each is against libwebp in the same run, on one thread at default settings. Tokens are what the agents wrote. They also read about 210 million, nearly all of it the same context again from a cache. The decoders are on the `decoder` branch.
+The numbers are in [`docs/history.tsv`](docs/history.tsv), from every 20th picture of the suite for lossless files and decoding, and every 8th of the 275 lossy ones. Each is against libwebp in the same run, on one thread at default settings. Tokens are what the agents wrote. They also read about 210 million, nearly all of it the same context again from a cache.
 
 ## Try it
 
