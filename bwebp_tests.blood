@@ -60,3 +60,37 @@ test "a frame holds only what changed, from an even place" {
     assert f[8] == 6u8 && f[11] == 10u8 && f[14] == 1u8 && f[17] == 1u8 && f[20] == 40u8
     assert frame(before.view_of(), before.view_of(), 64, 64, 40, how).len() == 0
 }
+
+/// Smooth colours with some noise, a flat corner and a bit of alpha.
+@overflow(wrap)
+priv fn test_picture(w: u64, h: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let r = seed
+    for y in 0..h { for x in 0..w {
+        r = r * 6364136223846793005 + 1442695040888963407
+        let i = (y * w + x) * 4
+        if x < w / 3 && y < h / 2 { continue }
+        out[i] = ((x + (r >> 60)) & 255).to_u8()
+        out[i + 1] = ((x + y + (r >> 58 & 7)) & 255).to_u8()
+        out[i + 2] = ((y * 2 + (r >> 50 & 15)) & 255).to_u8()
+        if x > w / 2 && y > h / 2 { out[i + 3] = (y & 255).to_u8() }
+    } }
+    out
+}
+
+test "decoding gives the pixels back, on any number of threads" {
+    let how = Options { quality: LOSSLESS, effort: 0, exact: true }
+    // The last one is large enough for a second thread.
+    for size in [[1u64, 1u64], [5u64, 3u64], [40u64, 70u64], [401u64, 303u64]] {
+        let rgba = test_picture(size[0], size[1], 7)
+        let made = still(rgba.view_of(), size[0], size[1], how)
+        let film = try decode(made.view_of())
+        match film { .Ok(f) => assert f.pixels == rgba, .Err(_) => assert false }
+        let wide = provide { std.tasks.PoolTasks } { try decode_wide(made.view_of()) }
+        match wide { .Ok(f) => assert f.pixels == rgba, .Err(_) => assert false }
+        // Half a file is refused either way.
+        let half = made.view_of()[0..made.len() / 2]
+        assert (try decode(half)).is_err()
+        assert (provide { std.tasks.PoolTasks } { try decode_wide(half) }).is_err()
+    }
+}
