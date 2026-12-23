@@ -228,13 +228,13 @@ priv struct Tokens { list: Vec<u8>, count: u64 }
 priv struct Uses {
     /// How often the small levels came up in each of the 96 contexts, by their place in `SPELLED`, and
     /// last how often a block ended there.
-    met: [u32; 3072]
+    met: [u32; 4096]
     /// For each probability how often it was used, in the upper half, and how often with a 1. This only
     /// has the levels that `met` doesn't.
     seen: [u64; 1056]
 }
 
-priv fn uses_new() -> Uses { Uses { met: [0u32; 3072], seen: [0u64; 1056] } }
+priv fn uses_new() -> Uses { Uses { met: [0u32; 4096], seen: [0u64; 1056] } }
 priv fn tokens_new(size: u64) -> Tokens { Tokens { list: Vec.filled(size * 2, 0u8), count: 0 } }
 
 /// Make room for the tokens of another macroblock.
@@ -276,8 +276,8 @@ priv fn put_seen(mut list: [u8], mut at: u64, mut u: Uses, place: u64, bit: bool
 
 /// The tokens of the levels from 0 to 6: for each level first with a plus, then with a minus, and for
 /// both first without and then with the one that says that the block goes on. Places count from those
-/// of the context where `SHIFTED` says so.
-const SPELLED: [i16; 224] = [
+/// of the context where `SHIFTED` says so. Number 28 is the end of a block, 31 is nothing.
+const SPELLED: [i16; 256] = [
     1, 0, 0, 0, 0, 0, 0, 0,
     -32768, 1, 0, 0, 0, 0, 0, 0,
     1, 0, 0, 0, 0, 0, 0, 0,
@@ -306,8 +306,12 @@ const SPELLED: [i16; 224] = [
     -32768, -32767, -32766, -32765, 6, 7, -31553, 1184,
     -32767, -32766, -32765, 6, 7, -31553, -31584, 0,
     -32768, -32767, -32766, -32765, 6, 7, -31553, -31584,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
 ]
-const SHIFTED: [i16; 224] = [
+const SHIFTED: [i16; 256] = [
     -1, 0, 0, 0, 0, 0, 0, 0,
     -1, -1, 0, 0, 0, 0, 0, 0,
     -1, 0, 0, 0, 0, 0, 0, 0,
@@ -336,21 +340,82 @@ const SHIFTED: [i16; 224] = [
     -1, -1, -1, -1, -1, -1, 0, 0,
     -1, -1, -1, -1, -1, 0, 0, 0,
     -1, -1, -1, -1, -1, -1, 0, 0,
+    -1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
 ]
-const SPELLED_LEN: [u8; 28] = [
-    1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6, 6, 7, 6, 7, 6, 7, 6, 7, 7, 8, 7, 8, 7, 8, 7, 8,
+const SPELLED_LEN: [u8; 32] = [
+    1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6, 6, 7, 6, 7, 6, 7, 6, 7, 7, 8, 7, 8, 7, 8, 7, 8, 1, 0, 0, 0,
 ]
 
-/// Send a block's levels. Returns whether there were any.
+/// The contexts of each place's band, and lanes to put something into the first or second place.
+const BANDS_BY_3: [u8; 16] = [0, 3, 6, 9, 18, 12, 15, 18, 18, 18, 18, 18, 18, 18, 18, 21]
+const PLACES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+const AT_FIRST: [u8; 32] = [255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// The lower byte of every lane.
+@inline(always)
+priv fn low_bytes(v: simd<i16, 16>) -> simd<u8, 16> {
+    let b = [0u8; 32]
+    std.simd.i16x16.store(v, mut b, 0)
+    let x = std.simd.u8x16.to_array(std.simd.u8x16.load(b, 0))
+    let y = std.simd.u8x16.to_array(std.simd.u8x16.load(b, 16))
+    std.simd.u8x16.from_array([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14], y[0], y[2], y[4], y[6], y[8], y[10], y[12], y[14]])
+}
+
+/// Send the levels of a block at `from`. What to send for each and in which context is worked out for
+/// all 16 at once. After the last level nothing is sent, so the loop can run past it: how many levels
+/// a block has is hard to predict.
 @inline(always)
 @overflow(wrap)
-priv fn put_levels(mut list: [u8], mut count: u64, mut u: Uses, kind: u64, levels: [i16], first: u64, end: u64, near: u64) -> bool {
-    let c = (kind * 8 + first) * 3 + near
+priv fn put_levels(mut list: [u8], mut count: u64, mut u: Uses, kind: u64, levels: [i16; 400], from: u64, first: u64, end: u64, near: u64) {
     if end <= first {
+        let c = (kind * 8 + first) * 3 + near
         put_plain(mut list, mut count, c * 11, false)
         u.met[c * 32 + 28] += 1
-        return false
+        return
     }
+    let v = std.simd.i16x16.load_slice(levels, from)
+    let size = sizes(v)
+    if std.simd.boolx16.any(size > std.simd.i16x16.splat(6i16)) {
+        put_any(mut list, mut count, mut u, kind, levels[from..from + 16], first, end, near)
+        return
+    }
+    let small = low_bytes(size)
+    let before = std.simd.u8x16.alignr(splat(0u8), std.simd.u8x16.min(small, splat(2u8)), 15)
+    let start = load(AT_FIRST, first * 16)
+    let context = splat((kind * 24).to_u8()) + load(BANDS_BY_3, 0) + (before | (start & splat(near.to_u8())))
+    let go = std.simd.u8x16.min(before | start, splat(1u8))
+    let spelled = (small << splat(2u8)) | (low_bytes(v >> std.simd.i16x16.splat(15i16)) & splat(2u8)) | go
+    let places = load(PLACES, 0)
+    let last = splat(end.to_u8())
+    let what = std.simd.u8x16.to_array(std.simd.u8x16.select((places < last) & (places >= splat(first.to_u8())), spelled, std.simd.u8x16.select(places == last, splat(28u8), splat(31u8))))
+    let where = std.simd.u8x16.to_array(context)
+    let at = count
+    let n = first & 1
+    while n <= end && n < 16 {
+        for k in 0..CHUNK {
+            let i = (what[(n + k) & 15] & 31u8).to_u64()
+            let c = (where[(n + k) & 15] & 127u8).to_u64()
+            let p = std.simd.i16x8.splat((c * 11).to_i16())
+            std.simd.i16x8.store(std.simd.i16x8.load_slice(SPELLED, i * 8) + (std.simd.i16x8.load_slice(SHIFTED, i * 8) & p), mut list, at * 2)
+            at += SPELLED_LEN[i].to_u64()
+            u.met[c * 32 + i] += 1
+        }
+        n += CHUNK
+    }
+    count = at
+}
+
+/// How many levels are sent in one go.
+const CHUNK: u64 = 2
+
+/// Send the levels of any block.
+@inline(never)
+@overflow(wrap)
+priv fn put_any(mut list: [u8], mut count: u64, mut u: Uses, kind: u64, levels: [i16], first: u64, end: u64, near: u64) {
+    let c = (kind * 8 + first) * 3 + near
     let at = count
     let go: u64 = 1
     let n = first
@@ -373,7 +438,6 @@ priv fn put_levels(mut list: [u8], mut count: u64, mut u: Uses, kind: u64, level
         u.met[c * 32 + 28] += 1
     }
     count = at
-    true
 }
 
 /// Send a level from 7 on. Returns where the next token goes.

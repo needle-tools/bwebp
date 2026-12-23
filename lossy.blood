@@ -928,20 +928,26 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
                 let list = tokens.list.view_of_mut()
                 let count = tokens.count
                 if choice.whole {
-                    let v = put_levels(mut list, mut count, mut uses, MEANS, choice.levels[256..272], 0, choice.ends[16], (a.flags[8] + beside.flags[8]).to_u64())
-                    a.flags[8] = if v { 1u8 } else { 0u8 }
+                    put_levels(mut list, mut count, mut uses, MEANS, choice.levels, 256, 0, choice.ends[16], (a.flags[8] + beside.flags[8]).to_u64())
+                    a.flags[8] = if choice.ends[16] > 0 { 1u8 } else { 0u8 }
                     beside.flags[8] = a.flags[8]
                     first = 1
                     kind = AFTER_MEAN
                 }
-                for b in 0..24u64 {
-                    // Luma, then U and V in blocks of 2 x 2.
-                    let i = if b < 16 { b & 3 } else { 4 + ((b - 16) >> 2) * 2 + (b & 1) }
-                    let j = if b < 16 { b >> 2 } else { 4 + ((b - 16) >> 2) * 2 + ((b >> 1) & 1) }
-                    let k = if b < 16 { b } else { b + 1 }
+                for b in 0..16u64 {
+                    let near = (a.flags[b & 3] + beside.flags[b >> 2]).to_u64()
+                    put_levels(mut list, mut count, mut uses, kind, choice.levels, b * 16, first, choice.ends[b], near)
+                    let f = if choice.ends[b] > 0 { 1u8 } else { 0u8 }
+                    a.flags[b & 3] = f
+                    beside.flags[b >> 2] = f
+                }
+                // U and V in blocks of 2 x 2.
+                for b in 0..8u64 {
+                    let i = 4 + (b >> 2) * 2 + (b & 1)
+                    let j = 4 + (b >> 2) * 2 + ((b >> 1) & 1)
                     let near = (a.flags[i] + beside.flags[j]).to_u64()
-                    let v = put_levels(mut list, mut count, mut uses, if b < 16 { kind } else { COLOUR }, choice.levels[k * 16..k * 16 + 16], if b < 16 { first } else { 0 }, choice.ends[k], near)
-                    let f = if v { 1u8 } else { 0u8 }
+                    put_levels(mut list, mut count, mut uses, COLOUR, choice.levels, b * 16 + 272, 0, choice.ends[17 + b], near)
+                    let f = if choice.ends[17 + b] > 0 { 1u8 } else { 0u8 }
                     a.flags[i] = f
                     beside.flags[j] = f
                 }
