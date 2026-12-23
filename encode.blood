@@ -259,6 +259,48 @@ priv fn found_again(tb: u64, px: [u8], w: u64, h: u64, busy: [u8]) -> Vec<Repeat
     move out
 }
 
+/// Clear the mark of `busy` tiles that were mostly there before, such as the ground in games. The pixels
+/// looked at are those whose value happens to hash low, about 1 in 32.
+@overflow(wrap)
+priv fn unmark_repeats(tb: u64, px: [u8], w: u64, h: u64, mut busy: [u8]) {
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
+    let held: Vec<u32> = Vec.filled(1 << 15, 0u32)
+    let table = held.view_of_mut()
+    let counts: Vec<Repeats> = Vec.filled(tw, Repeats { seen: 0, again: 0 })
+    let mix = std.simd.u32x4.splat(0x9e3779b1u32)
+    let low = std.simd.u32x4.splat(0x08000000u32)
+    for y in 1..h {
+        let tiles = (y >> tb) * tw
+        for tx in 0..tw {
+            if busy[tiles + tx] == 0u8 { continue }
+            let i = y * w + tx * side
+            let end = if (tx + 1) * side < w { i + side } else { (y + 1) * w }
+            while i < end {
+                let hits = (std.simd.u32x4.load(px, i * 4) * mix < low).bitmask()
+                while hits != 0 {
+                    let k = i + hits.trailing_zeros().to_u64()
+                    hits &= hits - 1
+                    let slot = hash4(px, k) & 0x7fff
+                    let at = table[slot].to_u64()
+                    let again: u32 = if at > 0 && (load(px, at * 4) == load(px, k * 4)).bitmask() == 0xffff { 1 } else { 0 }
+                    table[slot] = k.to_u32()
+                    let r = counts[tx]
+                    counts[tx] = Repeats { seen: r.seen + 1, again: r.again + again }
+                }
+                i += 4
+            }
+        }
+        if (y + 1) & (side - 1) == 0 || y + 1 == h {
+            for tx in 0..tw {
+                let r = counts[tx]
+                if r.seen > 3 && r.again * 2 > r.seen { busy[tiles + tx] = 0u8 }
+                counts[tx] = Repeats { seen: 0, again: 0 }
+            }
+        }
+    }
+}
+
 /// Roughly what the pixels of each tile that isn't `busy` cost at `price` without predicting them, in
 /// 1/256 bits, judged by every second row: those like the one to the left or above become copies.
 @overflow(wrap)
@@ -1201,7 +1243,10 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     let tw = (w + side - 1) >> tb
     let tiles = tw * ((h + side - 1) >> tb)
     let busy: Vec<u8> = Vec.filled(tiles, 0u8)
-    if way.predict == 2 { find_busy(tb, held, w, h, effort.calm, mut busy.view_of_mut()) }
+    if way.predict == 2 {
+        find_busy(tb, held, w, h, effort.calm, mut busy.view_of_mut())
+        unmark_repeats(tb, held, w, h, mut busy.view_of_mut())
+    }
     // Green comes out of red and blue either now or after predicting.
     let green = way.green
     if green == EITHER { green = if green_later(tb, held, w, h, busy.view_of()) { AFTER } else { BEFORE } }
