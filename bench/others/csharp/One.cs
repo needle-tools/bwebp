@@ -15,7 +15,9 @@ public static unsafe class One
         {
             using var picture = Image.LoadPixelData<Rgba32>(How, new ReadOnlySpan<byte>(data, (int)(w * h * 4)), (int)w, (int)h);
             using var o = new MemoryStream();
-            picture.Save(o, new WebpEncoder { FileFormat = WebpFileFormatType.Lossless, Method = (WebpEncodingMethod)(effort % 100), TransparentColorMode = WebpTransparentColorMode.Preserve, SkipMetadata = true });
+            picture.Save(o, quality <= 100
+                ? new WebpEncoder { FileFormat = WebpFileFormatType.Lossy, Quality = (int)quality, Method = (WebpEncodingMethod)(effort % 100), SkipMetadata = true }
+                : new WebpEncoder { FileFormat = WebpFileFormatType.Lossless, Method = (WebpEncodingMethod)(effort % 100), TransparentColorMode = WebpTransparentColorMode.Preserve, SkipMetadata = true });
             if (o.Length > (long)room) return 0;
             o.GetBuffer().AsSpan(0, (int)o.Length).CopyTo(new Span<byte>(data, (int)room));
             return (uint)o.Length;
@@ -23,9 +25,9 @@ public static unsafe class One
         catch { return 0; }
     }
 
-    // A lossless animation. The file replaces the frames in data.
+    // An animation. The file replaces the frames in data.
     [UnmanagedCallersOnly(EntryPoint = "bwebp_film")]
-    public static uint Film(byte* data, ulong room, uint w, uint h, uint count, uint ms, uint effort)
+    public static uint Film(byte* data, ulong room, uint w, uint h, uint count, uint ms, uint quality, uint effort)
     {
         try
         {
@@ -43,7 +45,9 @@ public static unsafe class One
                 about.BlendMethod = WebpBlendMethod.Source;
             }
             using var o = new MemoryStream();
-            film.Save(o, new WebpEncoder { FileFormat = WebpFileFormatType.Lossless, Method = (WebpEncodingMethod)(effort % 100), TransparentColorMode = WebpTransparentColorMode.Preserve, SkipMetadata = true });
+            film.Save(o, quality <= 100
+                ? new WebpEncoder { FileFormat = WebpFileFormatType.Lossy, Quality = (int)quality, Method = (WebpEncodingMethod)(effort % 100), SkipMetadata = true }
+                : new WebpEncoder { FileFormat = WebpFileFormatType.Lossless, Method = (WebpEncodingMethod)(effort % 100), TransparentColorMode = WebpTransparentColorMode.Preserve, SkipMetadata = true });
             if (o.Length > (long)room) return 0;
             o.GetBuffer().AsSpan(0, (int)o.Length).CopyTo(new Span<byte>(data, (int)room));
             return (uint)o.Length;
