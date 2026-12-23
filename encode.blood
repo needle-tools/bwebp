@@ -1151,7 +1151,7 @@ const TINY: u64 = 1024
 
 /// How to encode a picture with a palette of more than 16 colours, `places`, judged like in `guess_way`.
 /// Also returns a second way, and whether that may be the better one: when so much repeats that predicting
-/// may be worse after all, and in tiny pictures, which show too little to tell.
+/// may be worse after all, unless it looks far better, and in tiny pictures, which show too little to tell.
 priv fn guess_palette(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: [u32]) -> (Way, Way, bool) {
     let (way, other, close) = guess_places(logs, px, places, w, h, colours, false)
     // Predicting spoils copies from further away, which take longer to see.
@@ -1234,7 +1234,7 @@ priv fn guess_places(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colour
     let best: u64 = 0
     for k in 1..GUESSED { if sizes[k] < sizes[best] { best = k } }
     if best > 0 && sizes[best] * 20 > sizes[0] * 19 { best = 0 }
-    if n > TINY { return (way_like(best), way_like(0), n > 8192 && repeats * (if n > 1 << 20 { 100 } else { 8u64 }) > new) }
+    if n > TINY { return (way_like(best), way_like(0), n > 8192 && sizes[best] * 100 > sizes[0] * 65 && repeats * (if n > 1 << 20 { 100 } else { 8u64 }) > new) }
     let next: u64 = if best == 0 { 1 } else { 0 }
     for k in 0..GUESSED { if k != best && sizes[k] < sizes[next] { next = k } }
     (way_like(best), way_like(next), sizes[next] * 8 < sizes[best] * 9 && (best == 1 || best > 2) != (next == 1 || next > 2) && new * 2 > n)
