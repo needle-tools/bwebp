@@ -504,6 +504,8 @@ priv fn cluster(logs: [u32], all: [u8], tiles: u64, most: u64, rounds: u64, plai
         for i in 0..odds { group[order[evens + i] & 0xffffffff] = (groups - few + i * few / odds).to_u8() }
     }
     let sums: Vec<u32> = Vec.filled(KINDS * groups, 0u32)
+    // What a tile with a rarer alpha adds to each group that has only the commonest: a bit for every pixel.
+    let spoilt: Vec<u32> = Vec.filled(groups, 0u32)
     for round in 0..rounds {
         let into = sums.view_of_mut()
         for i in 0..groups * KINDS { into[i] = 0 }
@@ -512,12 +514,19 @@ priv fn cluster(logs: [u32], all: [u8], tiles: u64, most: u64, rounds: u64, plai
             let g = group[t].to_u64()
             add_bytes(all[t * KINDS..(t + 1) * KINDS], mut into[g * KINDS..(g + 1) * KINDS])
         }
-        for g in 0..groups { kind_prices(logs, into[g * KINDS..(g + 1) * KINDS], mut costs[g * KINDS..(g + 1) * KINDS]) }
+        for g in 0..groups {
+            kind_prices(logs, into[g * KINDS..(g + 1) * KINDS], mut costs[g * KINDS..(g + 1) * KINDS])
+            let others: u32 = 0
+            for k in FIRSTS[2]..FIRSTS[3] { if k != plain { others += into[g * KINDS + k] } }
+            spoilt[g] = if others == 0 { into[g * KINDS + plain] * 16 } else { 0 }
+        }
         for o in order {
             let t = o & 0xffffffff
             let best: u32 = 0xffffffff
+            let odd = o >> 63 != 0
             for g in 0..groups {
                 let c = tile_dot(all, t, costs, g)
+                if odd { c += spoilt[g] }
                 if c < best { best = c; group[t] = g.to_u8() }
             }
         }
