@@ -23,6 +23,8 @@ priv struct Effort {
     patient: bool
     /// Extra splits of the whole picture, each priced by the one before.
     again: u64
+    /// A tile counts as a photo when fewer than 1 in `calm` pixels repeat a neighbour.
+    calm: u32
     /// Judge predictors by every `rows`th row.
     rows: u64
     /// Huffman groups to start from, the size of their tiles, and rounds of sorting tiles into them.
@@ -35,9 +37,9 @@ priv struct Effort {
 
 /// 0 is the quickest, 1 the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
-    if level == 0 { return Effort { first: 1, depth: 4, long: 32, hard: false, patient: false, again: 0, rows: 8, groups: 8, tile: 6, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0 } }
-    if level == 1 { return Effort { first: 3, depth: 24, long: 64, hard: false, patient: false, again: 0, rows: 4, groups: 16, tile: 6, rounds: 5, quick: 2, photo_tile: 6, photo_again: 0 } }
-    Effort { first: 3, depth: 32, long: 250, hard: false, patient: true, again: 2, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2 }
+    if level == 0 { return Effort { first: 1, depth: 4, long: 32, hard: false, patient: false, again: 0, calm: 2, rows: 8, groups: 8, tile: 6, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0 } }
+    if level == 1 { return Effort { first: 3, depth: 24, long: 64, hard: false, patient: false, again: 0, calm: 4, rows: 4, groups: 16, tile: 6, rounds: 5, quick: 2, photo_tile: 6, photo_again: 0 } }
+    Effort { first: 3, depth: 32, long: 250, hard: false, patient: true, again: 2, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2 }
 }
 
 @derive(Copy)
@@ -457,9 +459,11 @@ priv fn no_plan() -> Plan { Plan { group: [], sums: [], groups: 1, shift: 0, acr
 @overflow(wrap)
 priv fn split(logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effort, mut cache: [u32], mut tokens: Vec<u64>) {
     let options: Vec<u64> = []
-    choices(px, w * h, w, effort.depth, effort.long, effort.patient, mut cache, mut options)
+    let enough = choices(px, w * h, w, effort.depth, effort.long, effort.patient, mut cache, mut options)
+    // Dense pages take longest and gain least from another pass.
+    let again = if enough || effort.again < 1 { effort.again } else { effort.again - 1 }
     cheapest(options.view_of(), w, price, no_plan(), mut tokens)
-    for _ in 0..effort.again {
+    for _ in 0..again {
         let quick = effort
         quick.rounds = effort.quick
         let plan = plan_groups(logs, tokens.view_of(), w, h, quick)
@@ -563,7 +567,7 @@ priv fn sample_prices(logs: [u32], px: [u8], w: u64, h: u64, bands: u64, rows: u
         let marks = if photo.len() > 0 { photo[top * tw..photo.len()] } else { photo }
         if best {
             let options: Vec<u64> = []
-            choices(px[from..px.len()], rows * w, w, 8, 64, false, mut cache, mut options)
+            let _ = choices(px[from..px.len()], rows * w, w, 8, 64, false, mut cache, mut options)
             cheapest(options.view_of(), w, price, no_plan(), mut tokens)
         }
         else { matches(px[from..px.len()], rows * w, w, price, 4, 256, marks, false, hard, mut cache, mut tokens) }
@@ -585,7 +589,7 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     let tw = (w + side - 1) >> TILE_BITS
     let tiles = tw * ((h + side - 1) >> TILE_BITS)
     let busy: Vec<u8> = Vec.filled(tiles, 0u8)
-    find_busy(held.view_of(), w, h, mut busy.view_of_mut())
+    find_busy(held.view_of(), w, h, effort.calm, mut busy.view_of_mut())
     // Green comes out of red and blue either now or after predicting.
     let late = green_later(held.view_of(), w, h, busy.view_of())
     if !late { subtract_green(mut held.view_of_mut(), n) }

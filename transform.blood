@@ -214,7 +214,7 @@ priv fn tile_cost(mode: u32, late: bool, px: [u8], stride: u64, from: u64, to: u
 /// Mark the tiles where hardly any pixel equals the one to its left or above: photos, where
 /// looking for copies is wasted. They get 1 in `busy`.
 @overflow(wrap)
-priv fn find_busy(px: [u8], w: u64, h: u64, mut busy: [u8]) {
+priv fn find_busy(px: [u8], w: u64, h: u64, calm: u32, mut busy: [u8]) {
     let stride = w * 4
     let side: u64 = 1 << TILE_BITS
     let tw = (w + side - 1) >> TILE_BITS
@@ -241,7 +241,7 @@ priv fn find_busy(px: [u8], w: u64, h: u64, mut busy: [u8]) {
                 }
                 y += 2
             }
-            if kept * 4 < seen { busy[ty * tw + tx] = 1u8 }
+            if kept * calm < seen { busy[ty * tw + tx] = 1u8 }
         }
     }
 }

@@ -301,15 +301,17 @@ priv struct Plan { group: Vec<u8>, sums: Vec<u32>, groups: u64, shift: u64, acro
 const SPAN: u64 = 4096
 /// The longest copy that is weighed against others; anything longer is simply taken.
 const LONG: u64 = 256
+/// How far a light search may go over the budget before the picture counts as dense.
+const EXTRA: u64 = 500000
 /// Places to look at in a whole picture before searching gets lighter.
 const BUDGET: u64 = 3000000
 
 /// Everything a split may choose from, whatever the prices: for each pixel its copies, as
 /// `COPY | shortest << 48 | longest << 32 | code`, then its token as a single pixel. `SKIP` ends a
 /// span, followed by a long copy if it has a length. Only pixels outside long copies are visited,
-/// so this is meant for pictures that are mostly copies.
+/// so this is meant for pictures that are mostly copies. Returns whether the search budget sufficed.
 @overflow(wrap)
-priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool, mut cache: [u32], mut out: Vec<u64>) {
+priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool, mut cache: [u32], mut out: Vec<u64>) -> bool {
     let held = Chains { heads: Vec.filled(1u64 << HASH_BITS, 0u32), links: Vec.filled(WINDOW + 1, 0u32) }
     let heads = held.heads.view_of_mut()
     let links = held.links.view_of_mut()
@@ -403,6 +405,7 @@ priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool
         before = 0
         quiet = 0
     }
+    probes < BUDGET + EXTRA
 }
 
 /// Offer a copy at every length in `lengths`, the first of which `token` has.
