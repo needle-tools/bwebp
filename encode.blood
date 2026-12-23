@@ -40,7 +40,7 @@ priv struct Effort {
 /// 0 is the quickest, 1 the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
     if level == 0 { return Effort { first: 1, depth: 4, long: 32, hard: false, patient: false, again: 0, calm: 2, rows: 8, groups: 8, tile: 6, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 32768 } }
-    if level == 1 { return Effort { first: 3, depth: 24, long: 64, hard: false, patient: false, again: 0, calm: 4, rows: 4, groups: 16, tile: 6, rounds: 5, quick: 2, photo_tile: 6, photo_again: 0, small: 131072 } }
+    if level == 1 { return Effort { first: 3, depth: 24, long: 64, hard: false, patient: false, again: 0, calm: 4, rows: 4, groups: 16, tile: 6, rounds: 5, quick: 2, photo_tile: 6, photo_again: 0, small: 1048576 } }
     Effort { first: 3, depth: 32, long: 250, hard: false, patient: true, again: 2, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2, small: 524288 }
 }
 
@@ -652,12 +652,14 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
     let pack = packing(colours.len())
     let across = (w + (1 << pack) - 1) >> pack
     let places: Vec<u8> = if colours.len() > 0 { indexed(held, w, h, colours, palette.slots.view_of()) } else { [] }
+    if small && effort.again == 0 { effort.again = 1; effort.tile = 5 }
     if !small {
         if colours.len() > 0 { return attempt(start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, Way { green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }) }
         return attempt(start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true })
     }
 
     // Estimates are poor for small pictures, so try everything quickly and then do the best one well.
+    let thorough = level > 1
     let ways: Vec<Way> = []
     if colours.len() > 0 {
         for predict in 0..2u32 { ways.push(Way { green: NEVER, predict, mode: 0, indexed: true, small, last: false }) }
@@ -666,35 +668,48 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
     for green in 0..(if colours.len() > 0 { 1u32 } else { 3 }) {
         if green != AFTER { ways.push(Way { green, predict: 0, mode: 0, indexed: false, small, last: false }) }
         ways.push(Way { green, predict: 1, mode: 0, indexed: false, small, last: false })
-        ways.push(Way { green, predict: 1, mode: one_mode(logs, held, w, h, green), indexed: false, small, last: false })
+        if thorough { ways.push(Way { green, predict: 1, mode: one_mode(logs, held, w, h, green), indexed: false, small, last: false }) }
     }
-    ways.push(Way { green: BEFORE, predict: 2, mode: 0, indexed: false, small, last: false })
-    let best = ways[0]
-    let least: u64 = 1 << 62
+    if thorough { ways.push(Way { green: BEFORE, predict: 2, mode: 0, indexed: false, small, last: false }) }
     let quick = effort_of(0)
     quick.calm = effort.calm
     quick.rows = 2
     // Three bands tell enough about larger ones.
     let side: u64 = 1 << TILE_BITS
-    let tall = (TRIAL / 3 / w + side) / side * side
+    let trial = if thorough { TRIAL } else { TRIAL / 4 }
+    let tall = (trial / 3 / w + side) / side * side
     let bands: u64 = if tall * 4 <= h { 3 } else { 1 }
     let rows = if bands == 3 { tall } else { h }
-    for way in ways {
+    // The size each way came to, with its place in `ways` in the low bits.
+    let order: Vec<u64> = []
+    for i in 0..ways.len() {
+        let way = ways[i]
         let wide = if way.indexed { across } else { w }
         let from = if way.indexed { places.view_of() } else { held }
         let band: Vec<u8> = Vec.filled(rows * bands * wide * 4 + PAD, 0u8)
         let to = band.view_of_mut()
-        let size_of_band = rows * wide * 4
+        let part = rows * wide * 4
         for k in 0..bands {
             let top = (h - rows) * (k * 2 + 1) / (bands * 2) * wide * 4
-            for i in 0..size_of_band { to[k * size_of_band + i] = from[top + i] }
+            for j in 0..part { to[k * part + j] = from[top + j] }
         }
-        let size = attempt(start.view_of(), mut band.view_of_mut(), wide, rows * bands, if way.indexed { colours } else { none.view_of() }, logs, quick, way).len()
-        if size < least { least = size; best = way }
+        let size = attempt(start.view_of(), mut to, wide, rows * bands, if way.indexed { colours } else { none.view_of() }, logs, quick, way).len()
+        order.push((size << 8) | i)
     }
-    best.last = true
-    if best.indexed { attempt(start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, best) }
-    else { attempt(start.view_of(), mut held, w, h, none.view_of(), logs, effort, best) }
+    order.sort()
+    let best: Vec<u8> = []
+    let close = (order[0] >> 8) * 104 / 100
+    let tries = if !thorough { 1u64 } else if n > 65536 { 2 } else { 4 }
+    for k in 0..order.len() {
+        if k == tries || order[k] >> 8 > close { break }
+        let way = ways[order[k] & 255]
+        way.last = true
+        let from = if way.indexed { places.view_of() } else { held }
+        let copy = from.to_vec()
+        let made = attempt(start.view_of(), mut copy.view_of_mut(), if way.indexed { across } else { w }, h, if way.indexed { colours } else { none.view_of() }, logs, effort, way)
+        if best.len() == 0 || made.len() < best.len() { best = move made }
+    }
+    best
 }
 
 /// Pixels to judge a way of encoding by.
@@ -812,10 +827,10 @@ priv fn attempt(start: [u8], mut held: [u8], w: u64, h: u64, colours: [u32], log
     }
     bits_put(mut b, 0, 1)
     if !(way.small && way.last) && drop_cache(logs, mut tokens.view_of_mut()) { bits = 0 }
-    if way.small && way.last && given.again > 0 {
+    if way.small && way.last && given.again > 1 {
         // See which tile size suits the Huffman groups.
         let best: Vec<u8> = []
-        for tile in 4..6u64 {
+        for tile in 3..7u64 {
             let c = Bits { out: b.out.clone(), at: b.at, acc: b.acc, used: b.used }
             effort.tile = tile
             write_picture(mut c, logs, tokens.view_of(), w, h, bits, effort)
