@@ -637,10 +637,10 @@ const BEFORE: u32 = 1
 const AFTER: u32 = 2
 const EITHER: u32 = 3
 
-/// One way to encode a picture: the size of the squares that share a predictor, when to take out green, whether to predict no tile (0), every tile
-/// (1) or those that look worth it (2), the predictor all tiles share or 0, whether the picture holds
-/// places in the palette, whether to spend the time small pictures allow, and whether this is the
-/// result and not a trial.
+/// One way to encode a picture: the size of the squares that share a predictor, when to take out
+/// green, whether to predict no tile (0), every tile (1) or those that look worth it (2), the
+/// predictor all tiles share or 0, whether the picture holds places in the palette, whether to spend
+/// the time small pictures allow, and whether this is the result and not a trial.
 @derive(Copy)
 priv struct Way { tile: u64, green: u32, predict: u32, mode: u32, indexed: bool, small: bool, last: bool }
 

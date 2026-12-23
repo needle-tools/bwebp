@@ -138,6 +138,8 @@ priv struct Near { flags: [u8; 9] }
 const WHOLE_RATE: [u32; 4] = [663, 919, 872, 919]
 const COLOUR_RATE: [u32; 4] = [302, 984, 439, 642]
 const SMALL_RATE: u32 = 211
+/// Effort 0 leaves luma that costs less than this whole, in 1/256 bits.
+const CHEAP: u64 = 24000
 
 @inline(always)
 @overflow(wrap)
@@ -537,7 +539,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
             }
             // Luma in small blocks.
             other.score = 0xffffffffffffffff
-            if !unseen && simple == 0 { try_small(src, sides, mut px, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, choice.score, mut other) }
+            if !unseen && simple == 0 && (t.refined || choice.score > t.worth.to_u64() * CHEAP) { try_small(src, sides, mut px, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, choice.score, mut other) }
             if other.score < choice.score {
                 for i in 0..256u64 { choice.levels[i] = other.levels[i] }
                 for i in 0..16u64 { choice.ends[i] = other.ends[i] }
