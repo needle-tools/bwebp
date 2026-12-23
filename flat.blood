@@ -1,0 +1,565 @@
+namespace bwebp
+
+// The part of effort 0 for pictures in which much repeats. `wide` tells how a picture is held: 1 as
+// a byte for every pixel, 4 as four.
+
+/// The colours of a picture in the order they come up, and which one every pixel is.
+priv struct Paints { colours: Vec<u32>, found: Vec<u8> }
+
+/// The colours of `n` pixels, or none if there are more than 256.
+@inline(never)
+@overflow(wrap)
+priv fn paints_of(rgba: [u8], n: u64, w: u64) -> Paints {
+    let colours = [0u32; 256]
+    let keys = [0u32; 1024]
+    // The place of the colour in each slot, plus one.
+    let places = [0u16; 1024]
+    let held: Vec<u8> = Vec.filled(n + PAD, 0u8)
+    let to = held.view_of_mut()
+    let count: u64 = 1
+    let before = pixel(rgba, 0)
+    colours[0] = before
+    keys[slot_of(before) & 1023] = before
+    places[slot_of(before) & 1023] = 1
+    let place = 0u8
+    let i: u64 = 1
+    while i < n {
+        if i + 8 <= n {
+            let v = std.simd.u32x8.load(rgba, i * 4)
+            if (v == std.simd.u32x8.load(rgba, i * 4 - 4)).bitmask() == 255 {
+                std.bytes.store_u64_le_slice(mut to, i, place.to_u64() * 0x0101010101010101)
+                i += 8
+                continue
+            }
+            if i >= w && (v == std.simd.u32x8.load(rgba, (i - w) * 4)).bitmask() == 255 {
+                std.bytes.store_u64_le_slice(mut to, i, std.bytes.load_u64_le(to, i - w))
+                i += 8
+                place = to[i - 1]
+                before = pixel(rgba, i - 1)
+                continue
+            }
+        }
+        let end = if i + 8 < n { i + 8 } else { n }
+        while i < end {
+            let p = pixel(rgba, i)
+            if p != before {
+                before = p
+                let slot = slot_of(p) & 1023
+                while places[slot] != 0 && keys[slot] != p { slot = (slot + 1) & 1023 }
+                if places[slot] == 0 {
+                    if count == 256 { return Paints { colours: [], found: [] } }
+                    colours[count & 255] = p
+                    count += 1
+                    keys[slot] = p
+                    places[slot] = count.to_u16()
+                }
+                place = (places[slot] - 1).to_u8()
+            }
+            to[i] = place
+            i += 1
+        }
+    }
+    Paints { colours: colours[0..count].to_vec(), found: move held }
+}
+
+/// Put `1 << pack` places next to each other into every byte. Returns how many bytes a row takes.
+@inline(never)
+@overflow(wrap)
+priv fn packed(found: [u8], w: u64, h: u64, pack: u64) -> Vec<u8> {
+    let across = (w + (1 << pack) - 1) >> pack
+    let out: Vec<u8> = Vec.filled(across * h + PAD, 0u8)
+    let to = out.view_of_mut()
+    let evens = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
+    let odds = std.simd.u8x16.from_array([1, 3, 5, 7, 9, 11, 13, 15, 128, 128, 128, 128, 128, 128, 128, 128])
+    let each: u64 = 8 >> pack
+    let tail = w & ((1 << pack) - 1)
+    let keep: u8 = if tail == 0 { 255u8 } else { ((1 << (tail * each)) - 1).to_u8() }
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let v = load(found, y * w + x)
+            let bits = each
+            for _ in 0..pack {
+                v = std.simd.u8x16.swizzle(v, evens) | (std.simd.u8x16.swizzle(v, odds) << splat(bits.to_u8()))
+                bits *= 2
+            }
+            std.bytes.store_u64_le_slice(mut to, y * across + (x >> pack), std.bytes.load_u64_le(std.simd.u8x16.to_array(v), 0))
+            x += 16
+        }
+        to[(y + 1) * across - 1] &= keep
+    }
+    // What was written past the end is no part of the picture.
+    out
+}
+
+@inline(always)
+priv fn item(px: [u8], i: u64, wide: u64) -> u32 { if wide == 1 { px[i].to_u32() } else { pixel(px, i) } }
+
+/// A bit for each pixel that is like the one `d` before it.
+@inline(never)
+@overflow(wrap)
+priv fn repeats_of(px: [u8], n: u64, d: u64, wide: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n / 64 + 3, 0u64)
+    let to = out.view_of_mut()
+    let i: u64 = 0
+    while i < n {
+        let bits: u64 = 0
+        if i >= d && i + 64 <= n {
+            if wide == 1 {
+                let a = (load32(px, i) == load32(px, i - d)).bitmask()
+                let b = (load32(px, i + 32) == load32(px, i + 32 - d)).bitmask()
+                bits = a.to_u64() | (b.to_u64() << 32)
+            } else {
+                for k in 0..8u64 {
+                    let at = i + k * 8
+                    bits |= (std.simd.u32x8.load(px, at * 4) == std.simd.u32x8.load(px, (at - d) * 4)).bitmask().to_u64() << (k * 8)
+                }
+            }
+        } else {
+            for k in 0..64u64 {
+                let at = i + k
+                if at >= d && at < n && item(px, at, wide) == item(px, at - d, wide) { bits |= 1 << k }
+            }
+        }
+        to[i >> 6] = bits
+        i += 64
+    }
+    out
+}
+
+/// The 64 bits from the one at `i` on.
+@inline(always)
+@overflow(wrap)
+priv fn bits_from(bits: [u64], i: u64) -> u64 {
+    let k = i >> 6
+    let s = i & 63
+    (bits[k] >> s) | ((bits[k + 1] << (63 - s)) << 1)
+}
+
+/// How many bits from the one at `i` on are set.
+@inline(always)
+@overflow(wrap)
+priv fn ones_from(bits: [u64], i: u64) -> u64 {
+    let s = i & 63
+    let k = i >> 6
+    let v = ~(bits[k] >> s)
+    let n = v.trailing_zeros()
+    if n < 64 - s { return n }
+    n = 64 - s
+    k += 1
+    while bits[k] == 0xffffffffffffffff { n += 64; k += 1 }
+    n + (~bits[k]).trailing_zeros()
+}
+
+/// A copy and the literals before it: how many of those there are from bit 34 on, the length from bit
+/// 21 on and the code for the distance.
+priv struct Cuts { list: Vec<u64>, count: [u32; 280], far: [u32; 40] }
+
+@inline(always)
+@overflow(wrap)
+priv fn cut(mut c: Cuts, before: u64, length: u64, code: u64) {
+    let left = length
+    let lead = before
+    while left > 0 {
+        // Lengths go up to 4096.
+        let l = if left > 4096 { 4096u64 } else { left }
+        c.list.push((lead << 34) | (l << 21) | code)
+        c.count[(256 + prefix(l).symbol) & 511] += 1
+        c.far[prefix(code).symbol] += 1
+        left -= l
+        lead = 0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn key_of(px: [u8], i: u64, wide: u64) -> u32 {
+    if wide == 1 { std.bytes.load_u32_le(px, i) * 0x9e3779b1 }
+    else { ((pair(px, i) * 0x9e37_79b1_85eb_ca87 + pair(px, i + 2) * 0xc2b2_ae3d_27d4_eb4f) >> 32).to_u32() * 0x9e3779b1 }
+}
+
+@inline(always)
+priv fn four_alike(px: [u8], a: u64, b: u64, wide: u64) -> bool {
+    if wide == 1 { std.bytes.load_u32_le(px, a) == std.bytes.load_u32_le(px, b) } else { (load(px, a * 4) == load(px, b * 4)).bitmask() == 0xffff }
+}
+
+/// How many pixels from `a` on are like those from `b` on, up to `most`.
+@inline(always)
+@overflow(wrap)
+priv fn alike_from(px: [u8], a: u64, b: u64, most: u64, wide: u64) -> u64 {
+    let n: u64 = 0
+    while n < most {
+        let m = ~(load(px, (a + n) * wide) == load(px, (b + n) * wide)).bitmask() & 0xffff
+        if m != 0 {
+            let k = n + m.trailing_zeros().to_u64() / wide
+            return if k < most { k } else { most }
+        }
+        n += 16 / wide
+    }
+    most
+}
+
+/// Where at least `few` bits in a row are set: 3, 4, 6 or 8.
+@inline(always)
+@overflow(wrap)
+priv fn run_starts(v: u64, few: u64) -> u64 {
+    let two = v & (v >> 1)
+    if few == 3 { return two & (v >> 2) }
+    let four = two & (two >> 2)
+    if few == 4 { four } else { four & (four >> (few - 4)) }
+}
+
+/// Split a picture of `n` pixels, with `PAD` bytes after them, into copies and what lies between.
+/// `each` is how many bits a literal takes on average.
+@overflow(wrap)
+@inline(always)
+priv fn cuts_of(px: [u8], n: u64, w: u64, wide: u64, each: u64, few: u64) -> Cuts {
+    // How long copies have to be to pay, by the bits of their distance.
+    let least = [4u64; 64]
+    for k in 0..32u64 { let l = (20 + k) / (each + 1) + 2; least[63 - k] = if l < 4 { 4 } else { l } }
+    let left_ = repeats_of(px, n, 1, wide)
+    let up_ = repeats_of(px, n, w, wide)
+    let left = left_.view_of()
+    let up = up_.view_of()
+    let made = Cuts { list: Vec.with_capacity(n / 16 + 16), count: [0; 280], far: [0; 40] }
+    let bits: u64 = 9
+    while bits < 14 && (4 << bits) < n { bits += 1 }
+    let shift = (32 - bits).to_u32()
+    let table: Vec<u32> = Vec.filled(1 << bits, 0u32)
+    let seen = table.view_of_mut()
+    let mask = seen.len() - 1
+    let start: u64 = 0
+    let i: u64 = 0
+    let misses: u64 = 0
+    while i < n {
+        let l = bits_from(left, i)
+        let u = bits_from(up, i)
+        let runs = run_starts(l, few) | run_starts(u, few)
+        let free = if runs == 0 { 56u64 } else { runs.trailing_zeros() }
+        if i + free > n { free = n - i }
+        // Before the next run, look for places seen before.
+        let end = i + free
+        let hit = false
+        let k = i
+        while k < end && k + 4 <= n {
+            let slot = (key_of(px, k, wide) >> shift).to_u64() & mask
+            let at = seen[slot].to_u64()
+            seen[slot] = (k + 1).to_u32()
+            if at > 0 && four_alike(px, at - 1, k, wide) {
+                let d = k + 1 - at
+                let m = alike_from(px, at - 1, k, n - k, wide)
+                if m >= least[d.leading_zeros() & 63] && d <= MAX_DISTANCE {
+                    // It may have begun earlier.
+                    let back: u64 = 0
+                    while k - back > start && at - 1 > back && item(px, k - back - 1, wide) == item(px, at - 2 - back, wide) { back += 1 }
+                    cut(mut made, k - back - start, m + back, distance_code(d, w))
+                    seen[(key_of(px, k + 1, wide) >> shift).to_u64() & mask] = (k + 2).to_u32()
+                    i = k + m
+                    start = i
+                    hit = true
+                    misses /= 2
+                    break
+                }
+            }
+            misses += 1
+            k += 1 + (misses >> 3)
+        }
+        if hit { continue }
+        i = end
+        if i >= n { break }
+        if runs == 0 { continue }
+        let a = ones_from(left, i)
+        let b = ones_from(up, i)
+        let long = if b >= a { b } else { a }
+        if i >= n { break }
+        cut(mut made, i - start, long, if b >= a { 1 } else { 2 })
+        i += long
+        start = i
+    }
+    made
+}
+
+/// Append a copy, as `cut` lists it, whose codes are `green` and `far`.
+@inline(always)
+@overflow(wrap)
+priv fn draw_copy(given: Pen, c: u64, green: view [u32; 280], far: view [u32; 40], mut out: [u8]) -> Pen {
+    let l = prefix((c >> 21) & 0x1fff)
+    let d = prefix(c & 0x1fffff)
+    let a = green[256 + l.symbol].to_u64()
+    let b = far[d.symbol].to_u64()
+    let pen = draw(given, (a >> 8) | (l.extra << (a & 63)), (a & 63) + l.bits, mut out)
+    draw(pen, (b >> 8) | (d.extra << (b & 63)), (b & 63) + d.bits, mut out)
+}
+
+/// Write a picture with one byte for every pixel, all of it with the same codes.
+@inline(never)
+@overflow(wrap)
+priv fn put_bytes(mut b: Bits, px: [u8], n: u64, c: Cuts) {
+    let counts = kit_new()
+    counts.green = c.count
+    counts.far = c.far
+    let i: u64 = 0
+    let half = [0u32; 256]
+    for v in c.list {
+        let end = i + (v >> 34)
+        count_bytes(px[i..end], mut counts.green, mut half)
+        i = end + ((v >> 21) & 0x1fff)
+    }
+    count_bytes(px[i..n], mut counts.green, mut half)
+    for k in 0..256u64 { counts.green[k] += half[k] }
+    counts.red[0] = 1
+    counts.blue[0] = 1
+    counts.alpha[0] = 1
+    let kit = kit_new()
+    put_kit(mut b, counts, mut kit)
+    let pen = begin_pen(mut b, counts, kit, c.list.len())
+    let out = b.out.view_of_mut()
+    i = 0
+    for v in c.list {
+        let end = i + (v >> 34)
+        pen = draw_bytes(pen, px[i..end], kit.green, mut out)
+        pen = draw_copy(pen, v, kit.green, kit.far, mut out)
+        i = end + ((v >> 21) & 0x1fff)
+    }
+    end_pen(mut b, draw_bytes(pen, px[i..n], kit.green, mut out))
+}
+
+/// Make room for all that `counts` describes.
+@overflow(wrap)
+priv fn begin_pen(mut b: Bits, counts: Kit, kit: Kit, copies: u64) -> Pen {
+    let size: u64 = 0
+    for k in 0..256u64 {
+        size += counts.green[k].to_u64() * (kit.green[k] & 255).to_u64() + counts.red[k].to_u64() * (kit.red[k] & 255).to_u64()
+        size += counts.blue[k].to_u64() * (kit.blue[k] & 255).to_u64() + counts.alpha[k].to_u64() * (kit.alpha[k] & 255).to_u64()
+    }
+    // A copy takes 58 bits at most.
+    bits_reserve(mut b, size / 8 + size / 32 + copies * 8 + 4096)
+    Pen { at: b.at, acc: b.acc, used: b.used }
+}
+
+priv fn end_pen(mut b: Bits, pen: Pen) {
+    b.at = pen.at
+    b.acc = pen.acc
+    b.used = pen.used
+}
+
+/// The same with four bytes for every pixel.
+@inline(never)
+@overflow(wrap)
+priv fn put_pixels4(mut b: Bits, px: [u8], n: u64, c: Cuts, opaque: bool, solid: u64) {
+    let counts = kit_new()
+    counts.far = c.far
+    let i: u64 = 0
+    let all = n
+    for v in c.list { all -= (v >> 21) & 0x1fff }
+    // Of many literals only some stretches are counted.
+    let skip: u64 = if all < 50000 { 0 } else if all < 150000 { 3 } else { 7 }
+    let half = kit_new()
+    for v in c.list {
+        let end = i + (v >> 34)
+        count4(px, i, end, skip, opaque, mut counts, mut half)
+        i = end + ((v >> 21) & 0x1fff)
+    }
+    count4(px, i, n, skip, opaque, mut counts, mut half)
+    let least: u32 = if skip > 0 { 1 } else { 0 }
+    let times = (skip + 1).to_u32()
+    for k in 0..256u64 {
+        counts.green[k] = (counts.green[k] + half.green[k]) * times + least
+        counts.red[k] = (counts.red[k] + half.red[k]) * times + least
+        counts.blue[k] = (counts.blue[k] + half.blue[k]) * times + least
+        if !opaque { counts.alpha[k] = (counts.alpha[k] + half.alpha[k]) * times + least }
+    }
+    if opaque { counts.alpha[solid] = 1 }
+    for k in 256..280u64 { counts.green[k] = c.count[k] }
+    let kit = kit_new()
+    put_kit(mut b, counts, mut kit)
+    let pen = begin_pen(mut b, counts, kit, c.list.len())
+    i = 0
+    for k in 0..c.list.len() + 1 {
+        let v = if k < c.list.len() { c.list[k] } else { (n - i) << 34 }
+        let end = i + (v >> 34)
+        while i < end {
+            let to = if end - i > 4096 { i + 4096 } else { end }
+            if b.out.len() < pen.at + (to - i) * 8 + 32 { end_pen(mut b, pen); bits_reserve(mut b, (to - i) * 8 + 64) }
+            pen = if opaque { draw_opaque(pen, px, i, to, kit, mut b.out.view_of_mut()) } else { draw_clear(pen, px, i, to, kit, mut b.out.view_of_mut()) }
+            i = to
+        }
+        if k == c.list.len() { break }
+        pen = draw_copy(pen, v, kit.green, kit.far, mut b.out.view_of_mut())
+        i = end + ((v >> 21) & 0x1fff)
+    }
+    end_pen(mut b, pen)
+}
+
+/// Count the literals `from..to`, or only those in every `skip + 1`th stretch of 1024 pixels.
+@inline(always)
+@overflow(wrap)
+priv fn count4(px: [u8], from: u64, to: u64, skip: u64, opaque: bool, mut a: Kit, mut b: Kit) {
+    let i = from
+    while i < to {
+        if ((i >> 10) & skip) != 0 { i = (((i >> 10) | skip) + 1) << 10; continue }
+        let end = if skip == 0 || (i | 1023) >= to { to } else { (i | 1023) + 1 }
+        while i + 2 <= end {
+            let two = pair(px, i)
+            count1((two & 0xffffffff).to_u32(), opaque, mut a)
+            count1((two >> 32).to_u32(), opaque, mut b)
+            i += 2
+        }
+        if i < end { count1(pixel(px, i), opaque, mut a); i += 1 }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn count1(p: u32, opaque: bool, mut k: Kit) {
+    k.green[((p >> 8) & 255).to_u64()] += 1
+    k.red[(p & 255).to_u64()] += 1
+    k.blue[((p >> 16) & 255).to_u64()] += 1
+    if !opaque { k.alpha[(p >> 24).to_u64()] += 1 }
+}
+
+/// A way to treat all pixels alike: with predictor `mode`, or none if that is 0, and whether green comes
+/// out of red and blue. `rare` tells that hardly anything repeats, `each` what a literal takes in bits.
+@derive(Copy)
+priv struct Means { mode: u32, green: bool, rare: bool, each: u64 }
+
+const WAYS: [u32; 8] = [0, 0, 11, 12, 7, 13, 1, 0]
+
+/// What a copy takes, in 1/256 bits.
+const COPIES: u64 = 2800
+
+/// Weigh some ways by a few rows.
+@inline(never)
+@overflow(wrap)
+priv fn means_of(rgba: [u8], w: u64, h: u64) -> Means {
+    let n = w * h
+    let rows = (if n > 64000 { 8000 } else { n / 8 + 64 }) / w + 1
+    let step = h / rows
+    if step == 0 { step = 1 }
+    let above: Vec<u8> = Vec.filled(w * 4 + PAD, 0u8)
+    let below: Vec<u8> = Vec.filled(w * 4 + PAD, 0u8)
+    let best = Means { mode: 0, green: false, rare: false, each: 0 }
+    let least: u64 = 1 << 62
+    for turn in 0..8u32 {
+        let way = Means { mode: WAYS[(turn & 7).to_u64()], green: turn > 0, rare: false, each: 0 }
+        // At last the best one without that.
+        if turn == 7 { way = best; if !way.green || way.mode == 0 { break }; way.green = false }
+        let t = tally_new()
+        let copies: u64 = 0
+        let alone: u64 = 0
+        let seen: u64 = 0
+        let y = step / 2 + 1
+        while y < h {
+            rest_row(way.mode, way.green, rgba, w, y - 1, mut above.view_of_mut())
+            rest_row(way.mode, way.green, rgba, w, y, mut below.view_of_mut())
+            let up = above.view_of()
+            let now = below.view_of()
+            let run = false
+            let last: u32 = 0
+            for x in 0..w {
+                let p = pixel(now, x)
+                if x > 0 && p == last || p == pixel(up, x) {
+                    if !run { copies += 1 }
+                    run = true
+                } else {
+                    run = false
+                    alone += 1
+                    t.red[(p & 255).to_u64()] += 1
+                    t.green[((p >> 8) & 255).to_u64()] += 1
+                    t.blue[((p >> 16) & 255).to_u64()] += 1
+                    t.alpha[(p >> 24).to_u64()] += 1
+                }
+                last = p
+            }
+            seen += w
+            y += step
+        }
+        let own = ideal(t.red) + ideal(t.green) + ideal(t.blue) + ideal(t.alpha)
+        let size = own + copies * COPIES
+        if size < least { least = size; best = way; best.rare = alone * 10 > seen * 9; best.each = own / (alone + 1) / 256 }
+    }
+    best
+}
+
+/// Encode a picture with many colours in which much repeats.
+@inline(never)
+@overflow(wrap)
+priv fn rapid_flat(rgba: [u8], w: u64, h: u64, opaque: bool, way: Means) -> Vec<u8> {
+    let n = w * h
+    let stride = w * 4
+    let held: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
+    let px = held.view_of_mut()
+    for y in 0..h { rest_row(way.mode, way.green, rgba, w, y, mut px[y * stride..(y + 1) * stride]) }
+    let b = begin_file(n / 2 + 8192, w, h, opaque)
+    put_guess(mut b, way.mode, way.green)
+    bits_put(mut b, 0, 3)
+    let c = cuts_of(held.view_of(), n, w, 4, way.each, 3)
+    put_pixels4(mut b, held.view_of(), n, c, opaque, if way.mode == 0 { 255 } else { 0 })
+    finish_file(move b)
+}
+@inline(always)
+@overflow(wrap)
+priv fn count_bytes(px: [u8], mut a: [u32; 280], mut b: [u32; 256]) {
+    let i: u64 = 0
+    while i + 2 <= px.len() {
+        a[px[i].to_u64()] += 1
+        b[px[i + 1].to_u64()] += 1
+        i += 2
+    }
+    if i < px.len() { a[px[i].to_u64()] += 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn draw_bytes(given: Pen, px: [u8], green: view [u32; 280], mut out: [u8]) -> Pen {
+    let pen = given
+    let i: u64 = 0
+    // Three codes always fit.
+    while i + 3 <= px.len() {
+        let a = green[px[i].to_u64()].to_u64()
+        let b = green[px[i + 1].to_u64()].to_u64()
+        let c = green[px[i + 2].to_u64()].to_u64()
+        let two = a + b
+        pen = draw(pen, (a >> 8) | ((b >> 8) << (a & 63)) | ((c >> 8) << (two & 63)), (two + c) & 63, mut out)
+        i += 3
+    }
+    while i < px.len() {
+        let a = green[px[i].to_u64()].to_u64()
+        pen = draw(pen, a >> 8, a & 63, mut out)
+        i += 1
+    }
+    pen
+}
+
+/// The start of a file, up to the transforms.
+@overflow(wrap)
+priv fn begin_file(capacity: u64, w: u64, h: u64, opaque: bool) -> Bits {
+    let b = bits_new(capacity)
+    b.at = FRONT
+    bits_put(mut b, 0x2f, 8)
+    bits_put(mut b, w - 1, 14)
+    bits_put(mut b, h - 1, 14)
+    bits_put(mut b, if opaque { 0 } else { 1 }, 4)
+    b
+}
+
+/// Encode a picture with few colours.
+@inline(never)
+@overflow(wrap)
+priv fn rapid_paints(p: Paints, w: u64, h: u64) -> Vec<u8> {
+    let opaque = true
+    let list: Vec<u32> = []
+    for c in p.colours { if c >> 24 != 255 { opaque = false }; list.push(minus(c & 0xff00ff00, 0) | ((c & 255) << 16) | ((c >> 16) & 255)) }
+    let b = begin_file(w * h / 4 + 8192, w, h, opaque)
+    write_palette(mut b, list.view_of())
+    let pack = packing(list.len())
+    let across = (w + (1 << pack) - 1) >> pack
+    bits_put(mut b, 0, 3)
+    let made: Vec<u8> = if pack > 0 { packed(p.found.view_of(), w, h, pack) } else { [] }
+    let px = if pack > 0 { made.view_of() } else { p.found.view_of() }
+    let n = across * h
+    // A single colour takes no bits as long as nothing else comes up.
+    let c = if list.len() == 1 { Cuts { list: [], count: [0; 280], far: [0; 40] } } else { cuts_of(px, n, across, 1, 5, 3) }
+    put_bytes(mut b, px, n, c)
+    finish_file(move b)
+}

@@ -84,6 +84,7 @@ pub fn largest(how: Options) -> u64 { if how.quality >= LOSSLESS { MAX_SIDE } el
 @overflow(wrap)
 pub fn still(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8>
     requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
+    if how.quality >= LOSSLESS && how.effort == 9 { return rapid(rgba, w, h) }
     file_of(picture(rgba, w, h, how).view_of(), w, h)
 }
 
@@ -279,4 +280,12 @@ pub fn animation(frames: [u8], w: u64, h: u64, loops: u32) -> Vec<u8> {
     out.push_u16_le((loops & 0xffff).to_u16())
     out.push_bytes(frames)
     riff(out.view_of())
+}
+
+priv fn rapid(rgba: [u8], w: u64, h: u64) -> Vec<u8> {
+    let p = paints_of(rgba, w * h, w)
+    if p.colours.len() > 0 { return rapid_paints(p, w, h) }
+    let opaque = !see_through(rgba)
+    let way = means_of(rgba, w, h)
+    if way.rare { rapid_photo(rgba, w, h, opaque) } else { rapid_flat(rgba, w, h, opaque, way) }
 }

@@ -138,11 +138,16 @@ priv fn write_code(mut b: Bits, counts: [u32], mut codes: [u32]) {
     let lengths: Vec<u8> = Vec.filled(n, 0u8)
     code_lengths(counts, MAX_BITS, mut lengths.view_of_mut())
     canonical(lengths.view_of(), mut codes)
+    put_lengths(mut b, lengths.view_of(), last)
+}
 
+/// Write the code lengths up to the `last` one that isn't 0. There are at least two of them.
+@overflow(wrap)
+priv fn put_lengths(mut b: Bits, lengths: [u8], last: u64) {
     // Run-length code the lengths: symbol | extra << 8.
     let runs: Vec<u32> = []
     let tally = [0u32; 19]
-    i = 0
+    let i: u64 = 0
     let prev: u8 = 8
     while i <= last {
         let v = lengths[i]
