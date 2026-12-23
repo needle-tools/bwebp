@@ -382,7 +382,9 @@ priv fn put_pixels4(mut b: Bits, px: [u8], n: u64, c: Cuts, opaque: bool, solid:
         let end = i + (v >> 34)
         while i < end {
             let to = if end - i > 4096 { i + 4096 } else { end }
-            if b.out.len() < pen.at + (to - i) * 8 + 32 { end_pen(mut b, pen); bits_reserve(mut b, (to - i) * 8 + 64) }
+            // The counts are a guess, so make sure that these and all the copies fit.
+            let most = (to - i + c.list.len() - k) * 8 + 64
+            if b.out.len() < pen.at + most { end_pen(mut b, pen); bits_reserve(mut b, most) }
             pen = if opaque { draw_opaque(pen, px, i, to, kit, mut b.out.view_of_mut()) } else { draw_clear(pen, px, i, to, kit, mut b.out.view_of_mut()) }
             i = to
         }
@@ -529,6 +531,18 @@ priv fn surface(rgba: [u8], w: u64, h: u64, way: Means, mut px: [u8]) -> Echoes 
             }
             continue
         }
+        if same_row && still_ {
+            // What is left of it is the same once more.
+            std.slice.copy_within(mut px, y * stride, (y - 1) * stride, stride)
+            let x: u64 = 0
+            while x < w {
+                let some = if w - x >= 64 { 0xffffffffffffffffu64 } else { (1 << (w - x)) - 1 }
+                put_bits(mut left, y * w + x, bits_from(left, (y - 1) * w + x) & some & (if x == 0 { 0xfffffffffffffffeu64 } else { some }))
+                put_bits(mut up, y * w + x, some)
+                x += 64
+            }
+            continue
+        }
         rest_row(way.mode, way.green, rgba, w, y, mut px[y * stride..(y + 1) * stride])
         still_ = same_row
         let any: u64 = 0
@@ -660,7 +674,7 @@ priv fn rest_places(mode: u32, px: [u8], w: u64, y: u64, mut to: [u8]) {
     while x < w { std.simd.u8x32.store(rest32(mode, now, up, x), mut to, x); x += 32 }
 }
 
-@inline(always)
+@inline(never)
 priv fn rest_places_as(mode: u32, px: [u8], w: u64, y: u64, mut to: [u8]) {
     match mode {
         0 => rest_places(0, px, w, y, mut to),
@@ -738,28 +752,24 @@ priv fn rapid_paints(mut p: Paints, w: u64, h: u64) -> Vec<u8> {
     let pack = packing(list.len())
     let across = (w + (1 << pack) - 1) >> pack
     let n = across * h
+    let way = Means { mode: 0, green: false, rare: false, each: 5 }
     if pack == 0 {
         let found = p.found.view_of_mut()
         sort_paints(mut list, mut found)
-        let way = means_of_places(p.found.view_of(), w, h)
-        if way.mode > 0 {
-            write_palette(mut b, list.view_of())
-            put_guess(mut b, way.mode, false)
-            bits_put(mut b, 0, 3)
-            let rest: Vec<u8> = Vec.filled(n + PAD, 0u8)
-            let to = rest.view_of_mut()
-            for y in 0..h { rest_places_as(way.mode, p.found.view_of(), w, y, mut to[y * w..n + PAD]) }
-            let px = rest.view_of()
-            let c = if way.rare { Cuts { list: [], count: [0; 280], far: [0; 40] } } else { cuts_of(px, Echoes { left: repeats_of(px, n, 1, 1), up: repeats_of(px, n, across, 1) }, n, across, 1, way.each, 3) }
-            put_bytes(mut b, px, n, c)
-            return finish_file(move b)
-        }
+        way = means_of_places(p.found.view_of(), w, h)
     }
     write_palette(mut b, list.view_of())
-    bits_put(mut b, 0, 3)
     let made: Vec<u8> = if pack > 0 { packed(p.found.view_of(), w, h, pack) } else { [] }
-    let px = if pack > 0 { made.view_of() } else { p.found.view_of() }
-    let c = if list.len() == 1 { Cuts { list: [], count: [0; 280], far: [0; 40] } } else { cuts_of(px, Echoes { left: repeats_of(px, n, 1, 1), up: repeats_of(px, n, across, 1) }, n, across, 1, 5, 3) }
+    if way.mode > 0 {
+        put_guess(mut b, way.mode, false)
+        made = Vec.filled(n + PAD, 0u8)
+        let to = made.view_of_mut()
+        for y in 0..h { rest_places_as(way.mode, p.found.view_of(), w, y, mut to[y * w..n + PAD]) }
+    }
+    bits_put(mut b, 0, 3)
+    let px = if made.len() > 0 { made.view_of() } else { p.found.view_of() }
+    let c = if list.len() == 1 || way.mode > 0 && way.rare { Cuts { list: [], count: [0; 280], far: [0; 40] } }
+        else { cuts_of(px, Echoes { left: repeats_of(px, n, 1, 1), up: repeats_of(px, n, across, 1) }, n, across, 1, if way.mode == 0 { 5 } else { way.each }, 3) }
     put_bytes(mut b, px, n, c)
     finish_file(move b)
 }
