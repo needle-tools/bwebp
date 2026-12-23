@@ -209,12 +209,10 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
     let part: Vec<u8> = Vec.with_capacity(fw * fh * 4)
     for y in top..bottom { part.push_bytes(now[(y * w + left) * 4..(y * w + right) * 4]) }
     let lossless = how.quality >= LOSSLESS
-    let whole: Vec<u8> = []
     if blend {
-        // Leaving pixels alone breaks up patterns, which can cost more than it saves. Effort 2 does both
-        // in full, effort 1 compares them on parts of the frame.
-        if lossless && how.effort > 1 { whole = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: how.effort, exact: true }) }
-        let complete = if lossless && how.effort == 1 { part.clone() } else { [] }
+        // Leaving pixels alone breaks up patterns, which can cost more than it saves. Parts of the frame
+        // tell which is better.
+        let complete = if lossless && how.effort > 0 { part.clone() } else { [] }
         // Lossy frames leave whole macroblocks alone, lossless ones single pixels.
         let size: u64 = if lossless { 1 } else { 16 }
         let across = (fw + size - 1) / size
@@ -235,12 +233,11 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
         }
         if lossless { kept = leave_out(before, now, w, left, top, fw, fh, mut part) }
         blend = kept
-        if lossless && how.effort == 1 && kept {
+        if lossless && how.effort > 0 && kept {
             if probe(complete.view_of(), fw, fh) <= probe(part.view_of(), fw, fh) { part = move complete; blend = false }
         }
     }
     let made = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: how.effort, exact: !blend && how.exact })
-    if whole.len() > 0 && whole.len() <= made.len() { made = move whole; blend = false }
     let data = std.bytes.Bytes.with_capacity(made.len() + 16)
     data.push_u24_le((left / 2).to_u32())
     data.push_u24_le((top / 2).to_u32())
