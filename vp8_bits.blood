@@ -66,23 +66,7 @@ priv fn lane_finish(move c: Lane) -> Vec<u8> {
     move out
 }
 
-/// Tokens that are coded one after the other: every `step`th row from `row` on.
-@derive(Copy)
-priv struct Course { row: u64, step: u64, at: u64, end: u64 }
-
-/// Move on to the next row that has tokens. Returns whether there is one.
-@overflow(wrap)
-priv fn course_next(mut c: Course, rows: [u64]) -> bool {
-    while c.at == c.end {
-        if c.row + 1 >= rows.len() { return false }
-        c.at = rows[c.row]
-        c.end = rows[c.row + 1]
-        c.row += c.step
-    }
-    true
-}
-
-/// Code the first `n` tokens of each: four rows and part of the first partition.
+/// Code the first `n` tokens of each: four partitions and the first one, which has the predictors.
 @inline(never)
 @overflow(wrap)
 priv fn code_five(mut a: Lane, mut b: Lane, mut c: Lane, mut d: Lane, mut e: Lane, ta: [u8], tb: [u8], tc: [u8], td: [u8], te: [u8], n: u64, probs: [u8; 4096]) {
@@ -258,60 +242,69 @@ priv fn code_one(mut a: Lane, ta: [u8], n: u64, probs: [u8; 4096]) {
     a.stand = sa
 }
 
-/// Code the tokens of a picture in `parts` partitions, 1 or 4, and those of `head`, which has a coder
-/// that has started already. `rows` says where each row's tokens start. A coder spends its time
-/// waiting for its own last step, so five of them side by side take little longer than one.
+/// Code every `n`th partition from `i` on. The first also codes the head and returns it last.
 @overflow(wrap)
-priv fn code_all(tokens: [u8], rows: [u64], parts: u64, mut head: Lane, first: [u8], probs: [u8; 4096]) -> Vec<Vec<u8>> {
-    let room = tokens.len() / 32 / parts + 64
-    let more = if parts > 1 { room } else { 1 }
-    let a = lane_new(room)
-    let b = lane_new(more)
-    let c = lane_new(more)
-    let d = lane_new(more)
-    let ways = [Course { row: rows.len(), step: parts, at: 0, end: 0 }; 4]
-    for k in 0..parts { ways[k].row = k }
-    let at: u64 = 0
-    let size = first.len() / 2
-    while parts > 1 && course_next(mut ways[0], rows) && course_next(mut ways[1], rows) && course_next(mut ways[2], rows) && course_next(mut ways[3], rows) {
-        let n = ways[0].end - ways[0].at
-        for k in 1..4u64 { if ways[k].end - ways[k].at < n { n = ways[k].end - ways[k].at } }
-        if at < size && size - at < n { n = size - at }
-        let ta = tokens[ways[0].at * 2..(ways[0].at + n) * 2]
-        let tb = tokens[ways[1].at * 2..(ways[1].at + n) * 2]
-        let tc = tokens[ways[2].at * 2..(ways[2].at + n) * 2]
-        let td = tokens[ways[3].at * 2..(ways[3].at + n) * 2]
-        if at < size {
-            code_five(mut a, mut b, mut c, mut d, mut head, ta, tb, tc, td, first[at * 2..(at + n) * 2], n, probs)
-            at += n
-        } else { code_four(mut a, mut b, mut c, mut d, ta, tb, tc, td, n, probs) }
-        for k in 0..4u64 { ways[k].at += n }
-    }
-    // What is left of each, together with the head if that has more to come.
-    code_rest(mut a, mut ways[0], tokens, rows, mut head, first, mut at, probs)
-    code_rest(mut b, mut ways[1], tokens, rows, mut head, first, mut at, probs)
-    code_rest(mut c, mut ways[2], tokens, rows, mut head, first, mut at, probs)
-    code_rest(mut d, mut ways[3], tokens, rows, mut head, first, mut at, probs)
-    if at < size { code_one(mut head, first[at * 2..size * 2], size - at, probs) }
+priv fn code_share(p: Coded, i: u64, n: u64) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
-    out.push(lane_finish(move a))
-    if parts > 1 { out.push(lane_finish(move b)); out.push(lane_finish(move c)); out.push(lane_finish(move d)) }
+    let head = Lane { stand: p.head.stand, words: if i == 0 { p.head.words.view_of().to_vec() } else { [] } }
+    let first = p.names.view_of()
+    let at: u64 = 0
+    let k = i
+    while k < p.lists.len() {
+        let list = p.lists[k].view_of()
+        let c = lane_new(list.len() / 64 + 64)
+        if k == 0 { code_rest(mut c, list, mut head, first, mut at, p.table) } else { code_one(mut c, list, list.len() / 2, p.table) }
+        out.push(lane_finish(move c))
+        k += n
+    }
+    if i == 0 {
+        code_one(mut head, first[at * 2..first.len()], first.len() / 2 - at, p.table)
+        out.push(lane_finish(move head))
+    }
     move out
 }
 
+/// Code a picture's tokens in 1 or 4 partitions, and after them the first partition of the file. A
+/// coder spends its time waiting for its own last step, so five of them side by side take little
+/// longer than one.
 @overflow(wrap)
-priv fn code_rest(mut c: Lane, mut way: Course, tokens: [u8], rows: [u64], mut head: Lane, first: [u8], mut at: u64, probs: [u8; 4096]) {
+priv fn code_all(p: Coded) -> Vec<Vec<u8>> {
+    if p.lists.len() == 1 { return code_share(p, 0, 1) }
+    let ta = p.lists[0].view_of()
+    let tb = p.lists[1].view_of()
+    let tc = p.lists[2].view_of()
+    let td = p.lists[3].view_of()
+    let first = p.names.view_of()
+    let head = Lane { stand: p.head.stand, words: p.head.words.view_of().to_vec() }
+    let a = lane_new(ta.len() / 64 + 64)
+    let b = lane_new(tb.len() / 64 + 64)
+    let c = lane_new(tc.len() / 64 + 64)
+    let d = lane_new(td.len() / 64 + 64)
+    let n = ta.len()
+    for k in 1..4u64 { if p.lists[k].len() < n { n = p.lists[k].len() } }
+    n = n / 2
     let size = first.len() / 2
-    while course_next(mut way, rows) {
-        let n = way.end - way.at
-        if at < size && size - at < n { n = size - at }
-        let ta = tokens[way.at * 2..(way.at + n) * 2]
-        if at < size {
-            code_two(mut c, mut head, ta, first[at * 2..(at + n) * 2], n, probs)
-            at += n
-        } else { code_one(mut c, ta, n, probs) }
-        way.at += n
-    }
+    let at = if n < size { n } else { size }
+    code_five(mut a, mut b, mut c, mut d, mut head, ta, tb, tc, td, first, at, p.table)
+    code_four(mut a, mut b, mut c, mut d, ta[at * 2..n * 2], tb[at * 2..n * 2], tc[at * 2..n * 2], td[at * 2..n * 2], n - at, p.table)
+    // What is left of each, together with the head if that has more to come.
+    code_rest(mut a, ta[n * 2..ta.len()], mut head, first, mut at, p.table)
+    code_rest(mut b, tb[n * 2..tb.len()], mut head, first, mut at, p.table)
+    code_rest(mut c, tc[n * 2..tc.len()], mut head, first, mut at, p.table)
+    code_rest(mut d, td[n * 2..td.len()], mut head, first, mut at, p.table)
+    code_one(mut head, first[at * 2..size * 2], size - at, p.table)
+    [lane_finish(move a), lane_finish(move b), lane_finish(move c), lane_finish(move d), lane_finish(move head)]
+}
+
+/// Code all of `tokens`, together with as many of the head's from `at` on.
+@overflow(wrap)
+priv fn code_rest(mut c: Lane, tokens: [u8], mut head: Lane, first: [u8], mut at: u64, probs: [u8; 4096]) {
+    let size = first.len() / 2
+    let all = tokens.len() / 2
+    let n = if at < size { if size - at < all { size - at } else { all } } else { 0u64 }
+    code_two(mut c, mut head, tokens, first[at * 2..(at + n) * 2], n, probs)
+    at += n
+    code_one(mut c, tokens[n * 2..all * 2], all - n, probs)
 }
 
 /// `count` bits of `value`, highest first, each as likely as not.

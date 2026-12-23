@@ -467,8 +467,8 @@ priv fn put_large(mut list: [u8], from: u64, mut u: Uses, p: u64, go: bool, v: u
 
 /// Add up how often each probability was used, like `seen` does.
 @overflow(wrap)
-priv fn uses_seen(t: Uses) -> [u64; 1056] {
-    let out = t.seen
+priv fn uses_add(t: Uses, mut out: [u64]) {
+    for i in 0..PROBS { out[i] += t.seen[i] }
     let one: u64 = 1 << 32
     for c in 0..96u64 {
         let p = c * 11
@@ -491,7 +491,6 @@ priv fn uses_seen(t: Uses) -> [u64; 1056] {
         out[p + 6] += high * one
         out[p + 7] += high * one
     }
-    out
 }
 /// Move `probs` to what the tokens so far suggest, where that pays for sending the change.
 /// `changed` receives which ones moved from the defaults.
