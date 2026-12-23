@@ -738,6 +738,9 @@ priv fn write_pixels(mut b: Bits, px: [u8], n: u64, w: u64) {
     put_tokens(mut b, codes, tokens[0..made])
 }
 
+/// How many tokens to leave out for each one that counts when tiles are compared, by their size.
+const SPARE: [u64; 10] = [0, 0, 0, 0, 1, 3, 7, 15, 15, 15]
+
 /// Decide which tiles share Huffman codes.
 @overflow(wrap)
 priv fn plan_groups(logs: [u32], tokens: [u64], w: u64, h: u64, effort: Effort) -> Plan {
@@ -757,7 +760,7 @@ priv fn plan_groups(logs: [u32], tokens: [u64], w: u64, h: u64, effort: Effort) 
     let plain = ALPHA
     for i in ALPHA..DIST { if whole[i] > whole[plain] { plain = i } }
     let parts: Vec<u64> = Vec.with_capacity(tiles + h * tw + 1)
-    let used = tile_kinds(tokens, w, shift, tw, tiles, kinds, if shift > 3 && tokens.len() * 2 > w * h && tokens.len() > 65536 { 1 } else { 0 }, mut parts)
+    let used = tile_kinds(tokens, w, shift, tw, tiles, kinds, if tokens.len() * 2 > w * h && tokens.len() > 65536 { SPARE[shift] } else { 0 }, mut parts)
     let groups = cluster(logs, used.view_of(), tiles, effort.groups, effort.rounds, kinds[plain].to_u64(), mut group.view_of_mut())
     let sums = group_sums(tokens, parts.view_of(), group.view_of(), groups)
     let left = if groups > 1 { settle(logs, groups, kinds, mut sums.view_of_mut(), mut group.view_of_mut()) } else { 1u64 }
