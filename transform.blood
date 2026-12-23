@@ -1,7 +1,5 @@
 namespace bwebp
 
-/// Prediction tiles are 32 pixels wide and high.
-const TILE_BITS: u64 = 5
 /// Spare bytes after a picture, so whole vectors can run past the last pixel.
 const PAD: u64 = 64
 
@@ -215,11 +213,11 @@ priv fn tile_cost(mode: u32, late: bool, px: [u8], stride: u64, from: u64, to: u
 /// Mark the tiles where hardly any pixel equals the one to its left or above: photos, where
 /// looking for copies is wasted. They get 1 in `busy`.
 @overflow(wrap)
-priv fn find_busy(px: [u8], w: u64, h: u64, calm: u32, mut busy: [u8]) {
+priv fn find_busy(tb: u64, px: [u8], w: u64, h: u64, calm: u32, mut busy: [u8]) {
     let stride = w * 4
-    let side: u64 = 1 << TILE_BITS
-    let tw = (w + side - 1) >> TILE_BITS
-    let th = (h + side - 1) >> TILE_BITS
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
+    let th = (h + side - 1) >> tb
     for ty in 0..th {
         let y0 = if ty == 0 { 1u64 } else { ty * side }
         let y1 = if (ty + 1) * side < h { (ty + 1) * side } else { h }
@@ -250,9 +248,9 @@ priv fn find_busy(px: [u8], w: u64, h: u64, calm: u32, mut busy: [u8]) {
 /// Whether photos get smaller when green is taken out after predicting instead of before. Tries both
 /// on some of the busy tiles.
 @overflow(wrap)
-priv fn green_later(px: [u8], w: u64, h: u64, busy: [u8]) -> bool {
-    let side: u64 = 1 << TILE_BITS
-    let tw = (w + side - 1) >> TILE_BITS
+priv fn green_later(tb: u64, px: [u8], w: u64, h: u64, busy: [u8]) -> bool {
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
     // One tile with the pixels around it, 40 pixels to a row.
     let across: u64 = 40
     let plain: Vec<u8> = Vec.filled(across * (side + 1) * 4 + PAD, 0u8)
@@ -265,8 +263,8 @@ priv fn green_later(px: [u8], w: u64, h: u64, busy: [u8]) -> bool {
     for t in 0..busy.len() {
         if busy[t] == 0u8 { continue }
         seen += 1
-        let y0 = (t / tw) << TILE_BITS
-        let x0 = (t % tw) << TILE_BITS
+        let y0 = (t / tw) << tb
+        let x0 = (t % tw) << tb
         if seen % 7 != 1 || y0 == 0 || x0 == 0 || y0 + side > h || x0 + side + 4 > w { continue }
         for r in 0..side + 1 {
             let from = ((y0 + r - 1) * w + x0 - 1) * 4
@@ -359,10 +357,10 @@ const MIX_GAIN: u32 = 6
 /// from a least-squares fit and are kept only where they save bits. `mixes` receives the
 /// transform's own picture. Returns how many tiles use it.
 @overflow(wrap)
-priv fn mix_colours(mut px: [u8], w: u64, h: u64, modes: [u8], mut mixes: [u8]) -> u64 {
-    let side: u64 = 1 << TILE_BITS
-    let tw = (w + side - 1) >> TILE_BITS
-    let th = (h + side - 1) >> TILE_BITS
+priv fn mix_colours(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], mut mixes: [u8]) -> u64 {
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
+    let th = (h + side - 1) >> tb
     let used: u64 = 0
     for t in 0..tw * th { mixes[t * 4 + 3] = 255u8 }
     for ty in 0..th {
@@ -432,11 +430,11 @@ priv fn mix_colours(mut px: [u8], w: u64, h: u64, modes: [u8], mut mixes: [u8]) 
 /// that already compresses well keeps mode 0, which leaves its pixels matchable.
 /// Returns how many tiles are predicted.
 @overflow(wrap)
-priv fn choose_modes(px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool, mut modes: [u8]) -> u64 {
+priv fn choose_modes(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool, mut modes: [u8]) -> u64 {
     let stride = w * 4
-    let side: u64 = 1 << TILE_BITS
-    let tw = (w + side - 1) >> TILE_BITS
-    let th = (h + side - 1) >> TILE_BITS
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
+    let th = (h + side - 1) >> tb
     let picked: u64 = 0
     let last: u32 = 12
     for ty in 0..th {
@@ -476,10 +474,10 @@ priv fn choose_modes(px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool
 /// Replace the picture by what its predictors get wrong. That goes from the last row up, because
 /// predicting a row takes the original one above it.
 @overflow(wrap)
-priv fn residuals(mut px: [u8], w: u64, h: u64, modes: [u8], late: bool) {
+priv fn residuals(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], late: bool) {
     let stride = w * 4
-    let side: u64 = 1 << TILE_BITS
-    let tw = (w + side - 1) >> TILE_BITS
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
     let room: Vec<u8> = Vec.filled(stride + PAD, 0u8)
     let line = room.view_of_mut()
     let y = h
@@ -495,10 +493,10 @@ priv fn residuals(mut px: [u8], w: u64, h: u64, modes: [u8], late: bool) {
             residual_span(1, late, from, stride, at, 4, stride, mut line)
         } else {
             residual_span(2, late, from, stride, at, 0, 4, mut line)
-            let tiles = (y >> TILE_BITS) * tw
+            let tiles = (y >> tb) * tw
             let x: u64 = 1
             while x < w {
-                let tx = x >> TILE_BITS
+                let tx = x >> tb
                 let mode = modes[tiles + tx]
                 let end = tx + 1
                 while end < tw && modes[tiles + end] == mode { end += 1 }

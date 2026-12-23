@@ -75,7 +75,7 @@ priv fn chain_add(px: [u8], i: u64, mut heads: [u32], mut links: [u32]) {
     let a = pair(px, i)
     // Flat stretches are found from the pixel to the left or above.
     if a == pair(px, i + 1) && a == pair(px, i + 2) { return }
-    let slot = hash4(px, i)
+    let slot = hash4(px, i) & (heads.len() - 1)
     links[i & WINDOW] = heads[slot]
     heads[slot] = (i + 1).to_u32()
 }
@@ -194,7 +194,7 @@ priv fn find(px: [u8], n: u64, w: u64, i: u64, depth: u64, price: [u32], cache: 
     }
     if best.length >= 64 || most < 4 || depth == 0 { return best }
     let first = pair(px, i)
-    let at = heads[hash4(px, i)].to_u64()
+    let at = heads[hash4(px, i) & (heads.len() - 1)].to_u64()
     let left = depth
     while left > 0 && at > 0 {
         left -= 1
@@ -217,12 +217,15 @@ priv fn find(px: [u8], n: u64, w: u64, i: u64, depth: u64, price: [u32], cache: 
     best
 }
 
+/// Small pictures get by with a small table, which is quicker to clear.
+priv fn slots_for(n: u64) -> u64 { if n <= 8192 { 1 << 12 } else { 1 << HASH_BITS } }
+
 /// Split the picture into literals, cached literals and copies. `price` is what every symbol costs
 /// in 1/256 bits, laid out like a histogram. Without a cache, pass an empty `cache`. `photo` may
 /// mark prediction tiles that aren't worth searching; with `jump` they are left out altogether.
 @overflow(wrap)
-priv fn matches(px: [u8], n: u64, w: u64, price: [u32], deepest: u64, eager: u64, photo: [u8], jump: bool, hard: bool, mut cache: [u32], mut tokens: Vec<u64>) {
-    let held = Chains { heads: Vec.filled(1u64 << HASH_BITS, 0u32), links: Vec.filled(if n <= WINDOW { n } else { WINDOW + 1 }, 0u32) }
+priv fn matches(tb: u64, px: [u8], n: u64, w: u64, price: [u32], deepest: u64, eager: u64, photo: [u8], jump: bool, hard: bool, mut cache: [u32], mut tokens: Vec<u64>) {
+    let held = Chains { heads: Vec.filled(slots_for(n), 0u32), links: Vec.filled(if n <= WINDOW { n } else { WINDOW + 1 }, 0u32) }
     let heads = held.heads.view_of_mut()
     let links = held.links.view_of_mut()
     for k in 0..cache.len() { cache[k] = 0 }
@@ -234,11 +237,11 @@ priv fn matches(px: [u8], n: u64, w: u64, price: [u32], deepest: u64, eager: u64
     let m = Match { length: 0, code: 0, score: 0 }
     let x: u64 = 0
     let y: u64 = 0
-    let side: u64 = 1 << TILE_BITS
-    let tw = (w + side - 1) >> TILE_BITS
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
     while i < n {
         while x >= w { x -= w; y += 1 }
-        if !hard && photo.len() > 0 && !have && photo[(y >> TILE_BITS) * tw + (x >> TILE_BITS)] != 0u8 {
+        if !hard && photo.len() > 0 && !have && photo[(y >> tb) * tw + (x >> tb)] != 0u8 {
             if jump {
                 let end = (x | (side - 1)) + 1
                 let l = (if end < w { end } else { w }) - x
@@ -312,7 +315,7 @@ const BUDGET: u64 = 3000000
 /// so this is meant for pictures that are mostly copies. Returns whether the search budget sufficed.
 @overflow(wrap)
 priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool, mut cache: [u32], mut out: Vec<u64>) -> bool {
-    let held = Chains { heads: Vec.filled(1u64 << HASH_BITS, 0u32), links: Vec.filled(if n <= WINDOW { n } else { WINDOW + 1 }, 0u32) }
+    let held = Chains { heads: Vec.filled(slots_for(n), 0u32), links: Vec.filled(if n <= WINDOW { n } else { WINDOW + 1 }, 0u32) }
     let heads = held.heads.view_of_mut()
     let links = held.links.view_of_mut()
     for k in 0..cache.len() { cache[k] = 0 }
@@ -355,7 +358,7 @@ priv fn choices(px: [u8], n: u64, w: u64, deepest: u64, long: u64, patient: bool
         }
         if jump == 0 && most >= 4 && i >= quiet {
             let first = pair(px, i)
-            let at = heads[hash4(px, i)].to_u64()
+            let at = heads[hash4(px, i) & (heads.len() - 1)].to_u64()
             // Dense pages could take very long, and gain little from looking everywhere.
             let left = if probes < BUDGET { deepest } else if deepest < 8 { deepest } else { 8u64 }
             probes += left
@@ -434,8 +437,10 @@ priv fn cheapest(options: [u64], w: u64, prices: [u32], plan: Plan, mut tokens: 
     let tiled = plan.group.len() > 0
     // cost[j] is the cheapest way to reach pixel j of the span, and step[j] the token that gets there.
     let never: u64 = 0xffffffffffff
-    let costs: Vec<u64> = Vec.filled(SPAN + LONG + 1, never)
-    let steps: Vec<u64> = Vec.filled(SPAN + LONG + 1, 0u64)
+    // A span has no more pixels than there are options.
+    let room = (if options.len() < SPAN { options.len() } else { SPAN }) + LONG + 1
+    let costs: Vec<u64> = Vec.filled(room, never)
+    let steps: Vec<u64> = Vec.filled(room, 0u64)
     let cost = costs.view_of_mut()
     let step = steps.view_of_mut()
     let path: Vec<u64> = []

@@ -82,6 +82,22 @@ pub fn still(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8>
     riff(out.view_of())
 }
 
+/// How large the middle of each third of a picture gets.
+@overflow(wrap)
+priv fn probe(rgba: [u8], w: u64, h: u64) -> u64 {
+    let rows = PROBE / 3 / w + 8
+    if rows * 4 > h { return encode(rgba, w, h, false, 0).len() }
+    let some: Vec<u8> = Vec.with_capacity(rows * 3 * w * 4)
+    for k in 0..3u64 {
+        let top = (h - rows) * (k * 2 + 1) / 6
+        some.push_bytes(rgba[top * w * 4..(top + rows) * w * 4])
+    }
+    encode(some.view_of(), w, rows * 3, false, 0).len()
+}
+
+/// Pixels to compare two versions of a frame by.
+const PROBE: u64 = 24000
+
 /// An `ANMF` chunk that turns the picture `before` into `now` and shows it for `ms` milliseconds.
 /// Without `before` it holds the whole picture. Empty if both are the same.
 @overflow(wrap)
@@ -125,8 +141,8 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
     let whole: Vec<u8> = []
     if blend {
         // Leaving pixels alone breaks up patterns, which can cost more than it saves. Effort 2 does both
-        // in full, effort 1 compares them quickly.
-        if lossless && how.effort > 0 { whole = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: if how.effort > 1 { how.effort } else { 0 }, exact: true }) }
+        // in full, effort 1 compares them on parts of the frame.
+        if lossless && how.effort > 1 { whole = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: how.effort, exact: true }) }
         let complete = if lossless && how.effort == 1 { part.clone() } else { [] }
         // Lossy frames leave whole macroblocks alone, lossless ones single pixels.
         let size: u64 = if lossless { 1 } else { 16 }
@@ -148,10 +164,8 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
         }
         blend = kept
         if lossless && how.effort == 1 && kept {
-            let quick = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: 0, exact: false })
-            if whole.len() <= quick.len() { part = move complete; blend = false }
+            if probe(complete.view_of(), fw, fh) <= probe(part.view_of(), fw, fh) { part = move complete; blend = false }
         }
-        if how.effort == 1 { whole = [] }
     }
     let made = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: how.effort, exact: !blend && how.exact })
     if whole.len() > 0 && whole.len() <= made.len() { made = move whole; blend = false }
