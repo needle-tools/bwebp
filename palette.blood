@@ -1,8 +1,8 @@
 namespace bwebp
 
-/// The colours of a picture with at most 256 of them, sorted, and a table to look them up:
-/// a slot holds a colour's place in the list plus one, or 0.
-priv struct Palette { colours: Vec<u32>, slots: Vec<u32> }
+/// The colours of a picture with at most 256 of them, sorted, the place in the order they were found
+/// in for every pixel, and where each of those is in the sorted list.
+priv struct Palette { colours: Vec<u32>, found: Vec<u8>, sorted: [u8; 256] }
 
 const SLOTS: u64 = 1024
 
@@ -23,38 +23,49 @@ priv fn seek(p: u32, colours: [u32], slots: [u32]) -> u64 {
 @overflow(wrap)
 priv fn palette_of(px: [u8], n: u64) -> Palette {
     let colours: Vec<u32> = []
-    let slots: Vec<u32> = Vec.filled(SLOTS, 0u32)
+    // A slot holds a colour's place in the list plus one, or 0.
+    let slots = [0u32; 1024]
+    let sorted = [0u8; 256]
+    let found: Vec<u8> = Vec.filled(n, 0u8)
+    let to = found.view_of_mut()
     let before = pixel(px, 0)
     colours.push(before)
     slots[slot_of(before)] = 1
+    let place = 0u8
     let i: u64 = 1
     while i < n {
         // Runs are common.
-        if i + 4 <= n && (load(px, i * 4) == load(px, i * 4 - 4)).bitmask() == 0xffff { i += 4; continue }
+        if i + 4 <= n && (load(px, i * 4) == load(px, i * 4 - 4)).bitmask() == 0xffff {
+            for k in i..i + 4 { to[k] = place }
+            i += 4
+            continue
+        }
         let p = pixel(px, i)
         i += 1
-        if p == before { continue }
+        if p == before { to[i - 1] = place; continue }
         before = p
-        let at = seek(p, colours.view_of(), slots.view_of())
-        if slots[at] != 0 { continue }
-        if colours.len() == 256 { return Palette { colours: [], slots: [] } }
-        colours.push(p)
-        slots[at] = colours.len().to_u32()
+        let at = seek(p, colours.view_of(), slots)
+        if slots[at] == 0 {
+            if colours.len() == 256 { return Palette { colours: [], found: [], sorted } }
+            colours.push(p)
+            slots[at] = colours.len().to_u32()
+        }
+        place = (slots[at] - 1).to_u8()
+        to[i - 1] = place
     }
     // Sorted colours have small differences, and neighbours in the list look alike.
+    let order: Vec<u8> = []
+    for i in 0..colours.len() { order.push(i.to_u8()) }
     for i in 1..colours.len() {
         let p = colours[i]
+        let o = order[i]
         let k = i
-        while k > 0 && colours[k - 1] > p { colours[k] = colours[k - 1]; k -= 1 }
+        while k > 0 && colours[k - 1] > p { colours[k] = colours[k - 1]; order[k] = order[k - 1]; k -= 1 }
         colours[k] = p
+        order[k] = o
     }
-    for i in 0..SLOTS { slots[i] = 0 }
-    for i in 0..colours.len() {
-        let at = slot_of(colours[i])
-        while slots[at] != 0 { at = (at + 1) & (SLOTS - 1) }
-        slots[at] = (i + 1).to_u32()
-    }
-    Palette { colours: move colours, slots: move slots }
+    for i in 0..colours.len() { sorted[order[i].to_u64()] = i.to_u8() }
+    Palette { colours: move colours, found: move found, sorted }
 }
 
 /// How many pixels share one, as a power of two.
@@ -64,44 +75,23 @@ priv fn packing(colours: u64) -> u64 {
 
 /// The picture as places in the palette, in green, with small ones packed together.
 @overflow(wrap)
-priv fn indexed(px: [u8], w: u64, h: u64, colours: [u32], slots: [u32]) -> Vec<u8> {
-    let pack = packing(colours.len())
+priv fn indexed(found: [u8], sorted: [u8; 256], w: u64, h: u64, colours: u64) -> Vec<u8> {
+    let pack = packing(colours)
     let across = (w + (1 << pack) - 1) >> pack
     let each: u64 = 8 >> pack
     let out: Vec<u8> = Vec.filled(across * h * 4 + PAD, 0u8)
     let to = out.view_of_mut()
-    let before = pixel(px, 0)
-    let place = (slots[seek(before, colours, slots)] - 1).to_u64()
     if pack == 0 {
-        let n = w * h
-        let i: u64 = 0
-        let filled = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
-        let second = std.simd.u8x16.from_array([0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0])
-        let v = filled | splat(place.to_u8()) * second
-        while i < n {
-            if i > 0 && i + 4 <= n && (load(px, i * 4) == load(px, i * 4 - 4)).bitmask() == 0xffff {
-                std.simd.u8x16.store(v, mut to, i * 4)
-                i += 4
-                continue
-            }
-            let p = pixel(px, i)
-            if p != before {
-                before = p
-                place = (slots[seek(p, colours, slots)] - 1).to_u64()
-                v = filled | splat(place.to_u8()) * second
-            }
-            to[i * 4 + 1] = place.to_u8()
+        for i in 0..w * h {
+            to[i * 4 + 1] = sorted[found[i].to_u64()]
             to[i * 4 + 3] = 255u8
-            i += 1
         }
         return out
     }
     for y in 0..h {
         for x in 0..w {
-            let p = pixel(px, y * w + x)
-            if p != before { before = p; place = (slots[seek(p, colours, slots)] - 1).to_u64() }
             let at = (y * across + (x >> pack)) * 4
-            let bits = place << ((x & ((1 << pack) - 1)) * each)
+            let bits = sorted[found[y * w + x].to_u64()].to_u64() << ((x & ((1 << pack) - 1)) * each)
             to[at + 1] = (to[at + 1].to_u64() | bits).to_u8()
             to[at + 3] = 255u8
         }

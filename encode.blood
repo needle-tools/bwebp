@@ -1071,7 +1071,7 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
     let none: Vec<u32> = []
     let pack = packing(colours.len())
     let across = (w + (1 << pack) - 1) >> pack
-    let places: Vec<u8> = if colours.len() > 0 { indexed(held, w, h, colours, palette.slots.view_of()) } else { [] }
+    let places: Vec<u8> = if colours.len() > 0 { indexed(palette.found.view_of(), palette.sorted, w, h, colours.len()) } else { [] }
     // With so few colours only unusual pictures do better without the palette. Those are
     // textures, large enough for trying to be quick.
     if colours.len() > 0 && (!small || level == 0 || level == 1 && (n <= 65536 || flat(held, w, h))) {
