@@ -229,11 +229,12 @@ priv struct Near { flags: [u8; 9] }
 const WHOLE_RATE: [u32; 4] = [663, 919, 872, 919]
 const COLOUR_RATE: [u32; 4] = [302, 984, 439, 642]
 const SMALL_RATE: u32 = 211
-/// Effort 0 leaves luma that costs less than this whole, in 1/256 bits, and only tries small blocks
-/// where the best whole predictor is rougher than this many steps.
+/// Efforts 0 and 1 leave luma that costs less than this whole, in 1/256 bits, and don't try it whole
+/// where the best predictor is rougher than this many steps.
 const CHEAP: u64 = 24000
 const CHEAP_REFINED: u64 = 18000
 const ROUGH: u32 = 64
+const ROUGH_REFINED: u32 = 110
 /// Effort 2 tries every whole predictor that is rougher than the best by up to this shift of it.
 const CLOSE: u32 = 3
 
@@ -507,8 +508,8 @@ priv fn try_small(own: Own, over: [u8; 24], t: Tuning, r: Rates, above: Near, be
     let l = beside
     let worth = t.worth.to_u64()
     let total = SMALL_RATE.to_u64() * worth
-    // With one try and nothing to beat, the score doesn't matter.
-    let only = !t.refined && limit == 0xffffffffffffffff
+    // With nothing to beat, the score doesn't matter.
+    let only = limit == 0xffffffffffffffff
     let row = over
     let corners = [over[3].to_u32(), rim.right[3].to_u32(), rim.right[7].to_u32(), rim.right[11].to_u32()]
     let guesses = [Guess { made: [0u8; 160], rough: [0i16; 16], keys: Keys { a: std.simd.i32x8.splat(0), b: std.simd.i32x8.splat(0) } }; 2]
@@ -579,7 +580,7 @@ priv fn try_small(own: Own, over: [u8; 24], t: Tuning, r: Rates, above: Near, be
                 kept[k] = v * t.luma.step
                 std.simd.i16x16.store_slice(v, mut choice.levels, b * 16)
                 choice.ends[b] = end
-                total += squared(coefs - kept[k]).to_u64() * 64 + (names.rate[named[k] * 10 + modes[k]] + rate_of(r, WHOLE, levels, 0, end, near[k])).to_u64() * worth
+                if !only { total += squared(coefs - kept[k]).to_u64() * 64 + (names.rate[named[k] * 10 + modes[k]] + rate_of(r, WHOLE, levels, 0, end, near[k])).to_u64() * worth }
             }
         }
         if total >= limit { choice.score = 0xffffffffffffffff; return }
@@ -991,8 +992,8 @@ priv fn code_blocks(f: Frame, bands: [Band], hidden: [u8], my: u64, from: u64, t
                     if other.score < choice.score { choice.levels = other.levels; choice.coefs = other.coefs; choice.ends = other.ends; choice.mode = m; choice.whole = true; choice.score = other.score }
                 }
             }
-            // Effort 0 leaves rough blocks to the small predictors, unless they are flat and just far off.
-            else if t.refined || simple > 0 || least - WHOLE_RATE[mode.to_u64()] * t.light < t.luma.ac.to_u32() * ROUGH * 128 || contrast(own.luma) < t.luma.ac { try_whole(mode, own, around, t, r, above, beside, mut choice) }
+            // Efforts 0 and 1 leave rough blocks to the small predictors, unless they are flat and just far off.
+            else if simple > 0 || least - WHOLE_RATE[mode.to_u64()] * t.light < t.luma.ac.to_u32() * (if t.refined { ROUGH_REFINED } else { ROUGH }) * 128 || contrast(own.luma) < t.luma.ac { try_whole(mode, own, around, t, r, above, beside, mut choice) }
         }
         // Luma in small blocks.
         other.score = 0xffffffffffffffff
