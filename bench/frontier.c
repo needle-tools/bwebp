@@ -1,6 +1,7 @@
 // Runs any number of lossless settings over PNG files, taking turns, in one process and one thread.
-// Prints path, pixels, then processor time in microseconds and bytes for every setting. Each file is
-// decoded with libwebp and compared with the picture; a difference stops the run.
+// Prints path, pixels, then the process's processor time in microseconds and bytes for every setting. Each file is
+// decoded with libwebp and compared with the picture: a size ending in ! belongs to a wrong picture, one
+// in ~ to a picture that lost colours under fully transparent pixels.
 // Settings are LIBRARY:EFFORT, a library with a `bwebp_file` entry point, or libwebp:METHOD:QUALITY.
 // Quick settings run five times and the best counts, those over 20 ms three times, over 200 ms once.
 //   find DIR -name '*.png' | ./frontier ./libbwebp.dylib:1 libwebp:4:75
@@ -17,7 +18,7 @@
 typedef uint32_t (*encoder)(uint8_t *, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef struct { encoder run; int level; float quality; } setting;
 
-static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
+static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID); }
 
 static size_t libwebp(uint8_t *data, int w, int h, setting s, size_t room, uint64_t *ns) {
   WebPConfig c;
@@ -39,9 +40,9 @@ static size_t libwebp(uint8_t *data, int w, int h, setting s, size_t room, uint6
 }
 
 int main(int count, char **args) {
-  setting all[32];
+  setting all[64];
   int n = count - 1;
-  if (n < 1 || n > 32) return 2;
+  if (n < 1 || n > 64) return 2;
   for (int i = 0; i < n; i++) {
     char *a = args[i + 1], *colon = strchr(a, ':');
     if (!colon) return 2;
@@ -60,8 +61,9 @@ int main(int count, char **args) {
     size_t size = PNG_IMAGE_SIZE(im), room = size + 65536;
     uint8_t *px = malloc(size), *data = malloc(room);
     if (!png_image_finish_read(&im, NULL, px, 0, NULL)) { free(px), free(data); continue; }
-    uint64_t best[32];
-    size_t bytes[32];
+    uint64_t best[64];
+    size_t bytes[64];
+    char bad[64];
     memset(best, 255, sizeof best);
     for (int round = 0; round < 5; round++)
       for (int i = 0; i < n; i++) {
@@ -77,11 +79,14 @@ int main(int count, char **args) {
         if (round) continue;
         int w, h;
         uint8_t *back = WebPDecodeRGBA(data, bytes[i], &w, &h);
-        if (!back || w != (int)im.width || h != (int)im.height || memcmp(back, px, size)) return fprintf(stderr, "%s: setting %d is wrong\n", path, i + 1), 1;
+        // 1: only colours under fully transparent pixels differ, 2: the picture does.
+        bad[i] = !back || w != (int)im.width || h != (int)im.height ? 2 : 0;
+        for (size_t k = 0; bad[i] < 2 && k < size; k += 4)
+          if (memcmp(back + k, px + k, 4)) bad[i] = back[k + 3] || px[k + 3] ? 2 : 1;
         WebPFree(back);
       }
     printf("%s\t%llu", path, (unsigned long long)im.width * im.height);
-    for (int i = 0; i < n; i++) printf("\t%.1f\t%zu", best[i] / 1e3, bytes[i]);
+    for (int i = 0; i < n; i++) printf("\t%.1f\t%zu%s", best[i] / 1e3, bytes[i], bad[i] == 2 ? "!" : bad[i] ? "~" : "");
     puts("");
     fflush(stdout);
     free(px), free(data);

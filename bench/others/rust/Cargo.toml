@@ -1,0 +1,16 @@
+[package]
+name = "others"
+version = "0.1.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+image-webp = "=0.2.5"
+zenwebp = "=0.5.2"
+webp-rust = "=0.5.0"
+oxideav-webp = "=0.4.0"
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

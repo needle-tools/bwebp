@@ -1,0 +1,19 @@
+namespace app
+
+priv fn give(from: [u8], mut data: [u8]) -> u32 {
+    let n = from.len()
+    if n > data.len() { return 0 }
+    for i in 0..n { data[i] = from[i] }
+    n.to_u32()
+}
+
+@export("bwebp_file")
+pub fn file_into(mut data: [u8], w: u32, h: u32, quality: u32, effort: u32, exact: u32) -> u32 {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    pixels.push_bytes(data[0..w.to_u64() * h.to_u64() * 4])
+    let picture = image.Image { w, h, pixels: move pixels }
+    let made = image.webp_encode(picture) ?? []
+    give(made.view_of(), mut data)
+}
+
+pub fn main() -> i32 { 0 }
