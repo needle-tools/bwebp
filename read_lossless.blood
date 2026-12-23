@@ -928,14 +928,18 @@ priv fn unguess(mode: u32, mut out: [u8], i: u64, end: u64, w: u64, mut flat: bo
     let l = get_pixel(out, k - 1)
     if mode == 1 {
         let none = std.simd.u8x16.splat(0u8)
+        let last = std.simd.u8x16.from_array([12u8, 13u8, 14u8, 15u8, 12u8, 13u8, 14u8, 15u8, 12u8, 13u8, 14u8, 15u8, 12u8, 13u8, 14u8, 15u8])
+        let before = bytes_of(std.simd.u32x4.splat(l))
         while k + 4 <= end {
             let p = std.simd.u8x16.load(out, k * 4)
             p = p + std.simd.u8x16.alignr(none, p, 12)
-            p = p + std.simd.u8x16.alignr(none, p, 8) + bytes_of(std.simd.u32x4.splat(l))
+            p = p + std.simd.u8x16.alignr(none, p, 8)
+            p = p + before
+            before = std.simd.u8x16.swizzle(p, last)
             std.simd.u8x16.store(p, mut out, k * 4)
-            l = std.simd.u32x4.lane(pixels_of(p), 3)
             k += 4
         }
+        l = get_pixel(out, k - 1)
         while k < end { l = plus(get_pixel(out, k), l); set_pixel(mut out, k, l); k += 1 }
         return
     }
