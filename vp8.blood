@@ -45,33 +45,42 @@ priv fn predict_square(mode: u32, from: [u8], at: u64, size: u64, above: bool, b
     }
 }
 
-/// How each directional 4x4 predictor picks from the averages of three neighbours along the edge
-/// (0 to 15) and of two (16 to 31), a row at a time. The edge runs from the lower left to the upper right.
-const PICK: [u8; 112] = [
-    5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8,
-    3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0,
-    4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5, 1, 2, 3, 4,
-    21, 22, 23, 24, 4, 5, 6, 7, 3, 21, 22, 23, 2, 4, 5, 6,
-    6, 7, 8, 9, 7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12,
-    22, 23, 24, 25, 6, 7, 8, 9, 23, 24, 25, 10, 7, 8, 9, 11,
-    20, 4, 5, 6, 19, 3, 20, 4, 18, 2, 19, 3, 17, 1, 18, 2,
+/// For each pixel of a 4x4 block, where the ten predictors find it: among the averages of three
+/// neighbours along the edge (0 to 15) or of two (16 to 31). The edge runs from the lower left to the
+/// upper right. The first two predictors, average and slope, are worked out separately. The others are
+/// top, left, down-right, vertical-right, down-left, vertical-left, horizontal-down, horizontal-up.
+const PICK: [u8; 256] = [
+    255, 255, 5, 3, 4, 21, 6, 22, 20, 19, 255, 255, 255, 255, 255, 255,
+    255, 255, 6, 3, 5, 22, 7, 23, 4, 2, 255, 255, 255, 255, 255, 255,
+    255, 255, 7, 3, 6, 23, 8, 24, 5, 18, 255, 255, 255, 255, 255, 255,
+    255, 255, 8, 3, 7, 24, 9, 25, 6, 1, 255, 255, 255, 255, 255, 255,
+    255, 255, 5, 2, 3, 4, 7, 6, 19, 18, 255, 255, 255, 255, 255, 255,
+    255, 255, 6, 2, 4, 5, 8, 7, 3, 1, 255, 255, 255, 255, 255, 255,
+    255, 255, 7, 2, 5, 6, 9, 8, 20, 17, 255, 255, 255, 255, 255, 255,
+    255, 255, 8, 2, 6, 7, 10, 9, 4, 0, 255, 255, 255, 255, 255, 255,
+    255, 255, 5, 1, 2, 3, 8, 23, 18, 17, 255, 255, 255, 255, 255, 255,
+    255, 255, 6, 1, 3, 21, 9, 24, 2, 0, 255, 255, 255, 255, 255, 255,
+    255, 255, 7, 1, 4, 22, 10, 25, 19, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 8, 1, 5, 23, 11, 10, 3, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 5, 0, 1, 2, 9, 7, 17, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 6, 0, 2, 4, 10, 8, 1, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 7, 0, 3, 5, 11, 9, 18, 16, 255, 255, 255, 255, 255, 255,
+    255, 255, 8, 0, 4, 6, 12, 11, 2, 16, 255, 255, 255, 255, 255, 255,
 ]
-/// The predictor that goes up from the lower left, which also repeats the last pixel on the left.
-const PICK_UP: [u8; 16] = [19, 2, 18, 1, 18, 1, 17, 0, 17, 0, 16, 16, 16, 16, 16, 16]
 
 @inline(always)
 @overflow(wrap)
-priv fn pick(three: simd<u8, 16>, two: simd<u8, 16>, table: [u8], at: u64) -> simd<u8, 16> {
+priv fn pick(three: simd<u8, 16>, two: simd<u8, 16>, at: u64) -> simd<u8, 16> {
     // Indices past the end of a table give 0, so each lookup only answers for its own.
-    let i = load(table, at)
+    let i = load(PICK, at)
     std.simd.u8x16.swizzle(three, i) | std.simd.u8x16.swizzle(two, i ^ splat(16u8))
 }
 
-/// All ten predictions of the 4x4 block at `at`, 16 bytes each: average, slope, top, left, then
-/// down-right, vertical-right, down-left, vertical-left, horizontal-down and horizontal-up.
+/// All ten predictions of the 4x4 block at `at`, side by side: 16 bytes for each pixel, one for each
+/// predictor.
 @inline(always)
 @overflow(wrap)
-priv fn predict_small(px: [u8], at: u64, mut to: [u8]) {
+priv fn predict_small(px: [u8], at: u64, mut to: [u8; 256]) {
     let up = at - SPAN8
     let edge = [0u8; 16]
     edge[0] = px[at + 95]
@@ -90,16 +99,120 @@ priv fn predict_small(px: [u8], at: u64, mut to: [u8]) {
     let two = (a | b) - (((a ^ b) >> one) & splat(127u8))
     let far = (a & c) + (((a ^ c) >> one) & splat(127u8))
     let three = (far | b) - (((far ^ b) >> one) & splat(127u8))
+    for p in 0..16u64 { std.simd.u8x16.store(pick(three, two, p * 16), mut to, p * 16) }
     let sum: u32 = 4
     for i in 0..4u64 { sum += edge[1 + i].to_u32() + edge[6 + i].to_u32() }
-    std.simd.u8x16.store(splat((sum >> 3).to_u8()), mut to, 0)
+    let mean = (sum >> 3).to_u8()
     let corner = edge[5].to_i32()
     for y in 0..4u64 {
         let d = px[at + y * SPAN8 - 1].to_i32() - corner
-        for x in 0..4u64 { to[16 + y * 4 + x] = clip(px[up + x].to_i32() + d) }
+        for x in 0..4u64 {
+            let p = (y * 4 + x) * 16
+            to[p] = mean
+            to[p + 1] = clip(px[up + x].to_i32() + d)
+        }
     }
-    for m in 0..7u64 { std.simd.u8x16.store(pick(three, two, PICK, m * 16), mut to, 32 + m * 16) }
-    std.simd.u8x16.store(pick(three, two, PICK_UP, 0), mut to, 144)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn larger(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let zero = std.simd.i16x16.splat(0i16)
+    std.simd.i16x16.max(std.simd.i16x16.max(a, zero - a), std.simd.i16x16.max(b, zero - b))
+}
+
+/// How rough 16 differences between 4x4 blocks are after a Hadamard transform, one in each lane and
+/// their pixels in `d`. It's a closer guess at what they will cost than the differences themselves.
+@inline(always)
+@overflow(wrap)
+priv fn roughness(d: [i16; 256]) -> [i16; 16] {
+    let t = [0i16; 256]
+    for y in 0..4u64 {
+        let p = y * 64
+        let a = std.simd.i16x16.load_slice(d, p)
+        let b = std.simd.i16x16.load_slice(d, p + 16)
+        let c = std.simd.i16x16.load_slice(d, p + 32)
+        let e = std.simd.i16x16.load_slice(d, p + 48)
+        let s = a + c; let r = b + e; let m = a - c; let n = b - e
+        std.simd.i16x16.store_slice(s + r, mut t, p)
+        std.simd.i16x16.store_slice(m + n, mut t, p + 16)
+        std.simd.i16x16.store_slice(m - n, mut t, p + 32)
+        std.simd.i16x16.store_slice(s - r, mut t, p + 48)
+    }
+    let sum = std.simd.i16x16.splat(0i16)
+    for x in 0..4u64 {
+        let p = x * 16
+        let a = std.simd.i16x16.load_slice(t, p)
+        let b = std.simd.i16x16.load_slice(t, p + 64)
+        let c = std.simd.i16x16.load_slice(t, p + 128)
+        let e = std.simd.i16x16.load_slice(t, p + 192)
+        // |s + r| + |s - r| is twice the larger of |s| and |r|. The doubling is left out.
+        sum = sum + larger(a + c, b + e) + larger(a - c, b - e)
+    }
+    std.simd.i16x16.to_array(sum)
+}
+
+/// Where the pixels above and beside come from for the blocks of a macroblock's luma, and of U and V
+/// side by side, in the first column and row of a block. Lanes that hold nothing have a high bit set.
+const LUMA_X: [u8; 16] = [0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12]
+const LUMA_Y: [u8; 16] = [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12]
+const CHROMA_X: [u8; 16] = [0, 4, 0, 4, 8, 12, 8, 12, 128, 128, 128, 128, 128, 128, 128, 128]
+const CHROMA_Y: [u8; 16] = [0, 0, 4, 4, 8, 8, 12, 12, 128, 128, 128, 128, 128, 128, 128, 128]
+const SIDES: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 128, 128, 128, 128, 128, 128, 128, 128]
+
+/// How rough each whole-block predictor leaves blocks whose pixels are in `src`, a block to a lane:
+/// luma, or U and V together. `above` and `beside` say whether there are neighbours in the picture.
+@overflow(wrap)
+priv fn guess_whole(src: [u8; 256], px: [u8], luma: bool, above: bool, beside: bool) -> [u32; 4] {
+    let top = [0u8; 16]
+    let left = [0u8; 16]
+    let corners = [0u8; 16]
+    let means = [0u8; 16]
+    let half: u64 = if luma { 16 } else { 8 }
+    for s in 0..(if luma { 1u64 } else { 2 }) {
+        let at = if luma { LUMA } else if s == 0 { CHROMA_U } else { CHROMA_V }
+        let up: u32 = 0
+        let side: u32 = 0
+        for i in 0..half {
+            top[s * 8 + i] = px[at - SPAN8 + i]
+            left[s * 8 + i] = px[at - 1 + i * SPAN8]
+            up += px[at - SPAN8 + i].to_u32()
+            side += px[at - 1 + i * SPAN8].to_u32()
+        }
+        corners[s] = px[at - SPAN8 - 1]
+        let n = half.to_u32()
+        means[s] = (if above && beside { (up + side + n) / (2 * n) } else if above { (up + n / 2) / n } else if beside { (side + n / 2) / n } else { 128u32 }).to_u8()
+    }
+    let row = std.simd.u8x16.load(top, 0)
+    let column = std.simd.u8x16.load(left, 0)
+    let xs = load(if luma { LUMA_X } else { CHROMA_X }, 0)
+    let ys = load(if luma { LUMA_Y } else { CHROMA_Y }, 0)
+    let sides = if luma { splat(0u8) } else { load(SIDES, 0) }
+    let corner = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(std.simd.u8x16.load(corners, 0), sides))
+    let mean = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(std.simd.u8x16.load(means, 0), sides))
+    let d0 = [0i16; 256]
+    let d1 = [0i16; 256]
+    let d2 = [0i16; 256]
+    let d3 = [0i16; 256]
+    let low = std.simd.i16x16.splat(0i16)
+    let high = std.simd.i16x16.splat(255i16)
+    for y in 0..4u64 {
+        let beside_ = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(column, ys + splat(y.to_u8())))
+        for x in 0..4u64 {
+            let p = (y * 4 + x) * 16
+            let s = std.simd.i16x16.widen_u8(std.simd.u8x16.load(src, p))
+            let above_ = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(row, xs + splat(x.to_u8())))
+            let slope = std.simd.i16x16.min(std.simd.i16x16.max(above_ + beside_ - corner, low), high)
+            std.simd.i16x16.store_slice(s - mean, mut d0, p)
+            std.simd.i16x16.store_slice(s - slope, mut d1, p)
+            std.simd.i16x16.store_slice(s - above_, mut d2, p)
+            std.simd.i16x16.store_slice(s - beside_, mut d3, p)
+        }
+    }
+    let out = [0u32; 4]
+    let r = [roughness(d0), roughness(d1), roughness(d2), roughness(d3)]
+    for m in 0..4u64 { for i in 0..16u64 { out[m] += r[m][i].to_u32() * 2 } }
+    out
 }
 
 /// The transform of a 4x4 block's difference `d`, twice the size of an orthonormal one.

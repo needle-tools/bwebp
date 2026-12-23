@@ -107,7 +107,7 @@ priv fn rate_of(r: Rates, kind: u64, levels: [i16; 16], first: u64, end: u64, ne
 }
 
 /// What an error in each coefficient counts, in sending order.
-const SEEN: [i64; 16] = [30, 27, 27, 19, 24, 19, 11, 17, 17, 11, 10, 12, 10, 8, 8, 6]
+const SEEN: [i64; 16] = [34, 29, 29, 18, 22, 18, 9, 14, 14, 9, 7, 9, 7, 5, 5, 4]
 const SEEN_BY: i64 = 24
 
 /// Quantize `c` like `quantize`, but choose each level by what it costs to send against the error it

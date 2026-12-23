@@ -109,31 +109,6 @@ priv fn squared(a: [i32; 16], b: [i32; 16]) -> u32 {
     sum.to_u32()
 }
 
-/// How rough the difference between two 4x4 blocks is after a Hadamard transform. A closer guess at
-/// what it will cost than the difference itself.
-@inline(always)
-@overflow(wrap)
-priv fn roughness(a: [u8], at: u64, b: [u8], from: u64, stride: u64) -> u32 {
-    let t = [0i32; 16]
-    for y in 0..4u64 {
-        let p = at + y * SPAN8
-        let q = from + y * stride
-        let d0 = a[p].to_i32() - b[q].to_i32()
-        let d1 = a[p + 1].to_i32() - b[q + 1].to_i32()
-        let d2 = a[p + 2].to_i32() - b[q + 2].to_i32()
-        let d3 = a[p + 3].to_i32() - b[q + 3].to_i32()
-        let s = d0 + d2; let r = d1 + d3; let m = d0 - d2; let n = d1 - d3
-        t[y * 4] = s + r; t[y * 4 + 1] = m + n; t[y * 4 + 2] = m - n; t[y * 4 + 3] = s - r
-    }
-    let sum: i32 = 0
-    for x in 0..4u64 {
-        let s = t[x] + t[8 + x]; let r = t[4 + x] + t[12 + x]; let m = t[x] - t[8 + x]; let n = t[4 + x] - t[12 + x]
-        let e = s + r; let f = m + n; let g = m - n; let h = s - r
-        sum += (if e < 0 { 0 - e } else { e }) + (if f < 0 { 0 - f } else { f }) + (if g < 0 { 0 - g } else { g }) + (if h < 0 { 0 - h } else { h })
-    }
-    sum.to_u32()
-}
-
 @inline(always)
 @overflow(wrap)
 priv fn difference(a: [u8], at: u64, b: [u8], from: u64, stride: u64) -> [i32; 16] {
@@ -236,17 +211,26 @@ priv fn small_rates(r: Rates, above: u8, beside: u8) -> [u32; 10] {
         far + y[3] + n[6], far + y[3] + y[6] + n[7], far + y[3] + y[6] + y[7] + n[8], far + y[3] + y[6] + y[7] + y[8]]
 }
 
-/// Predict luma in 4x4 blocks, working in `px`, which starts out with the neighbours. Gives up once
-/// the score passes `limit`.
+/// The difference of block `b` in `sides` and predictor `m` in `preds`.
+@inline(always)
 @overflow(wrap)
-priv fn try_small(src: [u8], mut px: [u8], t: Tuning, r: Rates, above: Near, beside: Near, up: [u8], left: [u8; 4], limit: u64, mut choice: Choice) {
+priv fn left_by(sides: [u8; 256], b: u64, preds: [u8; 256], m: u64) -> [i32; 16] {
+    let d = [0i32; 16]
+    for p in 0..16u64 { d[p] = sides[p * 16 + b].to_i32() - preds[p * 16 + m].to_i32() }
+    d
+}
+
+/// Predict luma in 4x4 blocks, working in `px`, which starts out with the neighbours. Gives up once
+/// the score passes `limit`. `sides` holds the pixels of `src` with those of each block in a lane.
+@overflow(wrap)
+priv fn try_small(src: [u8], sides: [u8; 256], mut px: [u8], t: Tuning, r: Rates, above: Near, beside: Near, up: [u8], left: [u8; 4], limit: u64, mut choice: Choice) {
     let a = above
     let l = beside
     let worth = t.worth.to_u64()
     let total = SMALL_RATE.to_u64() * worth
-    let preds = [0u8; 160]
+    let preds = [0u8; 256]
     // What a bit is worth against roughness rather than squared error grows with the step.
-    let light = (t.luma.ac * 3 / 8 + 1).to_u32()
+    let light = (t.luma.ac / 4 + 1).to_u32()
     for b in 0..16u64 {
         let x = b & 3
         let y = b >> 2
@@ -256,7 +240,13 @@ priv fn try_small(src: [u8], mut px: [u8], t: Tuning, r: Rates, above: Near, bes
         let next = if x == 0 { left[y] } else { choice.small[b - 1] }
         let rates = small_rates(r, over, next)
         let guess = [0u32; 10]
-        for m in 0..10u64 { guess[m] = roughness(src, at, preds, m * 16, 4) * 128 + rates[m] * light }
+        let d = [0i16; 256]
+        for p in 0..16u64 {
+            let s = std.simd.i16x16.splat(sides[p * 16 + b].to_i16())
+            std.simd.i16x16.store_slice(s - std.simd.i16x16.widen_u8(std.simd.u8x16.load(preds, p * 16)), mut d, p * 16)
+        }
+        let rough = roughness(d)
+        for m in 0..10u64 { guess[m] = rough[m].to_u32() * 256 + rates[m] * light }
         let near = (a.flags[x] + l.flags[y]).to_u64()
         let best: u64 = 0xffffffffffffffff
         let kept = [0i32; 16]
@@ -266,7 +256,7 @@ priv fn try_small(src: [u8], mut px: [u8], t: Tuning, r: Rates, above: Near, bes
             for k in 1..10u64 { if guess[k] < guess[m] { m = k } }
             guess[m] = 0xffffffff
             let c = [0i32; 16]
-            transform(difference(src, at, preds, m * 16, 4), mut c)
+            transform(left_by(sides, b, preds, m), mut c)
             let was = c
             let levels = [0i16; 16]
             let end = if t.refined_tries { refine(mut c, t.luma, r, WHOLE, 0, near, 64, worth.to_i64(), mut levels) } else { quantize(mut c, t.luma, 0, mut levels) }
@@ -279,7 +269,7 @@ priv fn try_small(src: [u8], mut px: [u8], t: Tuning, r: Rates, above: Near, bes
             }
         }
         if t.refined && !t.refined_tries {
-            transform(difference(src, at, preds, mode * 16, 4), mut kept)
+            transform(left_by(sides, b, preds, mode), mut kept)
             let was = kept
             let levels = [0i16; 16]
             let end = refine(mut kept, t.luma, r, WHOLE, 0, near, 64, worth.to_i64(), mut levels)
@@ -289,7 +279,9 @@ priv fn try_small(src: [u8], mut px: [u8], t: Tuning, r: Rates, above: Near, bes
         total += best
         choice.small[b] = mode.to_u8()
         if total >= limit { choice.score = 0xffffffffffffffff; return }
-        restore(kept, preds, mode * 16, 4, mut px, at)
+        let used = [0u8; 16]
+        for p in 0..16u64 { used[p] = preds[p * 16 + mode] }
+        restore(kept, used, 0, 4, mut px, at)
         let some = if choice.ends[b] > 0 { 1u8 } else { 0u8 }
         a.flags[x] = some
         l.flags[y] = some
@@ -327,13 +319,6 @@ priv fn try_colour(mode: u32, src: [u8], pred: [u8], t: Tuning, r: Rates, above:
     }
     choice.colour = mode
     error + rate.to_u64() * t.worth.to_u64()
-}
-
-@overflow(wrap)
-priv fn roughness_of(src: [u8], pred: [u8], at: u64, across: u64, down: u64) -> u32 {
-    let sum: u32 = 0
-    for y in 0..down { for x in 0..across { let p = at + y * 4 * SPAN8 + x * 4; sum += roughness(src, p, pred, p, SPAN8) } }
-    sum
 }
 
 /// Send the predictor of a 4x4 block.
@@ -441,7 +426,7 @@ priv fn segment(planes: Planes, hidden: [u8], logs: [u32], index: u64, mut which
 /// The strength of the loop filter for a step index.
 @overflow(wrap)
 priv fn filter_of(index: u64) -> u32 {
-    let v = STEP_AC[index].to_u32() / 4 * 200 / 256
+    let v = STEP_AC[index].to_u32() / 4 * 170 / 256
     if v < 2 { 0 } else if v > 63 { 63 } else { v }
 }
 
@@ -517,6 +502,12 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
             let above = up_near[mx]
             let t = tunings[which[my * across + mx].to_u64()]
 
+            // The same luma with the pixels of each 4x4 block in a lane.
+            let sides = [0u8; 256]
+            for y in 0..16u64 { for x in 0..16u64 {
+                sides[((y & 3) * 4 + (x & 3)) * 16 + (y & 12) + (x >> 2)] = src[LUMA + y * SPAN8 + x]
+            } }
+
             // Luma, whole.
             choice.score = 0xffffffffffffffff
             let unseen = hidden.len() > 0 && hidden[my * across + mx] != 0u8
@@ -534,9 +525,9 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
             } else {
                 let mode: u32 = 0
                 let least: u32 = 0xffffffff
+                let rough = guess_whole(sides, px, true, my > 0, mx > 0)
                 for m in 0..4u32 {
-                    predict_square(m, px, LUMA, 16, my > 0, mx > 0, mut pred)
-                    let c = roughness_of(src, pred, LUMA, 4, 4) * 128 + WHOLE_RATE[m.to_u64()] * (t.luma.ac * 3 / 8 + 1).to_u32()
+                    let c = rough[m.to_u64()] * 128 + WHOLE_RATE[m.to_u64()] * (t.luma.ac / 4 + 1).to_u32()
                     if c < least { least = c; mode = m }
                 }
                 predict_square(mode, px, LUMA, 16, my > 0, mx > 0, mut pred)
@@ -544,7 +535,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
             }
             // Luma in small blocks.
             other.score = 0xffffffffffffffff
-            if !unseen && simple == 0 { try_small(src, mut px, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, choice.score, mut other) }
+            if !unseen && simple == 0 { try_small(src, sides, mut px, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, choice.score, mut other) }
             if other.score < choice.score {
                 for i in 0..256u64 { choice.levels[i] = other.levels[i] }
                 for i in 0..16u64 { choice.ends[i] = other.ends[i] }
@@ -569,10 +560,14 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
                 }
             } else {
                 let least: u32 = 0xffffffff
+                let colours = [0u8; 256]
+                for b in 0..8u64 { for p in 0..16u64 {
+                    let at = (if b < 4 { CHROMA_U } else { CHROMA_V }) + (((b >> 1) & 1) * 4 + (p >> 2)) * SPAN8 + (b & 1) * 4 + (p & 3)
+                    colours[p * 16 + b] = src[at]
+                } }
+                let rough = guess_whole(colours, px, false, my > 0, mx > 0)
                 for m in 0..4u32 {
-                    predict_square(m, px, CHROMA_U, 8, my > 0, mx > 0, mut pred)
-                    predict_square(m, px, CHROMA_V, 8, my > 0, mx > 0, mut pred)
-                    let c = (roughness_of(src, pred, CHROMA_U, 2, 2) + roughness_of(src, pred, CHROMA_V, 2, 2)) * 128 + COLOUR_RATE[m.to_u64()] * (t.luma.ac * 3 / 8 + 1).to_u32()
+                    let c = rough[m.to_u64()] * 128 + COLOUR_RATE[m.to_u64()] * (t.luma.ac / 4 + 1).to_u32()
                     if c < least { least = c; mode = m }
                 }
             }
