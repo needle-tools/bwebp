@@ -43,7 +43,7 @@ It depends a lot on the picture. This is effort 1 against libwebp's default:
 
 ### On pictures from elsewhere
 
-bwebp was tuned on pictures from that suite, so of course it does well there. These 876 in 14 other sets came later. The first race on them found real problems, which the last round of work fixed, so they aren't completely fresh anymore either. `bench/heldout.py` fetches them and lists the sources. Effort 1 against libwebp's default again:
+bwebp was tuned on pictures from that suite, so of course it does well there. These 876 in 14 other sets came later. The first race on them found real problems, which the last round of work fixed, so they aren't completely fresh anymore either. `bench/heldout.py` lists the sources. Effort 1 against libwebp's default again:
 
 | Pictures | | Time | Size | Quicker on | Over 10% larger |
 | --- | --- | --- | --- | --- | --- |
@@ -247,13 +247,21 @@ The tests need `dwebp`, `cwebp`, `webpinfo`, `ffmpeg`, Python with NumPy and Pil
 
 Everything above comes from the scripts in [`bench/`](bench), on an M2 Max. Native times are processor time in one process, with libwebp's NEON code on.
 
+This fetches every picture from where it was published, about 2 GB, into a folder of your choice:
+
+```sh
+python3 -I bench/testdata.py fetch DIR
+```
+
+Then, for the lossless numbers:
+
 ```sh
 blood build bwebp.file_into --release --opt 3 --emit cdylib -o libbwebp.dylib
 cc -O2 bench/lossless.c -o lossless $(pkg-config --cflags --libs libwebp libpng) libbwebp.dylib -Wl,-rpath,.
-find images -name '*.png' | ./lossless > results.tsv && python3 bench/lossless.py results.tsv
+find DIR/qoi-suite -name '*.png' | ./lossless > results.tsv && python3 bench/lossless.py results.tsv
 ```
 
-`bench/lossy.c` with `bench/lossy.py`, `bench/animation.c` and `bench/wasm.mjs` say at the top how to use them.
+`bench/heldout.py`, `bench/lossy.c` with `bench/lossy.py`, `bench/animation.c` and `bench/wasm.mjs` say at the top how to use them. `bench/testdata.py films DIR` makes the animations, and [`bench/gifs.tsv`](bench/gifs.tsv) says who made the GIFs.
 
 ## How it works
 
