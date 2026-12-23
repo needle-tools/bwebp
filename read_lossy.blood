@@ -5,6 +5,9 @@ priv fn pinned(v: i32, top: i32) -> u64 { (if v < 0 { 0i32 } else if v > top { t
 /// How many rows of macroblocks are kept while decoding.
 const KEPT: u64 = 4
 
+/// From how many bytes on a picture counts as full of levels.
+const DENSE: u64 = 3000
+
 /// Copy `count` bytes from `from` to `to`, further up. The count is a multiple of 32.
 @overflow(wrap)
 priv fn move_up(mut px: [u8], to: u64, from: u64, count: u64) {
@@ -79,8 +82,12 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
     number_of(mut r, data, 1)
     let given = TOKEN_PROB
     for i in 0..PROBS { if bit(mut r, data, UPDATE_PROB[i].to_u64()) { given[i] = prob_of(mut r, data).to_u8() } }
-    let probs = [0u8; 3264]
+    let probs = [0u8; 4096]
     spread_probs(given, mut probs)
+    let links = [0u64; 4096]
+    // Worth preparing if there are enough levels.
+    let dense = data.len() > DENSE
+    if dense { links_of(mut probs, mut links) }
     let skips = bit(mut r, data, 128)
     let skip_prob = if skips { prob_of(mut r, data) } else { 1u64 }
 
@@ -137,7 +144,7 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
                 r = own
             }
             let colour = if !bit(mut r, data, 142) { BY_DC } else if !bit(mut r, data, 114) { BY_TOP } else if bit(mut r, data, 183) { BY_SLOPE } else { BY_LEFT }
-            if r.missing > 8 { fail Broken { at: r.at } }
+            if r.missing > 9 { fail Broken { at: r.at } }
 
             // The levels.
             let has: u32 = 0
@@ -150,20 +157,23 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
                 beside = beside & keep
             } else {
                 let k = my & (count - 1)
-                let (a, b) = read_blocks(mut readers[k], data, probs, whole, steps[part_], mut up_some[mx], mut beside, mut coefs)
+                let (a, b) = if dense { read_many(mut readers[k], data, probs, links, whole, steps[part_], mut up_some[mx], mut beside, mut coefs) }
+                    else { read_few(mut readers[k], data, probs, links, whole, steps[part_], mut up_some[mx], mut beside, mut coefs) }
                 has = a
                 further = b
-                if readers[k].missing > 8 { fail Broken { at: readers[k].at } }
+                if readers[k].missing > 9 { fail Broken { at: readers[k].at } }
             }
 
             // The pixels.
+            let s = steps[part_]
+            let ac = s[1].to_i16()
             let at = luma + mx * 16
-            if whole { paint_whole(mode, mut px, at, stride, my > 0, mx > 0, mut coefs, has, further) }
+            if whole { paint_whole(mode, mut px, at, stride, my > 0, mx > 0, mut coefs, 1i16, ac, has, further) }
             else {
                 let right = if my == 0 { 0x7f7f7f7fu32 } else if mx + 1 < across { std.bytes.load_u32_le(px, at - stride + 16) } else { px[at - stride + 15].to_u32() * 0x01010101 }
-                paint_small(small, ways, mut px, at, stride, right, mut coefs, has, further)
+                paint_small(small, ways, mut px, at, stride, right, mut coefs, s[0].to_i16(), ac, has, further)
             }
-            paint_colour(colour, mut px, small_at + mx * 8, apart, stride, my > 0, mx > 0, mut coefs, has, further)
+            paint_colour(colour, mut px, small_at + mx * 8, apart, stride, my > 0, mx > 0, mut coefs, s[4].to_i16(), s[5].to_i16(), has, further)
             let f = levels[part_] + by_ref[0] + (if whole { 0i32 } else { by_mode[0] })
             levels_[mx] = pinned(f, 63).to_u8() | (if has != 0 || !whole { 64u8 } else { 0u8 })
         }

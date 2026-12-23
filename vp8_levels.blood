@@ -1,47 +1,55 @@
 namespace bwebp
 
 /// Reads what `Coder` writes. `range` holds the 8 bits of the coder's range and as many bits below them as
-/// `value` has in store, so that nothing moves until the store is empty.
+/// `value` has in store, so that nothing moves until only a few are left.
 @derive(Copy)
 priv struct Reader { at: u64, end: u64, value: u64, range: u64, missing: u64 }
 
 @overflow(wrap)
 priv fn reader_new(from: u64, end: u64, data: [u8]) -> Reader {
-    if from < end { Reader { at: from + 1, end, value: data[from].to_u64(), range: 255, missing: 0 } } else { Reader { at: from, end, value: 0, range: 255, missing: 1 } }
+    let r = Reader { at: from, end, value: 0, range: 255, missing: 0 }
+    refill_byte(mut r, data)
+    refill_byte(mut r, data)
+    r.range = 255 << 8
+    r
 }
 
-/// Make sure that the range has all of its 8 bits.
+@overflow(wrap)
+priv fn refill_byte(mut r: Reader, data: [u8]) {
+    if r.at < r.end { r.value = (r.value << 8) | data[r.at].to_u64(); r.at += 1 } else { r.value <<= 8; r.missing += 1 }
+    r.range <<= 8
+}
+
+/// Keep at least 8 bits below the range.
 @inline(always)
 @overflow(wrap)
 priv fn refill(mut r: Reader, data: [u8]) {
-    if r.range >= 128 { return }
+    if r.range >= 32768 { return }
     if r.at + 8 <= r.end {
         // Six bytes at once, except near the end.
         r.value = (r.value << 48) | (std.bytes.load_u64_be(data, r.at) >> 16)
         r.at += 6
         r.range <<= 48
-        return
-    }
-    if r.at < r.end { r.value = (r.value << 8) | data[r.at].to_u64(); r.at += 1 } else { r.value <<= 8; r.missing += 1 }
-    r.range <<= 8
+    } else { refill_byte(mut r, data) }
 }
 
-/// The part of the range that stands for a zero with a probability of `prob` / 256, which must not be 0.
+/// The part of the range that stands for a zero with a probability of `prob` / 256. `prob` comes in the
+/// highest byte of a word, and `rest` has 256 less that in the next one and nothing above. What it has below doesn't matter.
+///
+/// That part is one more than (range - 1) * prob / 256, or (range * prob + 256 - prob) / 256. It takes
+/// five cycles, in which the position of the range is found alongside the product.
 @inline(always)
 @overflow(wrap)
-priv fn split_of(range: u64, prob: u64) -> u64 {
+priv fn split_of(range: u64, prob: u64, rest: u64) -> u64 {
     let gap = range.leading_zeros()
-    // One more than (range - 1) * prob / 256, all shifted by the 56 - `gap` bits below the range.
-    let more = ((0 - prob) << 56) >> gap
-    let whole = ((0 - (1i64 << 56)) >> gap.to_i64()).to_u64()
-    ((range * prob + more) >> 8) & whole
+    (std.u64.mul_wide(range, prob).hi + (rest >> gap)) & ((0 - (1i64 << 56)) >> gap.to_i64()).to_u64()
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn bit(mut r: Reader, data: [u8], prob: u64) -> bool {
     refill(mut r, data)
-    let split = split_of(r.range, prob)
+    let split = split_of(r.range, prob << 56, (256 - prob) << 48)
     if r.value >= split { r.value -= split; r.range -= split; true } else { r.range = split; false }
 }
 
@@ -50,7 +58,8 @@ priv fn bit(mut r: Reader, data: [u8], prob: u64) -> bool {
 @overflow(wrap)
 priv fn signed(mut r: Reader, data: [u8], v: i32) -> i32 {
     refill(mut r, data)
-    let split = split_of(r.range, 128)
+    let gap = r.range.leading_zeros()
+    let split = ((r.range >> 1) + ((1u64 << 55) >> gap)) & ((0 - (1i64 << 56)) >> gap.to_i64()).to_u64()
     let all = 0 - (if r.value >= split { 1u64 } else { 0 })
     r.value -= split & all
     r.range = split + ((r.range - split - split) & all)
@@ -80,36 +89,133 @@ priv fn prob_of(mut r: Reader, data: [u8]) -> u64 {
     if v == 0 { 1 } else { v }
 }
 
-/// Token probabilities by block type, place, context and place in the tree, with 48 bytes for each place.
-/// That repeats those of places in the same band, but saves looking bands up.
-const PLACE: u64 = 48
-const KIND: u64 = 816
+/// Token probabilities by block type, place, context and place in the tree: 1024 bytes for each type, 64
+/// for each place and 16 for each context. That repeats those of places in the same band, but saves
+/// looking bands up.
+const KIND: u64 = 1024
+const PLACE: u64 = 64
 
 @overflow(wrap)
-priv fn spread_probs(probs: [u8; 1056], mut to: [u8; 3264]) {
-    for kind in 0..4u64 { for n in 0..17u64 { for near in 0..3u64 { for i in 0..11u64 {
-        to[kind * KIND + n * PLACE + near * 16 + i] = probs[(kind * 8 + BANDS[n].to_u64()) * 33 + near * 11 + i]
-    } } } }
+priv fn spread_probs(probs: [u8; 1056], mut to: [u8; 4096]) {
+    for kind in 0..4u64 { for n in 0..16u64 { for near in 0..3u64 {
+        let k = kind * KIND + n * PLACE + near * 16
+        for i in 0..11u64 { to[k + i] = probs[(kind * 8 + BANDS[n].to_u64()) * 33 + near * 11 + i] }
+        // The steps of `walk_levels` that always have the same probability.
+        to[k + SIGN] = 128u8
+        to[k + 12] = 159u8
+        to[k + 13] = 165u8
+        to[k + 14] = 145u8
+        to[k + 15] = 145u8
+    } } }
+}
+
+const SIGN: u64 = 11
+
+/// What follows a step through the token tree, in 32 bits: the next step (12 bits, an index into the
+/// probabilities), the level that has been found (4 bits, only before the step for its sign), the
+/// 256 less the probability of the next step, and that probability on top.
+@inline(always)
+@overflow(wrap)
+priv fn link(probs: [u8; 4096], to: u64, level: u64) -> u64 {
+    let p = probs[to & 4095].to_u64()
+    (p << 24) | ((256 - p) << 16) | (level << 12) | to
+}
+
+/// Steps with this context leave the tree. Step 0 is the end of a block, 1 its end after 16 levels, and 4
+/// to 6 are levels above 10 in context 0 to 2.
+const LEAVE: u64 = 48
+
+/// Both ways on from every step, the one after a zero in the upper half.
+@overflow(wrap)
+priv fn links_of(mut probs: [u8; 4096], mut to: [u64; 4096]) {
+    for kind in 0..4u64 { for n in 0..16u64 {
+        let here = kind * KIND + n * PLACE
+        for i in 0..8u64 { probs[here + LEAVE + i] = 128u8 }
+        let full = here + LEAVE + 1
+        for near in 0..3u64 {
+            let k = here + near * 16
+            let large = here + 32 + SIGN
+            to[k] = (link(probs, here + LEAVE, 0) << 32) | link(probs, k + 1, 0)
+            to[k + 1] = (link(probs, if n == 15 { full } else { here + PLACE + 1 }, 0) << 32) | link(probs, k + 2, 0)
+            to[k + 2] = (link(probs, here + 16 + SIGN, 1) << 32) | link(probs, k + 3, 0)
+            to[k + 3] = (link(probs, k + 4, 0) << 32) | link(probs, k + 6, 0)
+            to[k + 4] = (link(probs, large, 2) << 32) | link(probs, k + 5, 0)
+            to[k + 5] = (link(probs, large, 3) << 32) | link(probs, large, 4)
+            to[k + 6] = (link(probs, k + 7, 0) << 32) | link(probs, here + LEAVE + 4 + near, 0)
+            to[k + 7] = (link(probs, k + 12, 0) << 32) | link(probs, k + 13, 0)
+            let after = link(probs, if n == 15 { full } else { here + PLACE + near * 16 }, 0)
+            to[k + SIGN] = (after << 32) | after
+            to[k + 12] = (link(probs, large, 5) << 32) | link(probs, large, 6)
+            to[k + 13] = (link(probs, k + 14, 0) << 32) | link(probs, k + 15, 0)
+            to[k + 14] = (link(probs, large, 7) << 32) | link(probs, large, 8)
+            to[k + 15] = (link(probs, large, 9) << 32) | link(probs, large, 10)
+        }
+    } }
+}
+
+/// The same as `read_levels`, but without guessing which way the tree goes, as guesses are often wrong
+/// where there are many levels. Every step looks both ways and then takes the right one.
+@inline(always)
+@overflow(wrap)
+priv fn walk_levels(mut r: Reader, data: [u8], probs: [u8; 4096], links: [u64; 4096], at: u64, near: u64, first: u64, mut c: [i16; 512], place: u64) -> u64 {
+    let from = (at + first * PLACE + near * 16) & 4095
+    if !bit(mut r, data, probs[from].to_u64()) { return first }
+    let step = from + 1
+    loop {
+        let both = links[step & 4095]
+        let top = 255u64 << 56
+        let p = probs[step & 4095].to_u64() << 56
+        let now = (link(probs, step, 0) << 32) & ~top
+        loop {
+            refill(mut r, data)
+            let split = split_of(r.range, p, now)
+            // Without `black_box` the compiler would first choose and then load.
+            let zero = links[(both >> 32) & 4095].black_box()
+            let one = links[both & 4095].black_box()
+            let p0 = (both & top).black_box()
+            let p1 = ((both << 32) & top).black_box()
+            let level = ((now >> 44) & 15).to_i16()
+            let to = (place + SENT[(now >> 38) & 15].to_u64()) & 511
+            let yes = r.value >= split
+            // Before a sign this is the level, and 0 at every other step.
+            c[to] = if yes { 0i16 - level } else { level }
+            p = if yes { p1 } else { p0 }
+            now = if yes { (both << 32) & ~top } else { both & ~top }
+            both = if yes { one } else { zero }
+            r.range = if yes { r.range - split } else { split }
+            r.value = if yes { r.value - split } else { r.value }
+            if (now >> 36) & 3 == 3 { break }
+        }
+        step = (now >> 32) & 4095
+        let n = (step >> 6) & 15
+        let how = step & 15
+        if how == 0 { return n }
+        if how == 1 { return 16 }
+        let k = step - LEAVE - how + (how - 4) * 16
+        let v = read_huge(mut r, data, probs[(k + 8) & 4095].to_u64(), probs[(k + 9) & 4095].to_u64(), probs[(k + 10) & 4095].to_u64())
+        c[(place + SENT[n].to_u64()) & 511] = signed(mut r, data, v.to_i32()).to_i16()
+        if n == 15 { return 16 }
+        step = (step & ~63u64) + PLACE + 32
+        if !bit(mut r, data, probs[step & 4095].to_u64()) { return n + 1 }
+        step += 1
+    }
 }
 
 /// Where the levels go within a group of four blocks, in the order they are sent.
 const SENT: [u8; 16] = [0, 1, 16, 32, 17, 2, 3, 18, 33, 48, 49, 34, 19, 35, 50, 51]
 
-/// Read the levels of a block to `c` from `place` on, already multiplied by their steps. `at` is where the
-/// probabilities of its first place start. Returns the place after the last, or `first` if there are none.
+/// Read the levels of a block to `c` from `place` on. `at` is where the probabilities of its type start. Returns the place after the last, or `first` if there are none.
 @inline(always)
 @overflow(wrap)
-priv fn read_levels(mut r: Reader, data: [u8], probs: [u8; 3264], at: u64, near: u64, first: u64, dc: i32, ac: i32, mut c: [i16; 512], place: u64) -> u64 {
+priv fn read_levels(mut r: Reader, data: [u8], probs: [u8; 4096], at: u64, near: u64, first: u64, mut c: [i16; 512], place: u64) -> u64 {
     let n = first
-    let q = at
-    let step = if first == 0 { dc } else { ac }
+    let q = at + first * PLACE
     let p = probs[q + near * 16..q + near * 16 + 11]
     if !bit(mut r, data, p[0].to_u64()) { return n }
     loop {
         while !bit(mut r, data, p[1].to_u64()) {
             n += 1
             q += PLACE
-            step = ac
             if n == 16 { return 16 }
             p = probs[q..q + 11]
         }
@@ -120,9 +226,8 @@ priv fn read_levels(mut r: Reader, data: [u8], probs: [u8; 3264], at: u64, near:
             next = q + 32
             v = read_large(mut r, data, p)
         }
-        c[(place + SENT[n & 15].to_u64()) & 511] = signed(mut r, data, v.to_i32() * step).to_i16()
+        c[(place + SENT[n & 15].to_u64()) & 511] = signed(mut r, data, v.to_i32()).to_i16()
         n += 1
-        step = ac
         if n == 16 { return 16 }
         p = probs[next..next + 11]
         if !bit(mut r, data, p[0].to_u64()) { return n }
@@ -142,19 +247,32 @@ priv fn read_large(mut r: Reader, data: [u8], p: [u8]) -> u32 {
         let v: u32 = if bit(mut r, data, 165) { 9 } else { 7 }
         return if bit(mut r, data, 145) { v + 1 } else { v }
     }
-    let high = bit(mut r, data, p[8].to_u64())
-    let low = bit(mut r, data, p[if high { 10u64 } else { 9 }].to_u64())
+    read_huge(mut r, data, p[8].to_u64(), p[9].to_u64(), p[10].to_u64())
+}
+
+/// A level above 10, from the probabilities of its size.
+@inline(always)
+@overflow(wrap)
+priv fn read_huge(mut r: Reader, data: [u8], a: u64, b: u64, c: u64) -> u32 {
+    let high = bit(mut r, data, a)
+    let low = bit(mut r, data, if high { c } else { b })
     let k: u64 = (if high { 2u64 } else { 0 }) + (if low { 1u64 } else { 0 })
     let rest: u32 = 0
     for i in 0..EXTRA_BITS[k].to_u64() { rest = rest * 2 + (if bit(mut r, data, EXTRA_PROB[k * 11 + i].to_u64()) { 1u32 } else { 0 }) }
     EXTRA_AT[k] + rest
 }
 
+@inline(always)
+priv fn read_block(mut r: Reader, data: [u8], probs: [u8; 4096], links: [u64; 4096], dense: bool, at: u64, near: u64, first: u64, mut c: [i16; 512], place: u64) -> u64 {
+    if dense { walk_levels(mut r, data, probs, links, at, near, first, mut c, place) } else { read_levels(mut r, data, probs, at, near, first, mut c, place) }
+}
+
 /// Read the levels of a macroblock. `above` and `beside` have a bit for each neighbour with levels: 4 of
 /// luma, 2 of U, 2 of V, then the means. Returns a bit for each block that has some, and one for each that has
 /// more than the first.
 @overflow(wrap)
-priv fn read_blocks(mut from: Reader, data: [u8], probs: [u8; 3264], whole: bool, s: [i32; 6], mut above: u32, mut beside: u32, mut c: [i16; 512]) -> (u32, u32) {
+@inline(always)
+priv fn read_blocks(mut from: Reader, data: [u8], probs: [u8; 4096], links: [u64; 4096], dense: bool, whole: bool, s: [i32; 6], mut above: u32, mut beside: u32, mut c: [i16; 512]) -> (u32, u32) {
     // A copy stays in registers.
     let r = from
     let has: u32 = 0
@@ -164,13 +282,13 @@ priv fn read_blocks(mut from: Reader, data: [u8], probs: [u8; 3264], whole: bool
     let first: u64 = 0
     let at = WHOLE * KIND
     if whole {
-        let n = read_levels(mut r, data, probs, MEANS * KIND, ((up >> 8) + (side >> 8)).to_u64(), 0, s[2], s[3], mut c, 0)
+        let n = read_block(mut r, data, probs, links, dense, MEANS * KIND, ((up >> 8) + (side >> 8)).to_u64(), 0, mut c, 0)
         let some = if n > 0 { 256u32 } else { 0 }
         up = (up & 255) | some
         side = (side & 255) | some
         if n > 0 {
             let m = [0i32; 16]
-            for i in 0..16u64 { m[i] = c[(i >> 2) * 16 + (i & 3)].to_i32(); c[(i >> 2) * 16 + (i & 3)] = 0i16 }
+            for i in 0..16u64 { m[i] = c[(i >> 2) * 16 + (i & 3)].to_i32() * (if i == 0 { s[2] } else { s[3] }); c[(i >> 2) * 16 + (i & 3)] = 0i16 }
             let back = [0i32; 16]
             restore_means(m, mut back)
             for b in 0..16u64 {
@@ -179,13 +297,13 @@ priv fn read_blocks(mut from: Reader, data: [u8], probs: [u8; 3264], whole: bool
             }
         }
         first = 1
-        at = AFTER_MEAN * KIND + PLACE
+        at = AFTER_MEAN * KIND
     }
     for g in 0..4u64 { for x in 0..4u64 {
         let i = x.to_u32()
         let j = g.to_u32()
         let near = ((up >> i) & 1) + ((side >> j) & 1)
-        let n = read_levels(mut r, data, probs, at, near.to_u64(), first, s[0], s[1], mut c, g * 64 + x * 4)
+        let n = read_block(mut r, data, probs, links, dense, at, near.to_u64(), first, mut c, g * 64 + x * 4)
         let some = if n > first { 1u32 } else { 0 }
         up = (up & ~(1u32 << i)) | (some << i)
         side = (side & ~(1u32 << j)) | (some << j)
@@ -198,7 +316,7 @@ priv fn read_blocks(mut from: Reader, data: [u8], probs: [u8; 3264], whole: bool
         let i = (4 + v * 2 + x).to_u32()
         let j = (4 + v * 2 + y).to_u32()
         let near = ((up >> i) & 1) + ((side >> j) & 1)
-        let n = read_levels(mut r, data, probs, COLOUR * KIND, near.to_u64(), 0, s[4], s[5], mut c, (4 + y) * 64 + (v * 2 + x) * 4)
+        let n = read_block(mut r, data, probs, links, dense, COLOUR * KIND, near.to_u64(), 0, mut c, (4 + y) * 64 + (v * 2 + x) * 4)
         let some = if n > 0 { 1u32 } else { 0 }
         up = (up & ~(1u32 << i)) | (some << i)
         side = (side & ~(1u32 << j)) | (some << j)
@@ -210,6 +328,16 @@ priv fn read_blocks(mut from: Reader, data: [u8], probs: [u8; 3264], whole: bool
     above = up
     beside = side
     (has, further)
+}
+
+/// `read_blocks` for pictures with few levels.
+priv fn read_few(mut r: Reader, data: [u8], probs: [u8; 4096], links: [u64; 4096], whole: bool, s: [i32; 6], mut above: u32, mut beside: u32, mut c: [i16; 512]) -> (u32, u32) {
+    read_blocks(mut r, data, probs, links, false, whole, s, mut above, mut beside, mut c)
+}
+
+/// `read_blocks` for pictures with many.
+priv fn read_many(mut r: Reader, data: [u8], probs: [u8; 4096], links: [u64; 4096], whole: bool, s: [i32; 6], mut above: u32, mut beside: u32, mut c: [i16; 512]) -> (u32, u32) {
+    read_blocks(mut r, data, probs, links, true, whole, s, mut above, mut beside, mut c)
 }
 
 @inline(always)
