@@ -3,9 +3,6 @@ namespace bwebp
 // Every 4x4 block is kept column by column in one vector, so that its last four bytes are what the
 // block to the right sees. Coefficients are kept row by row.
 
-/// Order in which coefficients are sent.
-const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
-
 /// The predictors of whole blocks.
 const BY_DC: u32 = 0
 const BY_SLOPE: u32 = 1

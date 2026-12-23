@@ -149,7 +149,6 @@ priv fn refine(c: simd<i16, 16>, s: Steps, w: Weights, r: Rates, kind: u64, firs
     std.simd.i16x16.store_slice(none, mut levels, 0)
     let stop = (32 - std.simd.boolx16.bitmask(size + size > s.step).leading_zeros()).to_u64()
     if stop <= first { return 0 }
-    let one = std.simd.i16x16.splat(1i16)
     let under = std.simd.i16x16.min(times16(size, s.by), std.simd.i16x16.splat(2046i16))
     let made = under * s.step
     let two = std.simd.boolx16.bitmask(size - made > (s.step >> std.simd.i16x16.splat(2i16)))
