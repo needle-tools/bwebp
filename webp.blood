@@ -39,7 +39,15 @@ priv fn put_header(mut out: std.bytes.Bytes, w: u64, h: u64, flags: u32) {
 
 @overflow(wrap)
 priv fn see_through(rgba: [u8]) -> bool {
-    for i in 0..rgba.len() / 4 { if rgba[i * 4 + 3] != 255u8 { return true } }
+    let n = rgba.len() / 1024
+    for k in 0..n {
+        let some = rgba[k * 1024..k * 1024 + 1024]
+        let all = std.simd.u8x64.splat(255u8)
+        for i in 0..16u64 { all = all & std.simd.u8x64.load(some, i * 64) }
+        let last = std.simd.u8x64.to_array(all)
+        for i in 0..16u64 { if last[i * 4 + 3] != 255u8 { return true } }
+    }
+    for i in n * 256..rgba.len() / 4 { if rgba[i * 4 + 3] != 255u8 { return true } }
     false
 }
 

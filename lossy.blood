@@ -25,49 +25,91 @@ priv struct Tuning {
 @overflow(wrap)
 priv fn clip(v: i32) -> u8 { (if v < 0 { 0i32 } else if v > 255 { 255i32 } else { v }).to_u8() }
 
-/// Eight values from 0 to 255 as bytes.
+/// Bytes that hold a number of 16 bits for each colour of four pixels, the upper or the lower half.
 @inline(always)
 @overflow(wrap)
-priv fn put8(v: simd<i32, 8>, mut to: [u8], at: u64) {
-    let a = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(v, std.simd.i32x8.splat(0)), std.simd.i32x8.splat(255)))
-    let b = [0u8; 8]
-    for i in 0..8u64 { b[i] = a[i].to_u8() }
-    for i in 0..8u64 { to[at + i] = b[i] }
+priv fn halves_of(r: u32, g: u32, b: u32, down: u32) -> simd<u8, 16> {
+    let v = [0u8; 16]
+    for i in 0..4u64 { v[i * 4] = ((r >> down) & 255).to_u8(); v[i * 4 + 1] = ((g >> down) & 255).to_u8(); v[i * 4 + 2] = ((b >> down) & 255).to_u8() }
+    std.simd.u8x16.load(v, 0)
 }
 
-/// Luma of eight pixels.
+/// Lanes of 32 bits shifted down as bytes.
 @inline(always)
 @overflow(wrap)
-priv fn luma8(rgba: [u8], x: u64, mut to: [u8], at: u64) {
-    let p = std.simd.i32x8.load(rgba, x * 4)
-    let low = std.simd.i32x8.splat(255)
-    let red = p & low
-    let green = (p >> std.simd.i32x8.splat(8)) & low
-    let blue = (p >> std.simd.i32x8.splat(16)) & low
-    let sum = red * std.simd.i32x8.splat(16839) + green * std.simd.i32x8.splat(33059) + blue * std.simd.i32x8.splat(6420) + std.simd.i32x8.splat(32768 + (16 << 16))
-    put8(sum >> std.simd.i32x8.splat(16), mut to, at)
+priv fn bytes_of(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>, d: simd<u32, 4>, by: u32) -> simd<u8, 16> {
+    let k = std.simd.u32x4.splat(by)
+    let p = std.simd.u32x4.to_array(a >> k)
+    let q = std.simd.u32x4.to_array(b >> k)
+    let r = std.simd.u32x4.to_array(c >> k)
+    let s = std.simd.u32x4.to_array(d >> k)
+    std.simd.u8x16.from_array([p[0].to_u8(), p[1].to_u8(), p[2].to_u8(), p[3].to_u8(), q[0].to_u8(), q[1].to_u8(), q[2].to_u8(), q[3].to_u8(),
+        r[0].to_u8(), r[1].to_u8(), r[2].to_u8(), r[3].to_u8(), s[0].to_u8(), s[1].to_u8(), s[2].to_u8(), s[3].to_u8()])
+}
+
+/// Each of four pixels' colours times 16 bits, added up. `high` and `low` have the halves of those.
+@inline(always)
+@overflow(wrap)
+priv fn weighed(p: simd<u8, 16>, high: simd<u8, 16>, low: simd<u8, 16>, more: simd<u32, 4>) -> simd<u32, 4> {
+    std.simd.u8x16.udot(std.simd.u8x16.udot(more, p, high) << std.simd.u32x4.splat(8u32), p, low)
+}
+
+/// Luma of 16 pixels.
+@inline(always)
+@overflow(wrap)
+priv fn luma16(rgba: [u8], x: u64, mut to: [u8], at: u64) {
+    let high = halves_of(16839, 33059, 6420, 8)
+    let low = halves_of(16839, 33059, 6420, 0)
+    // What is added to round is a multiple of 256: 32768 + 16 * 65536.
+    let more = std.simd.u32x4.splat(4224u32)
+    let a = weighed(std.simd.u8x16.load(rgba, x * 4), high, low, more)
+    let b = weighed(std.simd.u8x16.load(rgba, x * 4 + 16), high, low, more)
+    let c = weighed(std.simd.u8x16.load(rgba, x * 4 + 32), high, low, more)
+    let d = weighed(std.simd.u8x16.load(rgba, x * 4 + 48), high, low, more)
+    std.simd.u8x16.store(bytes_of(a, b, c, d, 16), mut to, at)
+}
+
+/// The sums of lanes side by side.
+@inline(always)
+@overflow(wrap)
+priv fn fold32(x: simd<u32, 4>, y: simd<u32, 4>) -> simd<u32, 4> {
+    let a = std.simd.u32x4.to_array(x)
+    let b = std.simd.u32x4.to_array(y)
+    std.simd.u32x4.from_array([a[0], a[2], b[0], b[2]]) + std.simd.u32x4.from_array([a[1], a[3], b[1], b[3]])
+}
+
+/// One of U and V for eight squares of 2 x 2 pixels in the rows `a` and `b`. Two of the colours count
+/// against it, so `flip` turns them around, which `more` makes up for.
+@inline(always)
+@overflow(wrap)
+priv fn chroma8(a: [u8], b: [u8], x: u64, flip: simd<u8, 16>, high: simd<u8, 16>, low: simd<u8, 16>, more: i32) -> [u8; 16] {
+    let sums = [std.simd.u32x4.splat(0u32); 2]
+    let none = std.simd.u32x4.splat(0u32)
+    for k in 0..2u64 {
+        let i = x * 8 + k * 32
+        // Upper halves of both rows first: that's 256 times as much.
+        let p0 = std.simd.u8x16.load(a, i) ^ flip
+        let p1 = std.simd.u8x16.load(a, i + 16) ^ flip
+        let q0 = std.simd.u8x16.load(b, i) ^ flip
+        let q1 = std.simd.u8x16.load(b, i + 16) ^ flip
+        let r0 = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(none, p0, high), q0, high) << std.simd.u32x4.splat(8u32), p0, low), q0, low)
+        let r1 = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(none, p1, high), q1, high) << std.simd.u32x4.splat(8u32), p1, low), q1, low)
+        sums[k] = fold32(r0, r1) - std.simd.u32x4.splat(more.to_u32())
+    }
+    std.simd.u8x16.to_array(bytes_of(sums[0], sums[1], none, none, 18))
 }
 
 /// U and V of eight squares of 2 x 2 pixels in the rows `a` and `b`.
 @inline(always)
 @overflow(wrap)
-priv fn chroma8(a: [u8], b: [u8], x: u64, mut blue: [u8], mut red: [u8], at: u64) {
-    let sums = [[0i32; 8]; 3]
-    let low = std.simd.i32x8.splat(255)
-    let four = [std.simd.i32x8.load(a, x * 8), std.simd.i32x8.load(a, x * 8 + 32), std.simd.i32x8.load(b, x * 8), std.simd.i32x8.load(b, x * 8 + 32)]
-    for c in 0..3u64 {
-        let by = std.simd.i32x8.splat((c * 8).to_i32())
-        let one = std.simd.i32x8.to_array(((four[0] >> by) & low) + ((four[2] >> by) & low))
-        let two = std.simd.i32x8.to_array(((four[1] >> by) & low) + ((four[3] >> by) & low))
-        for i in 0..4u64 { sums[c][i] = one[i * 2] + one[i * 2 + 1]; sums[c][4 + i] = two[i * 2] + two[i * 2 + 1] }
-    }
-    let r = std.simd.i32x8.from_array(sums[0])
-    let g = std.simd.i32x8.from_array(sums[1])
-    let c = std.simd.i32x8.from_array(sums[2])
-    let half = std.simd.i32x8.splat(131072 + (128 << 18))
-    let by = std.simd.i32x8.splat(18)
-    put8((c * std.simd.i32x8.splat(28800) - r * std.simd.i32x8.splat(9719) - g * std.simd.i32x8.splat(19081) + half) >> by, mut blue, at)
-    put8((r * std.simd.i32x8.splat(28800) - g * std.simd.i32x8.splat(24116) - c * std.simd.i32x8.splat(4684) + half) >> by, mut red, at)
+priv fn chromas8(a: [u8], b: [u8], x: u64, mut blue: [u8], mut red: [u8], at: u64) {
+    let half = 131072 + (128 << 18)
+    let flip = halves_of(255, 255, 0, 0)
+    let u = chroma8(a, b, x, flip, halves_of(9719, 19081, 28800, 8), halves_of(9719, 19081, 28800, 0), 1020 * (9719 + 19081) - half)
+    std.bytes.store_u64_le_slice(mut blue, at, std.bytes.load_u64_le(u, 0))
+    flip = halves_of(0, 255, 255, 0)
+    let v = chroma8(a, b, x, flip, halves_of(28800, 24116, 4684, 8), halves_of(28800, 24116, 4684, 0), 1020 * (24116 + 4684) - half)
+    std.bytes.store_u64_le_slice(mut red, at, std.bytes.load_u64_le(v, 0))
 }
 
 /// RGBA pixels as VP8's planes. Chroma is the average of four pixels.
@@ -85,8 +127,8 @@ priv fn planes_of(rgba: [u8], w: u64, h: u64) -> Planes {
     for row in 0..h {
         let from = rgba[row * w * 4..(row + 1) * w * 4]
         let to = row * stride
-        let whole = w & 0xfffffffffffffff8
-        for x in 0..whole / 8 { luma8(from, x * 8, mut luma, to + x * 8) }
+        let whole = w & 0xfffffffffffffff0
+        for x in 0..whole / 16 { luma16(from, x * 16, mut luma, to + x * 16) }
         for x in whole..w {
             let p = std.bytes.load_u32_le(from, x * 4)
             luma[to + x] = (((p & 255) * 16839 + ((p >> 8) & 255) * 33059 + ((p >> 16) & 255) * 6420 + 32768 + (16 << 16)) >> 16).to_u8()
@@ -100,7 +142,7 @@ priv fn planes_of(rgba: [u8], w: u64, h: u64) -> Planes {
         let below = if row * 2 + 1 < h { row * 2 + 1 } else { h - 1 }
         let b = rgba[below * w * 4..(below + 1) * w * 4]
         let whole = w / 16 * 8
-        for x in 0..whole / 8 { chroma8(a, b, x * 8, mut blue, mut red, row * half + x * 8) }
+        for x in 0..whole / 8 { chromas8(a, b, x * 8, mut blue, mut red, row * half + x * 8) }
         for x in whole..(w + 1) / 2 {
             let i = x * 8
             let j = if x * 2 + 1 < w { i + 4 } else { i }
@@ -680,12 +722,17 @@ priv fn segment(planes: Planes, hidden: [u8], logs: [u32], index: u64, mut which
         // The mean over the 4x4 blocks of the logarithm of how much each varies.
         let at = i / planes.across * 16 * stride + i % planes.across * 16
         let all: u32 = 0
-        for b in 0..16u64 {
-            let p = at + (b >> 2) * 4 * stride + (b & 3) * 4
-            let s: u32 = 0
-            let q: u32 = 0
-            for y in 0..4u64 { for x in 0..4u64 { let v = luma[p + y * stride + x].to_u32(); s += v; q += v * v } }
-            all += log2(logs, 16 + q - s * s / 16)
+        for k in 0..4u64 {
+            // The sums of four blocks and those of their squares, a block to a lane.
+            let s = std.simd.u32x4.splat(0u32)
+            let q = s
+            for y in 0..4u64 {
+                let v = std.simd.u8x16.load(luma, at + (k * 4 + y) * stride)
+                s = std.simd.u8x16.udot(s, v, splat(1u8))
+                q = std.simd.u8x16.udot(q, v, v)
+            }
+            let varies = std.simd.u32x4.to_array(std.simd.u32x4.splat(16u32) + q - ((s * s) >> std.simd.u32x4.splat(4u32)))
+            for x in 0..4u64 { all += log2(logs, varies[x]) }
         }
         busy[i] = all / 16
         sum += busy[i].to_u64()
@@ -743,6 +790,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     let stride = across * 16
 
     let tokens = tokens_new(across * down * 100 + 12000)
+    let uses = uses_new()
     // Where the tokens of each row start.
     let rows: Vec<u64> = [0u64]
     // The predictors of all macroblocks go into the first partition.
@@ -759,7 +807,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     let skipped: u64 = 0
     for my in 0..down {
         if my > 0 {
-            fit_probs(r, tokens_seen(tokens), mut probs, mut changed)
+            fit_probs(r, uses_seen(uses), mut probs, mut changed)
             rates_update(mut r, probs)
         }
         let beside = Near { flags: [0u8; 9] }
@@ -867,8 +915,10 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
             if some {
                 let first: u64 = 0
                 let kind = WHOLE
+                let list = tokens.list.view_of_mut()
+                let count = tokens.count
                 if choice.whole {
-                    let v = put_levels(mut tokens, MEANS, choice.levels[256..272], 0, choice.ends[16], (a.flags[8] + beside.flags[8]).to_u64())
+                    let v = put_levels(mut list, mut count, mut uses, MEANS, choice.levels[256..272], 0, choice.ends[16], (a.flags[8] + beside.flags[8]).to_u64())
                     a.flags[8] = if v { 1u8 } else { 0u8 }
                     beside.flags[8] = a.flags[8]
                     first = 1
@@ -880,11 +930,12 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
                     let j = if b < 16 { b >> 2 } else { 4 + ((b - 16) >> 2) * 2 + ((b >> 1) & 1) }
                     let k = if b < 16 { b } else { b + 1 }
                     let near = (a.flags[i] + beside.flags[j]).to_u64()
-                    let v = put_levels(mut tokens, if b < 16 { kind } else { COLOUR }, choice.levels[k * 16..k * 16 + 16], if b < 16 { first } else { 0 }, choice.ends[k], near)
+                    let v = put_levels(mut list, mut count, mut uses, if b < 16 { kind } else { COLOUR }, choice.levels[k * 16..k * 16 + 16], if b < 16 { first } else { 0 }, choice.ends[k], near)
                     let f = if v { 1u8 } else { 0u8 }
                     a.flags[i] = f
                     beside.flags[j] = f
                 }
+                tokens.count = count
             } else {
                 skipped += 1
                 for i in 0..8u64 { a.flags[i] = 0u8; beside.flags[i] = 0u8 }
@@ -922,7 +973,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     }
 
     // The header and predictors go into the first partition.
-    fit_probs(r, tokens_seen(tokens), mut probs, mut changed)
+    fit_probs(r, uses_seen(uses), mut probs, mut changed)
     let c = lane_new(names.count / 32 + 1024)
     code_bits(mut c, 0, 2)
     // Segments: which macroblock is in which, their step indexes and filter strengths.
