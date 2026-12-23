@@ -213,19 +213,18 @@ priv fn run_starts(v: u64, few: u64) -> u64 {
 /// `each` is how many bits a literal takes on average.
 @overflow(wrap)
 @inline(always)
-priv fn cuts_of(px: [u8], n: u64, w: u64, wide: u64, each: u64, few: u64) -> Cuts {
+priv fn cuts_of(px: [u8], e: Echoes, n: u64, w: u64, wide: u64, each: u64, few: u64) -> Cuts {
     // How long copies have to be to pay, by the bits of their distance.
     let least = [4u64; 64]
-    for k in 0..32u64 { let l = (20 + k) / (each + 1) + 2; least[63 - k] = if l < 4 { 4 } else { l } }
-    let left_ = repeats_of(px, n, 1, wide)
-    let up_ = repeats_of(px, n, w, wide)
-    let left = left_.view_of()
-    let up = up_.view_of()
+    for k in 0..32u64 { let l = (20 + k) / (each + 1) + 4; least[63 - k] = if l < 4 { 4 } else { l } }
+    let left = e.left.view_of()
+    let up = e.up.view_of()
     let made = Cuts { list: Vec.with_capacity(n / 16 + 16), count: [0; 280], far: [0; 40] }
     let bits: u64 = 9
-    while bits < 14 && (4 << bits) < n { bits += 1 }
+    while bits < 13 && (4 << bits) < n { bits += 1 }
     let shift = (32 - bits).to_u32()
-    let table: Vec<u32> = Vec.filled(1 << bits, 0u32)
+    // Where a stretch of four pixels was seen last, with its key, so that others aren't looked up.
+    let table: Vec<u64> = Vec.filled(1 << bits, 0u64)
     let seen = table.view_of_mut()
     let mask = seen.len() - 1
     let start: u64 = 0
@@ -242,10 +241,12 @@ priv fn cuts_of(px: [u8], n: u64, w: u64, wide: u64, each: u64, few: u64) -> Cut
         let hit = false
         let k = i
         while k < end && k + 4 <= n {
-            let slot = (key_of(px, k, wide) >> shift).to_u64() & mask
-            let at = seen[slot].to_u64()
-            seen[slot] = (k + 1).to_u32()
-            if at > 0 && four_alike(px, at - 1, k, wide) {
+            let key = key_of(px, k, wide)
+            let slot = (key >> shift).to_u64() & mask
+            let held = seen[slot]
+            let at = held & 0xffffffff
+            seen[slot] = (key.to_u64() << 32) | (k + 1)
+            if (held ^ seen[slot]) >> 32 == 0 && at > 0 {
                 let d = k + 1 - at
                 let m = alike_from(px, at - 1, k, n - k, wide)
                 if m >= least[d.leading_zeros() & 63] && d <= MAX_DISTANCE {
@@ -253,7 +254,8 @@ priv fn cuts_of(px: [u8], n: u64, w: u64, wide: u64, each: u64, few: u64) -> Cut
                     let back: u64 = 0
                     while k - back > start && at - 1 > back && item(px, k - back - 1, wide) == item(px, at - 2 - back, wide) { back += 1 }
                     cut(mut made, k - back - start, m + back, distance_code(d, w))
-                    seen[(key_of(px, k + 1, wide) >> shift).to_u64() & mask] = (k + 2).to_u32()
+                    let key = key_of(px, k + 1, wide)
+                    seen[(key >> shift).to_u64() & mask] = (key.to_u64() << 32) | (k + 2)
                     i = k + m
                     start = i
                     hit = true
@@ -262,7 +264,7 @@ priv fn cuts_of(px: [u8], n: u64, w: u64, wide: u64, each: u64, few: u64) -> Cut
                 }
             }
             misses += 1
-            k += 1 + (misses >> 3)
+            k += 1 + (misses >> (if wide == 1 { 6 } else { 1u64 }))
         }
         if hit { continue }
         i = end
@@ -433,7 +435,8 @@ const COPIES: u64 = 2800
 @overflow(wrap)
 priv fn means_of(rgba: [u8], w: u64, h: u64) -> Means {
     let n = w * h
-    let rows = (if n > 64000 { 8000 } else { n / 8 + 64 }) / w + 1
+    let some = n / 12 + 64
+    let rows = (if some > 5000 { 5000 } else { some }) / w + 1
     let step = h / rows
     if step == 0 { step = 1 }
     let above: Vec<u8> = Vec.filled(w * 4 + PAD, 0u8)
@@ -454,22 +457,28 @@ priv fn means_of(rgba: [u8], w: u64, h: u64) -> Means {
             rest_row(way.mode, way.green, rgba, w, y, mut below.view_of_mut())
             let up = above.view_of()
             let now = below.view_of()
-            let run = false
+            // Those like the one before or above are copied.
             let last: u32 = 0
-            for x in 0..w {
-                let p = pixel(now, x)
-                if x > 0 && p == last || p == pixel(up, x) {
-                    if !run { copies += 1 }
-                    run = true
-                } else {
-                    run = false
-                    alone += 1
+            let x: u64 = 0
+            while x < w {
+                let v = std.simd.u32x8.load(now, x * 4)
+                let like = (v == std.simd.u32x8.load(up, x * 4)).bitmask()
+                if x > 0 { like |= (v == std.simd.u32x8.load(now, x * 4 - 4)).bitmask() }
+                let end = if x + 8 > w { (1u32 << (w - x).to_u32()) - 1 } else { 255 }
+                like &= end
+                copies += (like & ~((like << 1) | last)).popcount().to_u64()
+                last = like >> 7
+                let new = ~like & end
+                alone += new.popcount().to_u64()
+                while new != 0 {
+                    let p = pixel(now, x + new.trailing_zeros().to_u64())
+                    new &= new - 1
                     t.red[(p & 255).to_u64()] += 1
                     t.green[((p >> 8) & 255).to_u64()] += 1
                     t.blue[((p >> 16) & 255).to_u64()] += 1
                     t.alpha[(p >> 24).to_u64()] += 1
                 }
-                last = p
+                x += 8
             }
             seen += w
             y += step
@@ -481,19 +490,92 @@ priv fn means_of(rgba: [u8], w: u64, h: u64) -> Means {
     best
 }
 
+/// Which pixels are like the one before and the one above, a bit for each.
+priv struct Echoes { left: Vec<u64>, up: Vec<u64> }
+
+@inline(always)
+@overflow(wrap)
+priv fn put_bits(mut to: [u64], i: u64, bits: u64) {
+    let k = i >> 6
+    let s = i & 63
+    to[k] |= bits << s
+    to[k + 1] |= (bits >> 1) >> (63 - s)
+}
+
+/// Fill `px`, which is empty, with what is left of a picture treated by `way`.
+@inline(never)
+@overflow(wrap)
+priv fn surface(rgba: [u8], w: u64, h: u64, way: Means, mut px: [u8]) -> Echoes {
+    let n = w * h
+    let stride = w * 4
+    let left_: Vec<u64> = Vec.filled(n / 64 + 3, 0u64)
+    let up_: Vec<u64> = Vec.filled(n / 64 + 3, 0u64)
+    let left = left_.view_of_mut()
+    let up = up_.view_of_mut()
+    // Whether the row before was like the one before that, and whether nothing was left of it.
+    let still_ = false
+    let blank = false
+    for y in 0..h {
+        let same_row = y > 0 && rgba[y * stride..(y + 1) * stride] == rgba[(y - 1) * stride..y * stride]
+        if same_row && still_ && blank {
+            // Another row of nothing.
+            let x: u64 = 0
+            while x < w {
+                let some = if w - x >= 64 { 0xffffffffffffffffu64 } else { (1 << (w - x)) - 1 }
+                put_bits(mut left, y * w + x, some)
+                put_bits(mut up, y * w + x, some)
+                x += 64
+            }
+            continue
+        }
+        rest_row(way.mode, way.green, rgba, w, y, mut px[y * stride..(y + 1) * stride])
+        still_ = same_row
+        let any: u64 = 0
+        let x: u64 = 0
+        while x < w {
+            let at = y * w + x
+            let a: u64 = 0
+            let b: u64 = 0
+            if y > 0 && x + 64 <= w {
+                let some = std.simd.u32x8.splat(0u32)
+                for k in 0..8u64 {
+                    let i = at + k * 8
+                    let v = std.simd.u32x8.load(px, i * 4)
+                    some |= v
+                    a |= (v == std.simd.u32x8.load(px, i * 4 - 4)).bitmask().to_u64() << (k * 8)
+                    b |= (v == std.simd.u32x8.load(px, (i - w) * 4)).bitmask().to_u64() << (k * 8)
+                }
+                if (some == std.simd.u32x8.splat(0u32)).bitmask() != 255 { any = 1 }
+            } else {
+                let end = if w - x < 64 { w - x } else { 64 }
+                for k in 0..end {
+                    let i = at + k
+                    let p = pixel(px, i)
+                    any |= p.to_u64()
+                    if i > 0 && pixel(px, i - 1) == p { a |= 1 << k }
+                    if y > 0 && pixel(px, i - w) == p { b |= 1 << k }
+                }
+            }
+            put_bits(mut left, at, a)
+            put_bits(mut up, at, b)
+            x += 64
+        }
+        blank = any == 0
+    }
+    Echoes { left: left_, up: up_ }
+}
+
 /// Encode a picture with many colours in which much repeats.
 @inline(never)
 @overflow(wrap)
 priv fn rapid_flat(rgba: [u8], w: u64, h: u64, opaque: bool, way: Means) -> Vec<u8> {
     let n = w * h
-    let stride = w * 4
     let held: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
-    let px = held.view_of_mut()
-    for y in 0..h { rest_row(way.mode, way.green, rgba, w, y, mut px[y * stride..(y + 1) * stride]) }
+    let e = surface(rgba, w, h, way, mut held.view_of_mut())
     let b = begin_file(n / 2 + 8192, w, h, opaque)
     put_guess(mut b, way.mode, way.green)
     bits_put(mut b, 0, 3)
-    let c = cuts_of(held.view_of(), n, w, 4, way.each, 3)
+    let c = cuts_of(held.view_of(), e, n, w, 4, way.each, 3)
     put_pixels4(mut b, held.view_of(), n, c, opaque, if way.mode == 0 { 255 } else { 0 })
     finish_file(move b)
 }
@@ -559,7 +641,7 @@ priv fn rapid_paints(p: Paints, w: u64, h: u64) -> Vec<u8> {
     let px = if pack > 0 { made.view_of() } else { p.found.view_of() }
     let n = across * h
     // A single colour takes no bits as long as nothing else comes up.
-    let c = if list.len() == 1 { Cuts { list: [], count: [0; 280], far: [0; 40] } } else { cuts_of(px, n, across, 1, 5, 3) }
+    let c = if list.len() == 1 { Cuts { list: [], count: [0; 280], far: [0; 40] } } else { cuts_of(px, Echoes { left: repeats_of(px, n, 1, 1), up: repeats_of(px, n, across, 1) }, n, across, 1, 5, 3) }
     put_bytes(mut b, px, n, c)
     finish_file(move b)
 }
