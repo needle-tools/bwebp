@@ -1155,7 +1155,7 @@ const TINY: u64 = 1024
 priv fn guess_palette(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: [u32]) -> (Way, Way, bool) {
     let (way, other, close) = guess_places(logs, px, places, w, h, colours, false)
     // Predicting spoils copies from further away, which take longer to see.
-    if way.predict == 0 || w * h <= TINY || w * h > 1 << 20 { (way, other, close) } else { guess_places(logs, px, places, w, h, colours, true) }
+    if way.predict == 0 || w * h <= TINY { (way, other, close) } else { guess_places(logs, px, places, w, h, colours, true) }
 }
 
 @overflow(wrap)
@@ -1200,8 +1200,10 @@ priv fn guess_places(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colour
             if far && i + 8 <= n && again < 3 {
                 let at = seen[hash4(px, i) & mask].to_u64()
                 if at > 0 && equal4(px, at - 1, i, 2) {
-                    if alone { repeats += 1 }
-                    if equal4(px, at + 3, i + 4, 2) { again = 7 }
+                    let long = equal4(px, at + 3, i + 4, 2)
+                    // Large photos have short repeats by chance.
+                    if alone && (long || n <= 1 << 20) { repeats += 1 }
+                    if long { again = 7 }
                 }
             }
             if p == a && p == b { continue }
@@ -1232,7 +1234,7 @@ priv fn guess_places(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colour
     let best: u64 = 0
     for k in 1..GUESSED { if sizes[k] < sizes[best] { best = k } }
     if best > 0 && sizes[best] * 20 > sizes[0] * 19 { best = 0 }
-    if n > TINY { return (way_like(best), way_like(0), n > 8192 && repeats * 8 > new) }
+    if n > TINY { return (way_like(best), way_like(0), n > 8192 && repeats * (if n > 1 << 20 { 100 } else { 8u64 }) > new) }
     let next: u64 = if best == 0 { 1 } else { 0 }
     for k in 0..GUESSED { if k != best && sizes[k] < sizes[next] { next = k } }
     (way_like(best), way_like(next), sizes[next] * 8 < sizes[best] * 9 && (best == 1 || best > 2) != (next == 1 || next > 2) && new * 2 > n)
