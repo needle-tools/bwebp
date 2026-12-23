@@ -4,6 +4,7 @@ namespace bwebp
 pub struct Broken { at: u64 }
 
 /// Reads bits, lowest first. Past the end it finds zeros and counts them.
+@derive(Copy)
 priv struct Source { at: u64, held: u64, count: u64, missing: u64 }
 
 @inline(always)
@@ -166,9 +167,52 @@ priv fn near_places() -> [u8; 120] {
     out
 }
 
+/// For each 8 bits, the whole pixel they start with if its four symbols fit in them: the colour in the
+/// low half, the bits it takes above, and 0 where they don't fit.
+@overflow(wrap)
+priv fn whole_pixels(tables: [u32], starts: [u64], mut out: Vec<u64>) {
+    let start = out.len()
+    let many: u64 = 0
+    for bits in 0..256u64 {
+        let used: u64 = 0
+        let p: u64 = 0
+        let fits = true
+        for k in 0..4u64 {
+            let e = tables[starts[k] + (bits >> used)].to_u64()
+            let v = e & 0xffffff
+            used += e >> 24
+            if used > FIRST || v > 255 { fits = false; break }
+            p |= v << (if k == 0 { 8u64 } else if k == 1 { 16 } else if k == 2 { 0 } else { 24 })
+        }
+        // Bit 40 tells a pixel that takes no bits from none.
+        if fits { many += 1 }
+        out.push(if fits { p | (used << 32) | (1 << 40) } else { 0 })
+    }
+    // Looking is a waste where hardly any do.
+    if many < 64 { for i in start..out.len() { out[i] = 0 } }
+}
+
+/// Repeat the pixels `far` back for `length` pixels.
+@inline(always)
+@overflow(wrap)
+priv fn repeat(mut out: [u32], i: u64, far: u64, length: u64) {
+    let k = i
+    let end = i + length
+    if far >= 4 {
+        while k + 4 <= end { std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(out, k - far), mut out, k); k += 4 }
+    } else if far == 1 {
+        let p = out[i - 1]
+        while k < end { out[k] = p; k += 1 }
+        return
+    }
+    while k < end { out[k] = out[k - far]; k += 1 }
+}
+
 /// Read `w` x `h` pixels. `main` is set for the picture itself, which may use several groups of codes.
 @overflow(wrap)
-priv fn read_pixels(mut s: Source, data: [u8], w: u64, h: u64, main: bool) -> Vec<u32> fails { Broken } {
+priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool) -> Vec<u32> fails { Broken } {
+    // A copy stays in registers.
+    let s = from
     let cache_bits: u64 = 0
     if take(mut s, data, 1) == 1 {
         cache_bits = take(mut s, data, 4).to_u64()
@@ -195,6 +239,9 @@ priv fn read_pixels(mut s: Source, data: [u8], w: u64, h: u64, main: bool) -> Ve
         starts.push(tables.len())
         if !read_code(mut s, data, if k == 0 { green } else if k == 4 { 40 } else { 256 }, mut tables) || ran_out(s) { fail Broken { at: s.at } }
     } }
+    let whole: Vec<u64> = Vec.with_capacity(groups * 256)
+    for k in 0..groups { whole_pixels(tables.view_of(), starts.view_of()[k * 5..k * 5 + 4], mut whole) }
+    let pixels = whole.view_of()
     let cache: Vec<u32> = Vec.filled(1 << cache_bits, 0u32)
     let places = near_places()
     let n = w * h
@@ -206,16 +253,32 @@ priv fn read_pixels(mut s: Source, data: [u8], w: u64, h: u64, main: bool) -> Ve
     let y: u64 = 0
     let cached: u64 = 0
     let g: u64 = 0
+    // Where the tables of the group in use start.
+    let now = [starts[0], starts[1], starts[2], starts[3], starts[4]]
     let mask: u64 = if tile > 0 { (1 << tile) - 1 } else { 0xffffffffffffffff }
     while i < n {
-        if (x & mask) == 0 && which.len() > 0 { g = which[(y >> tile) * across + (x >> tile)].to_u64() * 5 }
+        if (x & mask) == 0 && which.len() > 0 {
+            g = which[(y >> tile) * across + (x >> tile)].to_u64()
+            for k in 0..5u64 { now[k] = starts[g * 5 + k] }
+        }
         fill(mut s, data)
-        let v = symbol(mut s, t, starts[g])
+        let quick = pixels[(g << 8) + (s.held & 255)]
+        if quick != 0 {
+            let l = (quick >> 32) & 255
+            s.held >>= l
+            s.count -= l
+            out[i] = (quick & 0xffffffff).to_u32()
+            i += 1
+            x += 1
+            if x == w { x = 0; y += 1; if ran_out(s) { fail Broken { at: s.at } } }
+            continue
+        }
+        let v = symbol(mut s, t, now[0])
         if v < 256 {
-            let r = symbol(mut s, t, starts[g + 1])
+            let r = symbol(mut s, t, now[1])
             fill(mut s, data)
-            let b = symbol(mut s, t, starts[g + 2])
-            let a = symbol(mut s, t, starts[g + 3])
+            let b = symbol(mut s, t, now[2])
+            let a = symbol(mut s, t, now[3])
             out[i] = ((a << 24) | (r << 16) | (v << 8) | b).to_u32()
             i += 1
             x += 1
@@ -235,7 +298,7 @@ priv fn read_pixels(mut s: Source, data: [u8], w: u64, h: u64, main: bool) -> Ve
         }
         let length = stretch(mut s, data, v - 256)
         fill(mut s, data)
-        let code = stretch(mut s, data, symbol(mut s, t, starts[g + 4]))
+        let code = stretch(mut s, data, symbol(mut s, t, now[4]))
         let far = code - 120
         if code <= 120 {
             let p = places[code - 1].to_u64()
@@ -243,13 +306,17 @@ priv fn read_pixels(mut s: Source, data: [u8], w: u64, h: u64, main: bool) -> Ve
             far = if d > (p & 15) { d - (p & 15) } else { 1 }
         }
         if far > i || length > n - i { fail Broken { at: s.at } }
-        for k in i..i + length { out[k] = out[k - far] }
+        repeat(mut out, i, far, length)
         i += length
         x += length
         while x >= w { x -= w; y += 1 }
-        if i < n && which.len() > 0 { g = which[(y >> tile) * across + (x >> tile)].to_u64() * 5 }
+        if i < n && which.len() > 0 {
+            g = which[(y >> tile) * across + (x >> tile)].to_u64()
+            for k in 0..5u64 { now[k] = starts[g * 5 + k] }
+        }
     }
     if ran_out(s) { fail Broken { at: s.at } }
+    from = s
     px
 }
 
@@ -260,52 +327,122 @@ priv fn plus(a: u32, b: u32) -> u32 { (((a & 0xff00ff00) + (b & 0xff00ff00)) & 0
 @overflow(wrap)
 priv fn mean(a: u32, b: u32) -> u32 { (((a ^ b) & 0xfefefefe) >> 1) + (a & b) }
 
+/// One in each of four 16-bit lanes.
+const ONES: u64 = 0x0001000100010001
+
+/// The bytes of a pixel, each in a lane of its own, and back.
 @inline(always)
 @overflow(wrap)
-priv fn part(p: u32, shift: u32) -> i32 { ((p >> shift) & 255).to_i32() }
-
+priv fn apart4(p: u32) -> u64 {
+    let v = (p.to_u64() | (p.to_u64() << 16)) & 0x0000ffff0000ffff
+    (v | (v << 8)) & 0x00ff00ff00ff00ff
+}
+@inline(always)
 @overflow(wrap)
-priv fn guess(mode: u32, l: u32, t: u32, tr: u32, tl: u32) -> u32 {
-    if mode == 1 { return l }
-    if mode == 2 { return t }
-    if mode == 3 { return tr }
-    if mode == 4 { return tl }
-    if mode == 5 { return mean(mean(l, tr), t) }
-    if mode == 6 { return mean(l, tl) }
-    if mode == 7 { return mean(l, t) }
-    if mode == 8 { return mean(tl, t) }
-    if mode == 9 { return mean(t, tr) }
-    if mode == 10 { return mean(mean(l, tl), mean(t, tr)) }
-    if mode == 11 {
-        let d: i32 = 0
-        for k in 0..4u32 {
-            let c = part(tl, k * 8)
-            let a = part(t, k * 8) - c
-            let b = part(l, k * 8) - c
-            d += (if a < 0 { 0 - a } else { a }) - (if b < 0 { 0 - b } else { b })
-        }
-        // The pixel above left tells which way the colours change less.
-        return if d < 0 { l } else { t }
-    }
-    let out: u32 = 0
-    if mode == 12 {
-        for k in 0..4u32 { out |= clip(part(l, k * 8) + part(t, k * 8) - part(tl, k * 8)).to_u32() << (k * 8) }
-        return out
-    }
-    if mode == 13 {
-        let m = mean(l, t)
-        for k in 0..4u32 { let v = part(m, k * 8); out |= clip(v + (v - part(tl, k * 8)) / 2).to_u32() << (k * 8) }
-        return out
-    }
-    0xff000000
+priv fn together4(v: u64) -> u32 {
+    let a = (v | (v >> 8)) & 0x0000ffff0000ffff
+    ((a | (a >> 16)) & 0xffffffff).to_u32()
 }
 
+/// How far the bytes of two pixels are apart, all four added up.
 @inline(always)
 @overflow(wrap)
-priv fn mixed(factor: u32, colour: u32) -> u32 {
-    let f = ((factor & 255) ^ 128).to_i32() - 128
-    let c = ((colour & 255) ^ 128).to_i32() - 128
-    ((f * c) >> 5).to_u32() & 255
+priv fn steps4(a: u64, b: u64) -> u64 {
+    let d = a + ONES * 256 - b
+    let less = ((d >> 8) & ONES) ^ ONES
+    (((d ^ (less * 511)) + less - ONES * 256) * ONES) >> 48
+}
+
+/// Undo a predictor for the pixels from `i` to `end`, which are in one row and none of them in the
+/// first row or column of the picture.
+@overflow(wrap)
+priv fn unguess(mode: u32, mut out: [u32], i: u64, end: u64, w: u64) {
+    let k = i
+    if mode == 2 || mode == 3 || mode == 4 || mode == 8 || mode == 9 {
+        // These only look at the row above, so four pixels go at once.
+        let a = if mode == 3 || mode == 9 { w - 1 } else if mode == 4 || mode == 8 { w + 1 } else { w }
+        let b = if mode == 8 || mode == 9 { w } else { a }
+        let low = std.simd.u32x4.splat(0xff00ff)
+        let high = std.simd.u32x4.splat(0xff00ff00)
+        let even = std.simd.u32x4.splat(0xfefefefe)
+        let one = std.simd.u32x4.splat(1)
+        while k + 4 <= end {
+            let p = std.simd.u32x4.load_slice(out, k)
+            let c = std.simd.u32x4.load_slice(out, k - a)
+            let d = std.simd.u32x4.load_slice(out, k - b)
+            let m = (((c ^ d) & even) >> one) + (c & d)
+            std.simd.u32x4.store_slice((((p & high) + (m & high)) & high) | (((p & low) + (m & low)) & low), mut out, k)
+            k += 4
+        }
+        while k < end { out[k] = plus(out[k], mean(out[k - a], out[k - b])); k += 1 }
+        return
+    }
+    let l = out[k - 1]
+    if mode == 1 { while k < end { l = plus(out[k], l); out[k] = l; k += 1 }; return }
+    if mode == 5 { while k < end { l = plus(out[k], mean(mean(l, out[k - w + 1]), out[k - w])); out[k] = l; k += 1 }; return }
+    if mode == 6 { while k < end { l = plus(out[k], mean(l, out[k - w - 1])); out[k] = l; k += 1 }; return }
+    if mode == 7 { while k < end { l = plus(out[k], mean(l, out[k - w])); out[k] = l; k += 1 }; return }
+    if mode == 10 { while k < end { l = plus(out[k], mean(mean(l, out[k - w - 1]), mean(out[k - w], out[k - w + 1]))); out[k] = l; k += 1 }; return }
+    if mode == 11 {
+        let tl = out[k - w - 1]
+        while k < end {
+            let t = out[k - w]
+            // The pixel above left tells which way the colours change less. Often it is the same as one of them.
+            let g = if t == tl { l } else if l == tl { t } else {
+                let c = apart4(tl)
+                if steps4(apart4(t), c) < steps4(apart4(l), c) { l } else { t }
+            }
+            l = plus(out[k], g)
+            out[k] = l
+            tl = t
+            k += 1
+        }
+        return
+    }
+    if mode == 12 || mode == 13 {
+        let own = apart4(l)
+        let before = out[k - w - 1]
+        let tl = apart4(before)
+        while k < end {
+            let above = out[k - w]
+            if out[k] == 0 && above == before {
+                // Nothing changes along flat pixels, unless the mean of two different ones is asked for.
+                if mode == 12 || together4(own) == above { out[k] = together4(own); k += 1; continue }
+            }
+            before = above
+            let t = apart4(above)
+            let v = if mode == 12 { own + t + ONES * 256 - tl } else {
+                let m = ((own + t) >> 1) & (ONES * 255)
+                // Half the difference, rounded towards zero.
+                let d = m + ONES * 512 - tl
+                m + (((d + (((d >> 9) & ONES) ^ ONES)) >> 1) & (ONES * 511))
+            }
+            // 256 stands for 0 here: below it a byte is 0, and 255 from 512 on.
+            let g = (v & (((v >> 8) & ONES) * 255)) | (((v >> 9) & ONES) * 255)
+            own = (apart4(out[k]) + g) & (ONES * 255)
+            out[k] = together4(own)
+            tl = t
+            k += 1
+        }
+        return
+    }
+    while k < end { out[k] = plus(out[k], 0xff000000); k += 1 }
+}
+
+/// Undo the colour mixing of the pixels in one row of a tile.
+@overflow(wrap)
+priv fn unmix(m: u32, mut out: [u32]) {
+    let red_of = ((m & 255) ^ 128).to_i32() - 128
+    let blue_of = (((m >> 8) & 255) ^ 128).to_i32() - 128
+    let blue_too = (((m >> 16) & 255) ^ 128).to_i32() - 128
+    let n = out.len()
+    for i in 0..n {
+        let p = out[i]
+        let g = (p << 16).to_i32() >> 24
+        let r = ((p >> 16).to_i32() + ((red_of * g) >> 5)) & 255
+        let b = (p.to_i32() + ((blue_of * g) >> 5) + ((blue_too * ((r ^ 128) - 128)) >> 5)) & 255
+        out[i] = (p & 0xff00ff00) | (r << 16 | b).to_u32()
+    }
 }
 
 priv struct Change { kind: u32, bits: u64, w: u64, data: Vec<u32> }
@@ -347,26 +484,40 @@ priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64) -> Vec<u32> fails
         let bits = changes[k].bits
         let cw = changes[k].w
         if kind == 2 {
-            for i in 0..px.len() { let p = px[i]; let g = (p >> 8) & 255; px[i] = (p & 0xff00ff00) | (((p & 0xff00ff) + (g << 16 | g)) & 0xff00ff) }
+            let out = px.view_of_mut()
+            for i in 0..out.len() { let p = out[i]; let g = (p >> 8) & 255; out[i] = (p & 0xff00ff00) | (((p & 0xff00ff) + (g << 16 | g)) & 0xff00ff) }
         } else if kind == 1 {
             let across = (cw + (1 << bits) - 1) >> bits
             let out = px.view_of_mut()
-            for y in 0..h { for x in 0..cw {
-                let m = c[(y >> bits) * across + (x >> bits)]
-                let p = out[y * cw + x]
-                let r = ((p >> 16) + mixed(m, p >> 8)) & 255
-                let b = (p + mixed(m >> 8, p >> 8) + mixed(m >> 16, r)) & 255
-                out[y * cw + x] = (p & 0xff00ff00) | (r << 16) | b
-            } }
+            for y in 0..h {
+                let x: u64 = 0
+                while x < cw {
+                    let m = c[(y >> bits) * across + (x >> bits)]
+                    let end = ((x >> bits) + 1) << bits
+                    if end > cw { end = cw }
+                    if m & 0xffffff != 0 { unmix(m, mut out[y * cw + x..y * cw + end]) }
+                    x = end
+                }
+            }
         } else if kind == 0 {
             let across = (cw + (1 << bits) - 1) >> bits
             let out = px.view_of_mut()
-            for y in 0..h { for x in 0..cw {
-                let i = y * cw + x
-                let g = if y == 0 { if x == 0 { 0xff000000u32 } else { out[i - 1] } } else if x == 0 { out[i - cw] }
-                    else { guess((c[(y >> bits) * across + (x >> bits)] >> 8) & 15, out[i - 1], out[i - cw], out[i - cw + 1], out[i - cw - 1]) }
-                out[i] = plus(out[i], g)
-            } }
+            out[0] = plus(out[0], 0xff000000)
+            for x in 1..cw { out[x] = plus(out[x], out[x - 1]) }
+            for y in 1..h {
+                let row = y * cw
+                out[row] = plus(out[row], out[row - cw])
+                let x: u64 = 1
+                while x < cw {
+                    // As far as the predictor stays the same.
+                    let mode = (c[(y >> bits) * across + (x >> bits)] >> 8) & 15
+                    let end = ((x >> bits) + 1) << bits
+                    while end < cw && (c[(y >> bits) * across + (end >> bits)] >> 8) & 15 == mode { end += 1 << bits }
+                    if end > cw { end = cw }
+                    unguess(mode, mut out, row + x, row + end, cw)
+                    x = end
+                }
+            }
         } else {
             let from = (cw + (1 << bits) - 1) >> bits
             let each: u64 = 8 >> bits

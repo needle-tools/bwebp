@@ -70,17 +70,16 @@ const PICK: [u8; 256] = [
 
 @inline(always)
 @overflow(wrap)
-priv fn pick(three: simd<u8, 16>, two: simd<u8, 16>, at: u64) -> simd<u8, 16> {
+priv fn pick(three: simd<u8, 16>, two: simd<u8, 16>, table: [u8; 256], at: u64) -> simd<u8, 16> {
     // Indices past the end of a table give 0, so each lookup only answers for its own.
-    let i = load(PICK, at)
+    let i = load(table, at)
     std.simd.u8x16.swizzle(three, i) | std.simd.u8x16.swizzle(two, i ^ splat(16u8))
 }
 
-/// All ten predictions of the 4x4 block at `at`, side by side: 16 bytes for each pixel, one for each
-/// predictor.
+/// The averages of three neighbours and of two along the edge of the 4x4 block at `at`.
 @inline(always)
 @overflow(wrap)
-priv fn predict_small(px: [u8], at: u64, mut to: [u8; 256]) {
+priv fn averages(px: [u8], at: u64) -> (simd<u8, 16>, simd<u8, 16>) {
     let up = at - SPAN8
     let edge = [0u8; 16]
     edge[0] = px[at + 95]
@@ -99,11 +98,21 @@ priv fn predict_small(px: [u8], at: u64, mut to: [u8; 256]) {
     let two = (a | b) - (((a ^ b) >> one) & splat(127u8))
     let far = (a & c) + (((a ^ c) >> one) & splat(127u8))
     let three = (far | b) - (((far ^ b) >> one) & splat(127u8))
-    for p in 0..16u64 { std.simd.u8x16.store(pick(three, two, p * 16), mut to, p * 16) }
+    (three, two)
+}
+
+/// All ten predictions of the 4x4 block at `at`, side by side: 16 bytes for each pixel, one for each
+/// predictor.
+@inline(always)
+@overflow(wrap)
+priv fn predict_small(px: [u8], at: u64, mut to: [u8; 256]) {
+    let up = at - SPAN8
+    let (three, two) = averages(px, at)
+    for p in 0..16u64 { std.simd.u8x16.store(pick(three, two, PICK, p * 16), mut to, p * 16) }
     let sum: u32 = 4
-    for i in 0..4u64 { sum += edge[1 + i].to_u32() + edge[6 + i].to_u32() }
+    for i in 0..4u64 { sum += px[at + i * SPAN8 - 1].to_u32() + px[up + i].to_u32() }
     let mean = (sum >> 3).to_u8()
-    let corner = edge[5].to_i32()
+    let corner = px[up - 1].to_i32()
     for y in 0..4u64 {
         let d = px[at + y * SPAN8 - 1].to_i32() - corner
         for x in 0..4u64 {
