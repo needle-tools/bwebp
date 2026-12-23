@@ -47,7 +47,7 @@ priv struct Effort {
 priv fn effort_of(level: u32) -> Effort {
     if level == 0 { return Effort { first: 1, depth: 2, good: 32, long: 32, hard: false, patient: false, again: 0, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
     if level == 1 { return Effort { first: 3, depth: 8, good: 32, long: 128, hard: false, patient: false, again: 1, calm: 4, rows: 2, groups: 20, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
-    Effort { first: 3, depth: 32, good: 32, long: 250, hard: false, patient: true, again: 2, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2, small: 524288, square: 4 }
+    Effort { first: 3, depth: 32, good: 32, long: 250, hard: false, patient: true, again: 2, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 1, small: 524288, square: 4 }
 }
 
 @derive(Copy)
@@ -1197,7 +1197,7 @@ priv fn one_mode(tb: u64, logs: [u32], given: [u8], w: u64, h: u64, green: u32) 
 priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [u32], logs: [u32], given: Effort, way: Way) -> Made {
     let n = w * h
     let effort = given
-    if way.indexed && given.again == 1 { effort.patient = true; effort.depth = 8 }
+    if way.indexed && given.again == 1 { effort.patient = true; effort.depth = 2 }
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
     let tiles = tw * ((h + side - 1) >> tb)
@@ -1265,7 +1265,7 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
             }
         } else {
             // Predicted pixels rarely repeat for long, so further places in a chain are no better.
-            let near: u64 = if given.again == 1 { 2 } else { effort.depth }
+            let near: u64 = if given.again == 1 { 2 } else if given.again > 1 { 8 } else { effort.depth }
             guess_prices(logs, held, w, h, mut price)
             sample_prices(tb, logs, held, w, h, 6, 16, false, effort.hard, modes.view_of(), mut price, mut room[0..slots], mut tokens)
             made = if given.again == 0 && way.small && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) }
