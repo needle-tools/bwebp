@@ -177,14 +177,18 @@ priv fn find(px: [u8], n: u64, w: u64, i: u64, depth: u64, price: [u32], cache: 
     let most = if n - i < MAX_LENGTH { n - i } else { MAX_LENGTH }
     let p = pixel(px, i)
     let best = Match { length: 0, code: 0, score: 0 }
+    let like_left = i > 0 && pixel(px, i - 1) == p
+    let like_above = i >= w && pixel(px, i - w) == p
+    let at: u64 = if most < 4 || depth == 0 { 0 } else { heads[hash4(px, i) & (heads.len() - 1)].to_u64() }
+    if !like_left && !like_above && at == 0 { return best }
     let sums = Sums { at: [0u64; 33], known: 0 }
-    if i > 0 && pixel(px, i - 1) == p {
+    if like_left {
         let l = same(px, i, i - 1, most)
         let v = worth(px, i, l, price, cache, mut sums)
         let c = copy_price(l, 2, price)
         if v > c { best = Match { length: l, code: 2, score: v - c } }
     }
-    if i >= w && pixel(px, i - w) == p {
+    if like_above {
         let l = same(px, i, i - w, most)
         if l >= best.length {
             let v = worth(px, i, l, price, cache, mut sums)
@@ -192,9 +196,8 @@ priv fn find(px: [u8], n: u64, w: u64, i: u64, depth: u64, price: [u32], cache: 
             if v > best.score + c { best = Match { length: l, code: 1, score: v - c } }
         }
     }
-    if best.length >= 64 || most < 4 || depth == 0 { return best }
+    if best.length >= 64 || at == 0 { return best }
     let first = pair(px, i)
-    let at = heads[hash4(px, i) & (heads.len() - 1)].to_u64()
     let left = depth
     while left > 0 && at > 0 {
         left -= 1
