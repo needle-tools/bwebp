@@ -185,7 +185,7 @@ priv fn read_picture_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tas
     let c = chunks_of(data)?
     if c.lossless { return read_lossless_wide(data[c.at..c.end], w, h)? }
     if c.alpha_end == 0 { return read_lossy_wide(data[c.at..c.end], w, h)? }
-    if w * h < 40000 { return read_picture(data, w, h)? }
+    if w * h < 100000 { return read_picture(data, w, h)? }
     // Alpha is a picture of its own.
     let (alpha, read) = scope {
         let task = fork { try read_alpha(data[c.alpha..c.alpha_end], w, h) }
