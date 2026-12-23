@@ -13,6 +13,10 @@ def picture(kind, w, h, r):
     n = w * h
     if kind == 'noise':
         return r.randbytes(n * 4)
+    if kind.startswith('colours'):  # exactly around the limits of VP8L's palettes
+        k = int(kind[7:])
+        shades = [bytes((i * 7 % 256, i // 2, 255 - i % 256, 255 if i % 5 else i % 256)) for i in range(k)]
+        return b''.join(shades[i % k if i < k else r.randrange(k) if i % 3 else i // 64 % k] for i in range(w * h))
     if kind == 'flat':
         return bytes([r.randrange(256) for _ in range(4)]) * n
     if kind == 'few':  # a handful of colours, some of them transparent
@@ -64,6 +68,8 @@ sizes = [(w, h) for w in (1, 2, 3, 4, 5, 7, 8, 9, 33) for h in (1, 2, 3, 5, 9, 3
 sizes += [(64, 64), (65, 63), (300, 200), (257, 700), (16384, 2), (2, 16384), (16384, 1), (1, 16384)]
 with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(6) as pool:
     jobs = [(k, w, h, b, e, w * 7 + h, folder) for k in kinds for w, h in sizes for b in (False, True) for e in (0, 1, 2)]
+    jobs += [(f'colours{k}', w, h, b, e, k, folder) for k in (1, 2, 3, 4, 5, 16, 17, 255, 256, 257)
+             for w, h in ((33, 9), (300, 200), (1001, 600)) for b in (False, True) for e in (0, 1, 2)]
     bad = [x for x in pool.map(check, jobs) if x]
 print('\n'.join(bad[:20]))
 print(f'{len(jobs) - len(bad)} of {len(jobs)} round trips match')
