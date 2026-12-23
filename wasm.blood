@@ -1,0 +1,18 @@
+namespace bwebp
+
+/// Encode RGBA pixels into `out` and return how many bytes the VP8L bitstream takes. Returns 0
+/// when the sizes don't fit or `out` is too small; `WIDTH * HEIGHT * 5 + 65536` bytes always do.
+@export("bwebp_encode")
+@overflow(wrap)
+pub fn encode_into(rgba: [u8], w: u32, h: u32, exact: u32, mut out: [u8]) -> u32 {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { return 0 }
+    if rgba.len() != width * height * 4 { return 0 }
+    let made = encode(rgba, width, height, exact != 0)
+    let n = made.len()
+    if n > out.len() { return 0 }
+    let from = made.view_of()
+    for i in 0..n { out[i] = from[i] }
+    n.to_u32()
+}
