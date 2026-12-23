@@ -39,8 +39,10 @@ window.race = async (i) => {
     // The first run also pays for compiling, so the better of two counts.
     for (let k = 0; k < 2; k++) {
       const t = performance.now();
-      size = job().length;
-      best = Math.min(best, performance.now() - t);
+      // WebKit's clock only counts whole milliseconds, so short jobs are repeated.
+      let n = 0, took = 0;
+      do { size = job().length; n++; took = performance.now() - t; } while (took < 5);
+      best = Math.min(best, took / n);
     }
     return [best, size];
   });
