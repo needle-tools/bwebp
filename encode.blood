@@ -1378,6 +1378,8 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
 
     // Estimates are poor for small pictures, so try everything quickly and then do the best one well.
     let thorough = level > 1
+    // Predicted colours hardly ever do better than places in a palette in large flat pictures.
+    let even = thorough && colours.len() > 0 && n > 32768 && flat(held, w, h)
     let ways: Vec<Way> = []
     if colours.len() > 0 {
         for predict in 0..2u32 { ways.push(Way { tile: 4, green: NEVER, predict, mode: 0, indexed: true, small, last: false }) }
@@ -1385,6 +1387,7 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
     if thorough {
         for green in 0..(if colours.len() > 0 { 1u32 } else { 3 }) {
             if green != AFTER { ways.push(Way { tile: 4, green, predict: 0, mode: 0, indexed: false, small, last: false }) }
+            if even { continue }
             ways.push(Way { tile: 4, green, predict: 1, mode: 0, indexed: false, small, last: false })
             ways.push(Way { tile: 4, green, predict: 1, mode: one_mode(logs, held, w, h, green), indexed: false, small, last: false })
         }
@@ -1393,7 +1396,7 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
         let green = if colours.len() > 0 { NEVER } else { BEFORE }
         for predict in 0..2u32 { ways.push(Way { tile: 4, green, predict, mode: 0, indexed: false, small, last: false }) }
     }
-    if thorough { ways.push(Way { tile: 4, green: BEFORE, predict: 2, mode: 0, indexed: false, small, last: false }) }
+    if thorough && !even { ways.push(Way { tile: 4, green: BEFORE, predict: 2, mode: 0, indexed: false, small, last: false }) }
     let quick = effort_of(0)
     quick.calm = effort.calm
     quick.rows = 2
@@ -1436,8 +1439,9 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
         }
     }
     order.sort()
-    let close = (order[0] >> 8) * 104 / 100
-    let tries = if !thorough { 1u64 } else if n > 65536 { 2 } else { 4 }
+    // The best one is hardly ever another than the first, unless they are very close.
+    let close = (order[0] >> 8) * 1003 / 1000
+    let tries: u64 = if thorough { 2 } else { 1 }
     let chosen: Vec<Way> = []
     for k in 0..order.len() {
         if k == tries || order[k] >> 8 > close { break }
@@ -1639,7 +1643,7 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     if way.small && way.last && given.again > 1 {
         // See which tile size suits the Huffman groups.
         let best: Vec<u8> = []
-        for tile in 3..7u64 {
+        for tile in 3..6u64 {
             let c = Bits { out: b.out.clone(), at: b.at, acc: b.acc, used: b.used }
             effort.tile = tile
             write_picture(mut c, logs, tokens[0..made], w, h, bits, effort)
