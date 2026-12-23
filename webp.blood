@@ -3,7 +3,11 @@ namespace bwebp
 /// Stands for lossless where a quality from 0 to 100 is expected.
 pub const LOSSLESS: u32 = 101
 
-/// How to encode a picture or a frame. `exact` keeps the colour of fully transparent pixels, which
+/// The effort between 0 and 1. Lossy pictures take it for 0.
+pub const HALF: u32 = 50
+
+/// How to encode a picture or a frame. `effort` is 0, `HALF`, 1 or 2: how hard to try. Lossless pictures
+/// at 0 get by with one look at every pixel, which is many times quicker than 1. `exact` keeps the colour of fully transparent pixels, which
 /// only lossless pictures can.
 @derive(Copy)
 pub struct Options { quality: u32, effort: u32, exact: bool }
@@ -54,6 +58,7 @@ priv fn see_through(rgba: [u8]) -> bool {
 /// The chunks of one picture: `VP8L`, or `VP8 ` with an `ALPH` in front if it has any transparency.
 @overflow(wrap)
 priv fn picture(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8> {
+    if how.quality >= LOSSLESS && how.effort == 0 { return rapid(rgba, w, h, how.exact).view_of()[12..].to_vec() }
     let out = std.bytes.Bytes.with_capacity(1024)
     if how.quality >= LOSSLESS {
         put_chunk(mut out, "VP8L", encode(rgba, w, h, how.exact, how.effort).view_of())
@@ -61,7 +66,7 @@ priv fn picture(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8> {
     }
     let holes = see_through(rgba)
     if holes { put_alpha(mut out, rgba, w, h, how.effort) }
-    put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), how.effort, holes).view_of())
+    put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), if how.effort == HALF { 0 } else { how.effort }, holes).view_of())
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -70,7 +75,7 @@ priv fn picture(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8> {
 priv fn put_alpha(mut out: std.bytes.Bytes, rgba: [u8], w: u64, h: u64, effort: u32) {
     let alpha: Vec<u8> = Vec.filled(w * h * 4, 0u8)
     for i in 0..w * h { alpha[i * 4 + 1] = rgba[i * 4 + 3]; alpha[i * 4 + 3] = 255u8 }
-    let stream = encode(alpha.view_of(), w, h, true, effort)
+    let stream = encode(alpha.view_of(), w, h, true, if effort == 0 { HALF } else { effort })
     let kept = std.bytes.Bytes.with_capacity(stream.len())
     kept.push_byte(1u8)
     kept.push_bytes(stream.view_of()[5..stream.len()])
@@ -84,23 +89,24 @@ pub fn largest(how: Options) -> u64 { if how.quality >= LOSSLESS { MAX_SIDE } el
 @overflow(wrap)
 pub fn still(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8>
     requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
-    if how.quality >= LOSSLESS && how.effort == 9 { return rapid(rgba, w, h) }
+    if how.quality >= LOSSLESS && how.effort == 0 { return rapid(rgba, w, h, how.exact) }
     file_of(picture(rgba, w, h, how).view_of(), w, h)
 }
 
-/// The same file made by up to `threads` threads. Small pictures don't use more than one.
+/// The same file made by up to `threads` threads. Small pictures and lossless ones at effort 0
+/// don't use more than one.
 pub fn still_on(rgba: [u8], w: u64, h: u64, how: Options, threads: u64) -> Vec<u8> needs { std.tasks.Tasks }
     requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
     if threads < 2 { return still(rgba, w, h, how) }
     let out = std.bytes.Bytes.with_capacity(1024)
     if how.quality >= LOSSLESS {
-        if w * h < FEW_PIXELS { return still(rgba, w, h, how) }
+        if w * h < FEW_PIXELS || how.effort == 0 { return still(rgba, w, h, how) }
         put_chunk(mut out, "VP8L", encode_on(rgba, w, h, how.exact, how.effort, threads).view_of())
         return riff(out.view_of())
     }
     let holes = see_through(rgba)
     if holes { put_alpha(mut out, rgba, w, h, how.effort) }
-    put_chunk(mut out, "VP8 ", encode_lossy_on(rgba, w, h, how.quality.to_f32(), how.effort, holes, threads).view_of())
+    put_chunk(mut out, "VP8 ", encode_lossy_on(rgba, w, h, how.quality.to_f32(), if how.effort == HALF { 0 } else { how.effort }, holes, threads).view_of())
     file_of(out.view_of(), w, h)
 }
 
@@ -118,13 +124,13 @@ priv fn file_of(made: [u8], w: u64, h: u64) -> Vec<u8> {
 @overflow(wrap)
 priv fn probe(rgba: [u8], w: u64, h: u64) -> u64 {
     let rows = PROBE / 3 / w + 8
-    if rows * 4 > h { return encode(rgba, w, h, false, 0).len() }
+    if rows * 4 > h { return encode(rgba, w, h, false, HALF).len() }
     let some: Vec<u8> = Vec.with_capacity(rows * 3 * w * 4)
     for k in 0..3u64 {
         let top = (h - rows) * (k * 2 + 1) / 6
         some.push_bytes(rgba[top * w * 4..(top + rows) * w * 4])
     }
-    encode(some.view_of(), w, rows * 3, false, 0).len()
+    encode(some.view_of(), w, rows * 3, false, HALF).len()
 }
 
 /// Pixels to compare two versions of a frame by.
@@ -218,7 +224,7 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
     if blend {
         // Leaving pixels alone breaks up patterns, which can cost more than it saves. Parts of the frame
         // tell which is better.
-        let complete = if lossless && how.effort > 0 { part.clone() } else { [] }
+        let complete = if lossless && how.effort > 0 && how.effort != HALF { part.clone() } else { [] }
         // Lossy frames leave whole macroblocks alone, lossless ones single pixels.
         let size: u64 = if lossless { 1 } else { 16 }
         let across = (fw + size - 1) / size
@@ -250,7 +256,7 @@ pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> 
         }
         if lossless { kept = leave_out(before, now, w, left, top, fw, fh, mut part) }
         blend = kept
-        if lossless && how.effort > 0 && kept {
+        if lossless && how.effort > 0 && how.effort != HALF && kept {
             if probe(complete.view_of(), fw, fh) <= probe(part.view_of(), fw, fh) { part = move complete; blend = false }
         }
     }
@@ -280,12 +286,4 @@ pub fn animation(frames: [u8], w: u64, h: u64, loops: u32) -> Vec<u8> {
     out.push_u16_le((loops & 0xffff).to_u16())
     out.push_bytes(frames)
     riff(out.view_of())
-}
-
-priv fn rapid(rgba: [u8], w: u64, h: u64) -> Vec<u8> {
-    let p = paints_of(rgba, w * h, w)
-    if p.colours.len() > 0 { return rapid_paints(mut p, w, h) }
-    let opaque = !see_through(rgba)
-    let way = means_of(rgba, w, h)
-    if way.rare { rapid_photo(rgba, w, h, opaque, way) } else { rapid_flat(rgba, w, h, opaque, way) }
 }

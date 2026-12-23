@@ -67,9 +67,9 @@ kinds = ['noise', 'flat', 'few', 'smooth', 'text', 'sparse']
 sizes = [(w, h) for w in (1, 2, 3, 4, 5, 7, 8, 9, 33) for h in (1, 2, 3, 5, 9, 33)]
 sizes += [(64, 64), (65, 63), (300, 200), (257, 700), (16384, 2), (2, 16384), (16384, 1), (1, 16384)]
 with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(6) as pool:
-    jobs = [(k, w, h, b, e, w * 7 + h, folder) for k in kinds for w, h in sizes for b in (False, True) for e in (0, 1, 2)]
+    jobs = [(k, w, h, b, e, w * 7 + h, folder) for k in kinds for w, h in sizes for b in (False, True) for e in (0, 0.5, 1, 2)]
     jobs += [(f'colours{k}', w, h, b, e, k, folder) for k in (1, 2, 3, 4, 5, 16, 17, 255, 256, 257)
-             for w, h in ((33, 9), (300, 200), (1001, 600)) for b in (False, True) for e in (0, 1, 2)]
+             for w, h in ((33, 9), (300, 200), (1001, 600)) for b in (False, True) for e in (0, 0.5, 1, 2)]
     bad = [x for x in pool.map(check, jobs) if x]
 print('\n'.join(bad[:20]))
 print(f'{len(jobs) - len(bad)} of {len(jobs)} round trips match')

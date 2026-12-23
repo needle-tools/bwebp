@@ -560,3 +560,33 @@ priv fn finish_file(move b: Bits) -> Vec<u8> {
     std.bytes.store_u32_le(mut out.items, 16, size)
     move out
 }
+
+/// The pixels without the colour of those that can't be seen.
+@inline(never)
+@overflow(wrap)
+priv fn seen_only(rgba: [u8]) -> Vec<u8> {
+    let out = rgba.to_vec()
+    let n = rgba.len() / 4
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.u32x8.load(rgba, i * 4)
+        let gone = (v & std.simd.u32x8.splat(0xff000000u32)) == std.simd.u32x8.splat(0u32)
+        if gone.bitmask() != 0 { std.simd.u32x8.store(std.simd.u32x8.select(gone, std.simd.u32x8.splat(0u32), v), mut out, i * 4) }
+        i += 8
+    }
+    while i < n {
+        if rgba[i * 4 + 3] == 0u8 { for c in 0..3u64 { out[i * 4 + c] = 0u8 } }
+        i += 1
+    }
+    out
+}
+
+/// Encode a picture as a whole file at effort 0.
+priv fn rapid(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8> {
+    if !exact && see_through(rgba) { return rapid(seen_only(rgba).view_of(), w, h, true) }
+    let p = paints_of(rgba, w * h, w)
+    if p.colours.len() > 0 { return rapid_paints(mut p, w, h) }
+    let opaque = !see_through(rgba)
+    let way = means_of(rgba, w, h)
+    if way.rare { rapid_photo(rgba, w, h, opaque, way) } else { rapid_flat(rgba, w, h, opaque, way) }
+}
