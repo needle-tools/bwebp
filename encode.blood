@@ -1039,12 +1039,15 @@ priv fn guess_way(logs: [u32], px: [u8], w: u64, h: u64) -> Way {
     let predicted = [0u32; 2112]
     let both = [0u32; 2112]
     let step = h / 48 + 1
-    let y: u64 = 1
+    // In a single row or column, the pixel before stands for both neighbours.
+    let near: u64 = if w > 1 { 1 } else { w }
+    let up = if h > 1 { w } else { 1 }
+    let y: u64 = if h > 1 { 1 } else { 0 }
     while y < h {
-        for i in y * w + 1..(y + 1) * w {
+        for i in y * w + (if w > 1 { 1u64 } else { 0 })..(y + 1) * w {
             let p = pixel(px, i)
-            let left = pixel(px, i - 1)
-            let above = pixel(px, i - w)
+            let left = pixel(px, i - near)
+            let above = pixel(px, i - up)
             if p == left || p == above { continue }
             count_token(p.to_u64(), mut plain)
             let g = (p >> 8) & 255
@@ -1060,6 +1063,52 @@ priv fn guess_way(logs: [u32], px: [u8], w: u64, h: u64) -> Way {
     let best: u64 = 0
     for k in 1..4u64 { if sizes[k] < sizes[best] { best = k } }
     Way { tile: 4, green: if best & 1 == 0 { NEVER } else { BEFORE }, predict: if best < 2 { 0 } else { 1 }, mode: 0, indexed: false, small: true, last: true }
+}
+
+/// How to encode a picture with a palette of more than 16 colours, `places`, judged like in `guess_way`:
+/// as places in the palette, as predicted places, or as predicted colours, which then may do without green.
+@overflow(wrap)
+priv fn guess_palette(logs: [u32], px: [u8], places: [u8], w: u64, h: u64, colours: u64) -> Way {
+    let plain = [0u32; 2112]
+    let moved = [0u32; 2112]
+    let greenless = [0u32; 2112]
+    let predicted = [0u32; 2112]
+    let step = h / 64 + 1
+    let left: u64 = if w > 1 { 1 } else { w }
+    let up = if h > 1 { w } else { 1 }
+    let y: u64 = if h > 1 { 1 } else { 0 }
+    while y < h {
+        for i in y * w + (if w > 1 { 1u64 } else { 0 })..(y + 1) * w {
+            let p = pixel(px, i)
+            let a = pixel(px, i - left)
+            let b = pixel(px, i - up)
+            if p == a || p == b { continue }
+            let q = pixel(places, i)
+            count_token(q.to_u64(), mut plain)
+            count_token(minus(q, halfway(pixel(places, i - left), pixel(places, i - up))).to_u64(), mut moved)
+            let r = minus(p, halfway(a, b))
+            count_token(r.to_u64(), mut predicted)
+            let g = (r >> 8) & 255
+            count_token(minus(r, g | (g << 16)).to_u64(), mut greenless)
+        }
+        y += step
+    }
+    let table = colours * 7168
+    let tiles = ((w >> 4) + 1) * ((h >> 4) + 1) * 768
+    let sizes = [whole_size(logs, mut plain, step) + table, whole_size(logs, mut moved, step) + table + tiles, whole_size(logs, mut predicted, step) + tiles, whole_size(logs, mut greenless, step) + tiles]
+    let best: u64 = 0
+    for k in 1..4u64 { if sizes[k] < sizes[best] { best = k } }
+    if best > 0 && sizes[best] * 20 > sizes[0] * 19 { best = 0 }
+    Way { tile: 4, green: if best == 3 { BEFORE } else { NEVER }, predict: if best > 0 { 1 } else { 0 }, mode: 0, indexed: best < 2, small: true, last: true }
+}
+
+/// The size of what `counts` describes if it is `times` as much. The codes stay the same.
+@overflow(wrap)
+priv fn whole_size(logs: [u32], mut counts: [u32; 2112], times: u64) -> u64 {
+    let once = size_of(logs, counts)
+    if times == 1 { return once }
+    for i in 0..TABLE { counts[i] *= 2 }
+    once + (size_of(logs, counts) - once) * (times - 1)
 }
 
 /// Whether most pixels are like the one to the left or above, judged by every eighth row.
@@ -1123,10 +1172,13 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
     let pack = packing(colours.len())
     let across = (w + (1 << pack) - 1) >> pack
     let places: Vec<u8> = if colours.len() > 0 { indexed(palette.found.view_of(), palette.sorted, w, h, colours.len()) } else { [] }
-    // With so few colours only unusual pictures do better without the palette. Those are
-    // textures, large enough for trying to be quick.
-    if colours.len() > 0 && (!small || level == 0 || level == 1 && (n <= 65536 || flat(held, w, h))) {
-        return attempt(effort.square, start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }).file
+    if colours.len() > 0 && (!small || level < 2) {
+        // Many colours that change little, as in grey photos, are better predicted.
+        let way = if level == 0 || colours.len() <= 16 { Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true } }
+            else { guess_palette(logs, held, places.view_of(), w, h, colours.len()) }
+        way.small = small
+        if way.indexed { return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, way).file }
+        return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, way).file
     }
     if !small { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }).file }
     if level == 0 { return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, guess_way(logs, held, w, h)).file }
@@ -1294,7 +1346,9 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
         bits_put(mut b, 1, 1)
         bits_put(mut b, 2, 2)
     }
-    let predicted = if way.mode > 0 { for t in 0..tiles { modes[t] = way.mode.to_u8() }; tiles }
+    // A single row or column is always predicted from the pixel before.
+    let predicted = if w == 1 || h == 1 { if way.predict > 0 { tiles } else { 0 } }
+        else if way.mode > 0 { for t in 0..tiles { modes[t] = way.mode.to_u8() }; tiles }
         else { choose_modes(tb, held, w, h, raw.view_of(), effort.rows, late, mut modes.view_of_mut()) }
     if predicted == 0 {
         if copied {
