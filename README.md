@@ -1,125 +1,174 @@
 # 🩸 bwebp
 
-**Lossless WebP, rewritten in [Blood](https://github.com/anomalyco/blood).** Yes, really. It's 7× faster than libwebp on full-screen screenshots, its files are smaller, and it needs less than half the memory.
+**A WebP encoder written from scratch in [Blood](https://github.com/anomalyco/blood).** Lossless, lossy, alpha and animation, as a command-line tool and 250 KB of WebAssembly with no imports.
 
-libwebp's slowest setting took **146 seconds** to squeeze our 14 test pictures. bwebp's took **3.5 seconds** and landed within 0.7% of the size. We checked that one twice.
+Against libwebp 1.6.0, both native, both on one thread, both at their default effort:
 
-- **120 KB of WebAssembly**, with no imports. The libwebp build we raced is 281 KB.
-- **Every pixel survives.** 786 encodings of libwebp's own test files, read back by four independent decoders: 786 correct.
-- **MIT licensed.** Fork it, ship it, feed it screenshots.
-
-## The numbers
-
-14 pictures of 3024 × 1964 pixels, encoded in WebKit on an M2 Max. Eleven are real web pages, from code to maps to photo galleries, and three are synthetic. The opponent is libwebp's WebAssembly build without SIMD.
-
-| | Time | Size |
+| | Time | File size |
 | --- | --- | --- |
-| **bwebp, effort 0** | **1.3 s** | **17.5 MB** |
-| libwebp, method 0, quality 0 (its fastest) | 2.1 s | 25.9 MB |
-| **bwebp, effort 1** (default) | **2.2 s** | **16.4 MB** |
-| **bwebp, effort 2** | **3.9 s** | **16.2 MB** |
-| libwebp, method 2, quality 55 | 15.6 s | 16.8 MB |
+| **Lossless**, 2,847 pictures | **4.5× faster** | 1.2% larger |
+| **Lossy**, 275 pictures | **1.6× faster** | **8.0% smaller** at the same visual quality |
 
-One picture at a time, with bwebp's default against method 2, quality 55:
+Yes, we rewrote a 15-year-old C library in a language that is at version 0.0.19. It went better than it had any right to.
 
-| Picture | bwebp | libwebp | |
+## Lossless
+
+The pictures are the [QOI benchmark suite](https://qoiformat.org/benchmark/): 2,848 PNGs of photos, icons, textures, game screenshots and web pages, 1.3 gigapixels in total. One web page is taller than WebP allows, so 2,847 count. Every bwebp file was decoded with libwebp and compared with the original, and all of them match.
+
+| | Processor time | Total size |
+| --- | --- | --- |
+| **bwebp, effort 0** | **40 s** | 106.2% |
+| libwebp `-m 0 -q 0`, its fastest | 43 s | 119.2% |
+| **bwebp, effort 1** (default) | **125 s** | 101.2% |
+| **bwebp, effort 2** | **266 s** | 100.2% |
+| libwebp `-m 4 -q 75` (default) | 564 s | 100% |
+
+libwebp's slowest setting, `-m 6 -q 100`, only ran on every 20th picture: 545 s for 143 pictures. Effort 2 took 13 s for the same ones, with files 2.9% larger.
+
+It depends a lot on the picture. This is effort 1 against libwebp's default:
+
+| Pictures | | Time | Size |
 | --- | --- | --- | --- |
-| Documentation page | 93 ms, 150 KB | 1,376 ms, 186 KB | **14.8× faster, 19% smaller** |
-| Photo gallery | 308 ms, 2,511 KB | 2,432 ms, 2,530 KB | **7.9× faster** |
-| Map | 336 ms, 5,592 KB | 2,822 ms, 5,584 KB | **8.4× faster** |
-| Code page | 83 ms, 106 KB | 225 ms, 106 KB | **2.7× faster** |
-| Encyclopedia article | 165 ms, 278 KB | 300 ms, 298 KB | **1.8× faster, 7% smaller** |
-| Book page, dense text | 129 ms, 172 KB | 191 ms, 181 KB | **1.5× faster, 5% smaller** |
+| Web pages | 13 | **13.2× faster** | **−1.8%** |
+| Photos, Tecnick | 100 | **9.1× faster** | **−1.3%** |
+| Cut-out photos with alpha | 187 | **8.1× faster** | +3.7% |
+| Plant textures | 60 | **5.7× faster** | +4.0% |
+| Icons, 512 px | 213 | **5.3× faster** | +5.5% |
+| Icons, 64 px | 213 | **4.8× faster** | +5.8% |
+| Photos, Wikipedia | 49 | **4.3× faster** | −0.4% |
+| Game screenshots | 618 | **3.2× faster** | +1.7% |
+| Photos, Kodak | 24 | **2.7× faster** | +0.9% |
+| Photo textures | 20 | **2.7× faster** | +3.3% |
+| Game textures, three packs | 1,350 | **2.6× faster** | +0.6% |
 
-WebAssembly memory after one picture, in a fresh module:
+## Lossy
 
-| Picture | bwebp, effort 2 | libwebp, method 2 |
+Smaller files are easy if nobody looks at them, so sizes are compared at the same [SSIMULACRA 2](https://github.com/cloudinary/ssimulacra2) score. The 275 pictures are the suite's photos and photo textures, every eighth game screenshot and the web pages up to 4,000 pixels tall, each at four qualities.
+
+| bwebp | Size against `cwebp -m 4` (default) | Size against `cwebp -m 6` (slowest) |
 | --- | --- | --- |
-| Code page | **50 MB** | 180 MB |
-| Photo gallery | **82 MB** | 216 MB |
-| Map | **114 MB** | 259 MB |
+| effort 0 | **−3.6%** | +0.5% |
+| **effort 1** (default) | **−8.0%** | **−4.2%** |
+| effort 2 | **−8.4%** | **−4.5%** |
 
-And the native builds, with everything turned up:
+| At quality 75 | Processor time |
+| --- | --- |
+| libwebp `-m 0` | 5.9 s |
+| **bwebp, effort 0** | 8.4 s |
+| **bwebp, effort 1** | 13.3 s |
+| libwebp `-m 4` | 21.2 s |
+| **bwebp, effort 2** | 24.4 s |
+| libwebp `-m 6` | 40.3 s |
 
-| | Time | Size |
+Two things to know. We tuned bwebp for SSIMULACRA 2, using 26 pictures from the same suite, and libwebp wasn't tuned for it. By PSNR, the older and blunter measure, those 26 come out about 1% smaller, not 8%. And the same quality number doesn't mean the same quality in both encoders.
+
+## Animation
+
+Frames store only what changed, losslessly or not. libwebp's `WebPAnimEncoder` is the opponent, at method 4 and quality 75. The set is small: 12 GIFs from Wikimedia Commons, up to 60 frames each, and 14 recordings we made by scrolling through the suite's web pages.
+
+| Effort 1 | Time | Size |
 | --- | --- | --- |
-| **bwebp, effort 2** | **3.5 s** | 16.2 MB |
-| libwebp 1.6.0, method 6, quality 100 | 146 s | 16.1 MB |
+| GIFs, lossless | 1.6× **slower** | +1.7% |
+| GIFs, lossy | **1.5× faster** | **−7.6%** |
+| Scrolling, lossless | **2.7× faster** | **−6.6%** |
+| Scrolling, lossy | **1.5× faster** | **−6.6%** |
 
-### Where libwebp still gets us
+## In the browser
 
-- **Small pictures.** On libwebp's 131 test files, most of them under 400 pixels wide, effort 2 makes smaller files on 114 but usually takes longer. Effort 1 is quicker on about half of them, and makes larger files on 58. The differences are mostly a few milliseconds and 1 to 3%; the worst file is 14% larger at effort 1 and 5% at effort 2.
-- **Pure noise.** Our synthetic noise picture comes out 0.5% larger at effort 2 and 2% at effort 1.
-- **Everything else WebP does.** bwebp only encodes lossless stills. No lossy, no animation, no decoding.
+Here the opponent is libwebp's WebAssembly build with SIMD, from `@jsquash/webp`, on every 20th picture of the suite.
+
+| 143 pictures | WebKit | Chrome | Size |
+| --- | --- | --- | --- |
+| **bwebp, lossless, effort 1** | **6.0 s** | **6.3 s** | 41.0 MB |
+| libwebp, lossless, method 4 | 24.9 s | 28.1 s | 40.5 MB |
+| **bwebp, lossy, quality 75** | **3.2 s** | **3.1 s** | 3.7 MB |
+| libwebp, lossy, quality 75 | 6.0 s | 6.3 s | 4.1 MB |
+
+Sizes are from WebKit; Chrome's are within 2%. For lossless, bwebp was faster on 110 of the 143 pictures in WebKit and 115 in Chrome.
+
+## Where libwebp still wins
+
+- **Lossless size on icons, cut-outs and textures.** 2 to 6% smaller than effort 1, and it makes the smaller file for two thirds of all pictures. Most of those differences are a few percent.
+- **Tiny pictures.** For 64-pixel icons, its fastest mode is about 6× quicker than ours.
+- **Lossless GIFs.** Faster and slightly smaller, as above.
+- **Quick and rough lossy.** `-m 0` is 1.4× faster than effort 0, with files about 30% larger.
+- **Age.** libwebp has been through more than a decade of other people's pictures. bwebp hasn't.
 
 ## Try it
 
 You need Blood 0.0.19 and, for WebAssembly, `wasm-ld`.
 
 ```sh
-./build.sh      # dist/bwebp and dist/bwebp.wasm
-dist/bwebp [--blend] [--effort=0|1|2] WIDTH HEIGHT IN.rgba OUT.webp
+./build.sh   # dist/bwebp, dist/bwebp.wasm and dist/bwebp.js
+dist/bwebp [--quality=0..100] [--effort=0|1|2] [--blend] [--frames=COUNT] [--ms=TIME] WIDTH HEIGHT IN.rgba OUT.webp
 ```
 
-`IN.rgba` holds plain RGBA bytes.
+`IN.rgba` holds plain RGBA bytes, one frame after the other.
 
-- `--effort`: 0 is the quickest, 1 the default, and 2 makes the smallest files.
-- `--blend`: fully transparent pixels lose their hidden color, which makes animation frames smaller.
+- `--quality`: makes the file lossy. Without it, every pixel survives.
+- `--effort`: 0 is the quickest, 1 the default, 2 makes the smallest files.
+- `--frames` and `--ms`: how many frames there are and how long each is shown.
+- `--blend`: lossless pictures lose the hidden color of fully transparent pixels, which makes them smaller.
 
-### In the browser
+In JavaScript:
 
 ```js
-const { instance } = await WebAssembly.instantiate(bytes, {});
-const e = instance.exports;
-e.__wasm_call_ctors();
+import { load } from './bwebp.js';
 
-function encode(rgba, width, height, exact = true, effort = 1) {
-  const room = rgba.length + 65536;
-  const at = e.blood_alloc(room, 16) >>> 0;
-  if (!at) throw new Error('Out of memory');
-  new Uint8Array(e.memory.buffer).set(rgba, at);
-  // Works in the buffer you hand it and leaves the result there.
-  const size = e.bwebp_encode(at, room, width, height, exact ? 1 : 0, effort) >>> 0;
-  const stream = new Uint8Array(e.memory.buffer).slice(at, at + size);
-  e.blood_free(at, room);
-  return stream; // the payload of a VP8L chunk
-}
+const bwebp = await load(); // fetches bwebp.wasm next to it
+const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
+
+const lossless = bwebp.encode(data, width, height);
+const lossy = bwebp.encode(data, width, height, { quality: 80 });
+
+const film = bwebp.animate(width, height, { quality: 80 });
+film.add(data, 100); // milliseconds
+film.add(nextFrame, 100);
+const animated = film.finish();
 ```
 
-You get a bare VP8L bitstream, ready to go into an animation frame. To make it a `.webp` file, add the RIFF and `VP8L` headers.
+All three are complete `.webp` files as `Uint8Array`. WebAssembly memory never shrinks, so if you encode rarely, drop the encoder afterwards and load it again next time.
 
-WebAssembly memory never shrinks. If you encode rarely, drop the instance afterwards and make a new one next time.
-
-## Does it really work?
-
-We didn't want to take our own word for it either.
+## Tests
 
 ```sh
-blood test                                  # unit tests
-python3 test/roundtrip.py dist/bwebp        # 2,412 encodings, decoded with dwebp
+blood test
+python3 test/roundtrip.py dist/bwebp        # 2,412 lossless pictures, from 1 pixel to 16,384 wide
+python3 test/lossy.py dist/bwebp            # 480 lossy stills and animations
 python3 test/conformance.py dist/bwebp DIR  # libwebp's own test files
+node test/js.mjs
 ```
 
-There's no official test suite for WebP encoders, so we borrowed the one for decoders: the [131 files libwebp tests itself with](https://chromium.googlesource.com/webm/libwebp-test-data). `conformance.py` decodes each one, encodes it again at every effort, with and without `--blend`, and compares what comes back from dwebp and FFmpeg. You can add more decoders as arguments. All 786 encodings pass with libwebp, FFmpeg, Go's `x/image/webp` and Rust's `image-webp`.
+There is no official test suite for WebP encoders. `conformance.py` takes the [131 files libwebp tests its decoder with](https://chromium.googlesource.com/webm/libwebp-test-data), encodes each one again in six ways and compares what dwebp and FFmpeg read back. It accepts more decoders as arguments, and all 786 files also pass with Go's `x/image/webp` and Rust's `image-webp`.
 
-The tests need `dwebp`, `cwebp`, `webpinfo` and `ffmpeg`.
+The tests need `dwebp`, `cwebp`, `webpinfo`, `ffmpeg`, Python with NumPy and Pillow, and Node.
 
-## How it's this fast
+## Run the benchmarks yourself
 
-Mostly by not doing work that won't pay off.
+Everything above comes from the scripts in [`bench/`](bench), on an M2 Max. Native times are processor time in one process, with libwebp's NEON code on.
 
-1. **Up to 256 colors?** Use a palette.
-2. **Find the photos.** Tiles where hardly any pixel repeats its neighbor skip the search for copies, which is where encoders burn most of their time on photos.
-3. **Predict only what needs it.** Each 32-pixel tile that didn't compress well gets the best of VP8L's predictors, picked with SIMD, and has its colors decorrelated if that saves bits.
-4. **Search once, decide often.** Pages made of repeats record every possible copy once, then pick the cheapest combination again and again as the prices get more accurate.
-5. **Share Huffman codes.** Tiles are sorted into up to 32 groups that code well together.
+```sh
+blood build bwebp.file_into --release --opt 3 --emit cdylib -o libbwebp.dylib
+cc -O2 bench/lossless.c -o lossless $(pkg-config --cflags --libs libwebp libpng) libbwebp.dylib -Wl,-rpath,.
+find images -name '*.png' | ./lossless > results.tsv && python3 bench/lossless.py results.tsv
+```
 
-Small pictures get several plans tried on a few rows, and the best plan does the whole picture.
+`bench/lossy.c` with `bench/lossy.py`, `bench/animation.c` and `bench/wasm.mjs` say at the top how to use them.
+
+## How it works
+
+**Lossless.** Up to 256 colors become a palette. Otherwise bwebp finds the tiles that behave like photos and doesn't waste time looking for copies there, picks predictors with SIMD, and records every possible copy once so it can choose the cheapest combination several times over. Tiles that code well together share Huffman codes.
+
+**Lossy.** Ten predictors for a 4×4 block are guessed at together, one per SIMD lane, and the best few are tried for real. Every level is weighed by what it costs against how visible its error is, and busy areas get coarser steps than flat ones, because that's where errors hide.
+
+**Animation.** Each frame is cut to the rectangle that changed. Inside it, bwebp either leaves unchanged pixels alone or stores them again, whichever is smaller.
+
+There's no decoder here yet. One is taking shape on the [`decoder`](https://github.com/needle-tools/bwebp/tree/decoder) branch.
 
 ## Before you bet the company on it
 
-Blood is an early pre-release, and so is bwebp. Pin the compiler version, run the tests, and tell us about any picture that comes out wrong or larger than it should.
+Blood is an early pre-release, and so is bwebp. Pin the compiler version, run the tests, and open an issue for any picture that comes out wrong or larger than it should. We collect those.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE), © Needle Tools GmbH.
