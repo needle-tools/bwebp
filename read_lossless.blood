@@ -1171,7 +1171,8 @@ priv fn unguess_rows(c: [u8], bits: u64, mut out: [u8], first: u64, last: u64, w
     let across = (w + (1 << bits) - 1) >> bits
     let y = first
     while y < last {
-        if y >= 4 && y & 3 == 0 && y + 4 <= last && w >= 16 { unguess_four(c, bits, mut out, y, w, mut flat); y += 4; continue }
+        if y >= 8 && y & 7 == 0 && y + 8 <= last && w >= 32 && bits > 2 { unguess_band(c, bits, mut out, y, 8, w, mut flat); y += 8; continue }
+        if y >= 4 && y & 3 == 0 && y + 4 <= last && w >= 16 { unguess_band(c, bits, mut out, y, 4, w, mut flat); y += 4; continue }
         let row = y * w
         if y == 0 {
             set_pixel(mut out, 0, plus(get_pixel(out, 0), 0xff000000))
@@ -1199,15 +1200,15 @@ priv fn unguess_part(c: [u8], bits: u64, across: u64, mut out: [u8], x: u64, to:
     }
 }
 
-/// Undo the predictors of the four rows from `y` on, which share their tiles. A pixel needs the one before
+/// Undo the predictors of the 4 or 8 `rows` from `y` on, which share their tiles. A pixel needs the one before
 /// it, so instead of going along a row, this does one pixel of each row at once, every row a little behind
 /// the one above.
 @overflow(wrap)
-priv fn unguess_four(c: [u8], bits: u64, mut out: [u8], y: u64, w: u64, mut flat: bool) {
+priv fn unguess_band(c: [u8], bits: u64, mut out: [u8], y: u64, rows: u64, w: u64, mut flat: bool) {
     let across = (w + (1 << bits) - 1) >> bits
     // How far each row is.
-    let done = [1u64; 4]
-    for r in y..y + 4 { set_pixel(mut out, r * w, plus(get_pixel(out, r * w), get_pixel(out, r * w - w))) }
+    let done = [1u64; 8]
+    for r in y..y + rows { set_pixel(mut out, r * w, plus(get_pixel(out, r * w), get_pixel(out, r * w - w))) }
     let x: u64 = 1
     while x < w {
         let mode = mode_at(c, bits, across, x, y)
@@ -1216,28 +1217,35 @@ priv fn unguess_four(c: [u8], bits: u64, mut out: [u8], y: u64, w: u64, mut flat
         if end > w { end = w }
         // How far a row must stay behind: the pixel above right has to be there where it counts.
         let lag: u64 = if mode == 5 || mode == 10 { 2 } else { 1 }
-        if mode >= 5 && mode <= 13 && mode != 8 && mode != 9 && x + 16 <= end {
-            for r in 0..4u64 {
-                let to = x + (3 - r) * lag
-                unguess_part(c, bits, across, mut out, done[r], to, y + r, w, mut flat)
+        if mode >= 5 && mode <= 13 && mode != 8 && mode != 9 && x + 16 + (rows - 4) * lag <= end {
+            // All of them where the start and the end, which take one pixel at a time, are the smaller part.
+            let many = if rows == 8 && x + 24 * lag > end { 4 } else { rows }
+            let first: u64 = 0
+            while first < rows {
+                let stop = end - first * lag
+                for r in first..first + many {
+                    unguess_part(c, bits, across, mut out, done[r], x + (first + many - 1 - r) * lag, y + r, w, mut flat)
+                    done[r] = end - r * lag
+                }
+                let row = (y + first) * w
+                if mode == 5 { slant(5, many, mut out, row, x, stop, w) }
+                else if mode == 6 { slant(6, many, mut out, row, x, stop, w) }
+                else if mode == 7 { slant(7, many, mut out, row, x, stop, w) }
+                else if mode == 10 { slant(10, many, mut out, row, x, stop, w) }
+                else if mode == 11 { slant(11, many, mut out, row, x, stop, w) }
+                else if mode == 12 { slant(12, many, mut out, row, x, stop, w) }
+                else { slant(13, many, mut out, row, x, stop, w) }
+                first += many
             }
-            if mode == 5 { slant(5, mut out, y * w, x, end, w) }
-            else if mode == 6 { slant(6, mut out, y * w, x, end, w) }
-            else if mode == 7 { slant(7, mut out, y * w, x, end, w) }
-            else if mode == 10 { slant(10, mut out, y * w, x, end, w) }
-            else if mode == 11 { slant(11, mut out, y * w, x, end, w) }
-            else if mode == 12 { slant(12, mut out, y * w, x, end, w) }
-            else { slant(13, mut out, y * w, x, end, w) }
-            for r in 0..4u64 { done[r] = end - r * lag }
         } else {
-            for r in 0..4u64 {
+            for r in 0..rows {
                 let to = end - r * 2
-                if to > done[r] && end >= r * 2 { unguess_part(c, bits, across, mut out, done[r], to, y + r, w, mut flat); done[r] = to }
+                if end >= r * 2 && to > done[r] { unguess_part(c, bits, across, mut out, done[r], to, y + r, w, mut flat); done[r] = to }
             }
         }
         x = end
     }
-    for r in 1..4u64 { unguess_part(c, bits, across, mut out, done[r], w, y + r, w, mut flat) }
+    for r in 1..rows { unguess_part(c, bits, across, mut out, done[r], w, y + r, w, mut flat) }
 }
 
 @inline(always)
@@ -1258,46 +1266,74 @@ priv fn four_of(out: [u8], at: u64, back: u64) -> simd<u8, 16> {
     bytes_of(std.simd.u32x4.from_array([get_pixel(out, at), get_pixel(out, at + back), get_pixel(out, at + 2 * back), get_pixel(out, at + 3 * back)]))
 }
 
-/// Undo predictor `mode` in four rows from `row` on, for the columns from `x` to `end`. The first row starts
-/// three or, for predictors that use the pixel above right, six pixels in, and the last one ends as far before the end.
+/// The guesses for four pixels from those to the left, above, above left and above right.
 @inline(always)
 @overflow(wrap)
-priv fn slant(mode: u32, mut out: [u8], row: u64, x: u64, end: u64, w: u64) {
+priv fn guess_of(mode: u32, left: simd<u8, 16>, above: simd<u8, 16>, corner: simd<u8, 16>, next: simd<u8, 16>) -> simd<u8, 16> {
+    if mode == 5 { return half_way(half_way(left, next), above) }
+    if mode == 6 { return half_way(left, corner) }
+    if mode == 7 { return half_way(left, above) }
+    if mode == 10 { return half_way(half_way(left, corner), half_way(above, next)) }
+    if mode == 11 {
+        let near = apart_of(above, corner) < apart_of(left, corner)
+        return bytes_of(std.simd.u32x4.select(near, pixels_of(left), pixels_of(above)))
+    }
+    if mode == 12 { return std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(left, std.simd.u8x16.sat_sub(above, corner)), std.simd.u8x16.sat_sub(corner, above)) }
+    // Halves are rounded towards zero.
+    let one = std.simd.u8x16.splat(1u8)
+    let m = half_way(left, above)
+    std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(m, std.simd.u8x16.sat_sub(m, corner) >> one), std.simd.u8x16.sat_sub(corner, m) >> one)
+}
+
+/// The other way around from `four_of`.
+@inline(always)
+@overflow(wrap)
+priv fn put_four(mut out: [u8], at: u64, back: u64, p: simd<u8, 16>) {
+    let v = pixels_of(p)
+    set_pixel(mut out, at, std.simd.u32x4.lane(v, 0))
+    set_pixel(mut out, at + back, std.simd.u32x4.lane(v, 1))
+    set_pixel(mut out, at + 2 * back, std.simd.u32x4.lane(v, 2))
+    set_pixel(mut out, at + 3 * back, std.simd.u32x4.lane(v, 3))
+}
+
+/// Undo predictor `mode` in 4 or 8 `rows` from `row` on, for the columns from `x` to `end`. Every row is a pixel
+/// behind the one above, or two for predictors that use the pixel above right, so the last one starts at `x` and
+/// the first one ends at `end`.
+@inline(always)
+@overflow(wrap)
+priv fn slant(mode: u32, rows: u64, mut out: [u8], row: u64, x: u64, end: u64, w: u64) {
+    if rows == 8 { slant_of(mode, true, mut out, row, x, end, w) } else { slant_of(mode, false, mut out, row, x, end, w) }
+}
+@inline(always)
+@overflow(wrap)
+priv fn slant_of(mode: u32, eight: bool, mut out: [u8], row: u64, x: u64, end: u64, w: u64) {
     let lag: u64 = if mode == 5 || mode == 10 { 2 } else { 1 }
     let down = w - lag
-    let i = row + x + 3 * lag
+    let i = row + x + (if eight { 7 } else { 3 }) * lag
     let stop = row + end
     let left = four_of(out, i - 1, down)
     let corner = four_of(out, i - w - 1, down)
     let above = four_of(out, i - w, down)
-    let one = std.simd.u8x16.splat(1u8)
+    // The lower four of eight.
+    let low = if eight { 4 * down } else { 0 }
+    let left2 = four_of(out, i + low - 1, down)
+    let corner2 = four_of(out, i + low - w - 1, down)
+    let above2 = four_of(out, i + low - w, down)
     while i < stop {
         // What's above a row was just done in the one before, and the first one looks at the row above them all.
         let next = std.simd.u8x16.alignr(std.simd.u8x16.load(out, (i - w + lag - 4) * 4), left, 12)
-        if lag == 1 { above = next }
-        let p = left
-        if mode == 5 { p = half_way(half_way(left, next), above) }
-        else if mode == 6 { p = half_way(left, corner) }
-        else if mode == 7 { p = half_way(left, above) }
-        else if mode == 10 { p = half_way(half_way(left, corner), half_way(above, next)) }
-        else if mode == 11 {
-            let near = apart_of(above, corner) < apart_of(left, corner)
-            p = bytes_of(std.simd.u32x4.select(near, pixels_of(left), pixels_of(above)))
-        } else if mode == 12 {
-            p = std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(left, std.simd.u8x16.sat_sub(above, corner)), std.simd.u8x16.sat_sub(corner, above))
-        } else {
-            // Halves are rounded towards zero.
-            let m = half_way(left, above)
-            p = std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(m, std.simd.u8x16.sat_sub(m, corner) >> one), std.simd.u8x16.sat_sub(corner, m) >> one)
-        }
-        left = four_of(out, i, down) + p
-        let v = pixels_of(left)
-        set_pixel(mut out, i, std.simd.u32x4.lane(v, 0))
-        set_pixel(mut out, i + down, std.simd.u32x4.lane(v, 1))
-        set_pixel(mut out, i + 2 * down, std.simd.u32x4.lane(v, 2))
-        set_pixel(mut out, i + 3 * down, std.simd.u32x4.lane(v, 3))
+        let next2 = std.simd.u8x16.alignr(left, left2, 12)
+        if lag == 1 { above = next; above2 = next2 }
+        left = four_of(out, i, down) + guess_of(mode, left, above, corner, next)
+        put_four(mut out, i, down, left)
         corner = above
         above = next
+        if eight {
+            left2 = four_of(out, i + low, down) + guess_of(mode, left2, above2, corner2, next2)
+            put_four(mut out, i + low, down, left2)
+            corner2 = above2
+            above2 = next2
+        }
         i += 1
     }
 }
