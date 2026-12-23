@@ -825,13 +825,6 @@ priv fn filter_of(index: u64) -> u32 {
     if v < 2 { 0 } else if v > 63 { 63 } else { v }
 }
 
-/// Most threads that code a picture, and how many macroblocks they work off before they tell each other.
-const MOST_THREADS: u64 = 8
-const STRETCH: u64 = 4
-
-/// Edges the row below looks at are kept for this many rows, more than there can be threads.
-const EDGES: u64 = 16
-
 /// Pictures with fewer macroblocks than this are coded by one thread, as starting more takes too long.
 const FEW_BLOCKS: u64 = 1000
 
@@ -856,47 +849,6 @@ priv fn below_copy(from: Below, mut to: Below, first: u64, last: u64) {
 /// probability was used and how many macroblocks have no levels.
 priv struct Sent { tokens: Vec<u8>, names: Vec<u8>, seen: Vec<u64>, skipped: u64 }
 
-/// What the threads share: the next row to take, how far each row is, its edges and its results.
-priv struct Work { next: std.sync.Atomic<u64>, made: Vec<std.sync.Atomic<u64>>, below: Vec<std.sync.Mutex<Below>>, sent: Vec<std.sync.Mutex<Sent>> }
-
-priv fn seen_add(row: std.sync.Mutex<Sent>, mut seen: [u64; 1056]) { row.with { mut v => { for i in 0..PROBS { seen[i] += v.seen[i] } } } }
-
-priv fn edges_take(row: std.sync.Mutex<Below>, mut up: Below, first: u64, last: u64) { row.with { mut v => below_copy(v, mut up, first, last) } }
-
-priv fn edges_give(row: std.sync.Mutex<Below>, up: Below, first: u64, last: u64) { row.with { mut v => below_copy(up, mut v, first, last) } }
-
-priv fn bytes_owned(from: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(from.len())
-    out.push_bytes(from)
-    move out
-}
-
-priv fn sent_put(row: std.sync.Mutex<Sent>, tokens: [u8], names: [u8], uses: Uses, skipped: u64) {
-    row.with { mut v => {
-        v.tokens = bytes_owned(tokens)
-        v.names = bytes_owned(names)
-        v.seen = Vec.filled(PROBS, 0u64)
-        let seen = v.seen.view_of_mut()
-        uses_add(uses, mut seen)
-        v.skipped = skipped
-    } }
-}
-
-priv fn tell(row: std.sync.Atomic<u64>, made: u64) { row.store(made, std.sync.Ordering.Release) }
-
-/// Wait until `made` macroblocks of a row are coded. That's soon, unless the thread at it is stopped.
-priv fn wait_for(row: std.sync.Atomic<u64>, made: u64) {
-    let turns: u32 = 0
-    while row.load(std.sync.Ordering.Acquire) < made {
-        turns += 1
-        if turns > 20000 {
-            let never = std.sync.WaitFlag.new()
-            let _ = never.wait_timeout(50000)
-            std.sync.WaitFlag.close(move never)
-        }
-    }
-}
-
 /// How many rows of a picture row `my` may know the results of. `behind` rows at least are left out,
 /// as others may still be at them, which has to be the same however many threads there are.
 @overflow(wrap)
@@ -907,10 +859,9 @@ priv fn rows_known(my: u64, behind: u64) -> u64 {
     if n < 4 { n } else { n & 0xfffffffffffffffc }
 }
 
-/// A picture being coded: the work on its rows and what they all need. `which` says which segment a
-/// macroblock is in, `indexes` those of their steps and `parts` whether they differ.
+/// A picture being coded, as far as all of its rows need it. `which` says which segment a macroblock
+/// is in, `indexes` those of their steps and `parts` whether they differ.
 priv struct Frame {
-    work: Work
     across: u64, down: u64
     logs: Vec<u32>, small: Names, tunings: [Tuning; 4]
     which: Vec<u8>, index: u64, indexes: [u64; 4], parts: bool
@@ -921,243 +872,268 @@ priv struct Frame {
 /// them, and the probabilities.
 priv struct Coded { lists: Vec<Vec<u8>>, head: Lane, names: Vec<u8>, table: [u8; 4096] }
 
-/// Code rows of macroblocks until none are left.
+/// Where the coding of a row is: what the macroblock to the left has, what the pixels to the left and
+/// in the corner above are, and how many macroblocks had no levels.
+@derive(Copy)
+priv struct Place { beside: Near, left: [u8; 4], corner: [u8; 3], rim: Rim, rim_colour: Rim, skipped: u64 }
+
+/// All that is needed to code row after row. `seen` has the uses of the first `known` rows.
+priv struct Coder {
+    r: Rates, probs: [u8; 1056], changed: [u8; 1056], seen: [u64; 1056], known: u64
+    tokens: Tokens, names: Tokens, uses: Uses, up: Below
+    own: Own, choice: Choice, other: Choice, place: Place
+}
+
+priv fn coder_new(f: Frame) -> Coder {
+    let r = rates_new(f.logs.view_of())
+    rates_update(mut r, TOKEN_PROB)
+    let rim = Rim { right: [129u8; 16], below: [0u8; 16] }
+    Coder {
+        r: move r, probs: TOKEN_PROB, changed: [0u8; 1056], seen: [0u64; 1056], known: 0
+        // The predictors of all macroblocks go into the first partition.
+        tokens: tokens_new(f.across * 100 + 12000), names: tokens_new(f.across * 24 + 12000), uses: uses_new(), up: below_new(f.across)
+        own: Own { luma: [0u8; 256], colour: [0u8; 128], spreads: [0i16; 256] }, choice: no_choice(), other: no_choice()
+        place: Place { beside: Near { flags: [0u8; 9] }, left: [0u8; 4], corner: [0u8; 3], rim, rim_colour: rim, skipped: 0 }
+    }
+}
+
+/// Take in what a further row has used.
 @overflow(wrap)
-priv fn code_rows(f: Frame, bands: [Band], hidden: [u8], alone: bool) {
+priv fn coder_learn(mut c: Coder, seen: [u64]) {
+    for i in 0..PROBS { c.seen[i] += seen[i] }
+    c.known += 1
+}
+
+/// Get ready for row `my`. The rows it may know have to be learned by now, `learned` if any were new.
+@overflow(wrap)
+priv fn coder_begin(mut c: Coder, my: u64, learned: bool) {
+    if learned {
+        fit_probs(c.r, c.seen, mut c.probs, mut c.changed)
+        rates_update(mut c.r, c.probs)
+    }
+    c.tokens.count = 0
+    c.names.count = 0
+    for i in 0..3072u64 { c.uses.met[i] = 0u32 }
+    for i in 0..PROBS { c.uses.seen[i] = 0u64 }
+    let rim = Rim { right: [129u8; 16], below: [0u8; 16] }
+    // What the pixels left of the picture and in the corner above count as.
+    c.place = Place { beside: Near { flags: [0u8; 9] }, left: [0u8; 4], corner: [if my > 0 { 129u8 } else { 127u8 }; 3], rim, rim_colour: rim, skipped: 0 }
+}
+
+priv fn bytes_owned(from: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(from.len())
+    out.push_bytes(from)
+    move out
+}
+
+/// What the row has come to.
+priv fn coder_end(c: Coder) -> Sent {
+    let seen: Vec<u64> = Vec.filled(PROBS, 0u64)
+    let to = seen.view_of_mut()
+    uses_add(c.uses, mut to)
+    Sent { tokens: bytes_owned(c.tokens.list.view_of()[0..c.tokens.count * 2]), names: bytes_owned(c.names.list.view_of()[0..c.names.count * 2]), seen: move seen, skipped: c.place.skipped }
+}
+
+/// Code the macroblocks from `from` to `to` of row `my`.
+priv fn coder_go(mut c: Coder, f: Frame, bands: [Band], hidden: [u8], my: u64, from: u64, to: u64) {
+    code_blocks(f, bands, hidden, my, from, to, c.r, mut c.tokens, mut c.names, mut c.uses, mut c.up, mut c.own, mut c.choice, mut c.other, mut c.place)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn code_blocks(f: Frame, bands: [Band], hidden: [u8], my: u64, from: u64, to: u64, r: Rates, mut tokens: Tokens, mut names: Tokens, mut uses: Uses, mut up: Below, mut own: Own, mut choice: Choice, mut other: Choice, mut place: Place) {
     let across = f.across
-    let down = f.down
     let which = f.which.view_of()
     let tunings = f.tunings
     let parts = f.parts
     let simple = f.simple
-    let r = rates_new(f.logs.view_of())
-    rates_update(mut r, TOKEN_PROB)
-    let probs = TOKEN_PROB
-    let changed = [0u8; 1056]
-    let seen = [0u64; 1056]
-    let known: u64 = 0
-    let tokens = tokens_new(across * 100 + 12000)
-    // The predictors of all macroblocks go into the first partition.
-    let names = tokens_new(across * 24 + 12000)
-    let uses = uses_new()
-    let up = below_new(across)
-    let own = Own { luma: [0u8; 256], colour: [0u8; 128], spreads: [0i16; 256] }
-    let choice = no_choice()
-    let other = no_choice()
-    loop {
-        let my = f.work.next.fetch_add(1, std.sync.Ordering.Relaxed)
-        if my >= down { return }
-        let to_know = rows_known(my, f.behind)
-        if to_know > known {
-            for k in known..to_know {
-                wait_for(f.work.made[k], across + 1)
-                seen_add(f.work.sent[k], mut seen)
-            }
-            known = to_know
-            fit_probs(r, seen, mut probs, mut changed)
-            rates_update(mut r, probs)
+    let at: u64 = 0
+    while bands[at].first + bands[at].planes.down <= my { at += 1 }
+    let band = bands[at]
+    let Place { beside, left, corner, rim, rim_colour, skipped } = place
+    for mx in from..to {
+        read_own(band.planes, mx, my - band.first, mut own)
+        let over = [0u8; 24]
+        for x in 0..20u64 { over[4 + x] = up.luma[mx * 16 + x] }
+        over[3] = corner[0]
+        // The blocks in the last column all look at the same four pixels above to the right.
+        if my > 0 && mx + 1 == across { for x in 0..4u64 { over[20 + x] = over[19] } }
+        let above = up.near[mx]
+        let part = which[my * across + mx].to_u64()
+        let t = tunings[part]
+        let around = Around {
+            above: std.simd.u8x16.load(over, 4), left: std.simd.u8x16.load(rim.right, 0), corner: splat(corner[0])
+            mean: splat(mean_of(over, rim.right, 0, 16, my > 0, mx > 0))
         }
-        let at: u64 = 0
-        while bands[at].first + bands[at].planes.down <= my { at += 1 }
-        let band = bands[at]
-        tokens.count = 0
-        names.count = 0
-        for i in 0..3072u64 { uses.met[i] = 0u32 }
-        for i in 0..PROBS { uses.seen[i] = 0u64 }
-        let skipped: u64 = 0
-        let beside = Near { flags: [0u8; 9] }
-        let left = [0u8; 4]
-        // What the pixels left of the picture and in the corner above count as.
-        let corner = [if my > 0 { 129u8 } else { 127u8 }; 3]
-        let rim = Rim { right: [129u8; 16], below: [0u8; 16] }
-        let rim_colour = Rim { right: [129u8; 16], below: [0u8; 16] }
-        let from: u64 = 0
-        while from < across {
-            let to = if alone || from + STRETCH > across { across } else { from + STRETCH }
-            if !alone && my > 0 {
-                // The last block also looks at the pixels above to the right.
-                let end = if to < across { to + 1 } else { across }
-                wait_for(f.work.made[my - 1], end)
-                edges_take(f.work.below[(my - 1) % EDGES], mut up, from, end)
+
+        // Luma, whole.
+        choice.score = 0xffffffffffffffff
+        let unseen = hidden.len() > 0 && hidden[my * across + mx] != 0u8
+        if unseen {
+            choice.whole = true
+            choice.mode = BY_DC
+            choice.levels = [0i16; 400]
+            choice.ends = [0u64; 25]
+        } else if simple > 1 { try_whole(BY_DC, own, around, t, r, above, beside, mut choice) }
+        else {
+            spread_all(own.luma, 16, mut own.spreads)
+            let mode: u32 = 0
+            let least: u32 = 0xffffffff
+            let rough = guess_whole(own.spreads, around, true)
+            for m in 0..4u32 {
+                rough[m.to_u64()] = rough[m.to_u64()] * 128 + WHOLE_RATE[m.to_u64()] * t.light
+                if rough[m.to_u64()] < least { least = rough[m.to_u64()]; mode = m }
             }
-            for mx in from..to {
-                read_own(band.planes, mx, my - band.first, mut own)
-                let over = [0u8; 24]
-                for x in 0..20u64 { over[4 + x] = up.luma[mx * 16 + x] }
-                over[3] = corner[0]
-                // The blocks in the last column all look at the same four pixels above to the right.
-                if my > 0 && mx + 1 == across { for x in 0..4u64 { over[20 + x] = over[19] } }
-                let above = up.near[mx]
-                let part = which[my * across + mx].to_u64()
-                let t = tunings[part]
-                let around = Around {
-                    above: std.simd.u8x16.load(over, 4), left: std.simd.u8x16.load(rim.right, 0), corner: splat(corner[0])
-                    mean: splat(mean_of(over, rim.right, 0, 16, my > 0, mx > 0))
+            if t.thorough {
+                for m in 0..4u32 {
+                    if rough[m.to_u64()] > least + (least >> CLOSE) { continue }
+                    try_whole(m, own, around, t, r, above, beside, mut other)
+                    if other.score < choice.score { choice.levels = other.levels; choice.coefs = other.coefs; choice.ends = other.ends; choice.mode = m; choice.whole = true; choice.score = other.score }
                 }
-    
-                // Luma, whole.
-                choice.score = 0xffffffffffffffff
-                let unseen = hidden.len() > 0 && hidden[my * across + mx] != 0u8
-                if unseen {
-                    choice.whole = true
-                    choice.mode = BY_DC
-                    choice.levels = [0i16; 400]
-                    choice.ends = [0u64; 25]
-                } else if simple > 1 { try_whole(BY_DC, own, around, t, r, above, beside, mut choice) }
-                else {
-                    spread_all(own.luma, 16, mut own.spreads)
-                    let mode: u32 = 0
-                    let least: u32 = 0xffffffff
-                    let rough = guess_whole(own.spreads, around, true)
-                    for m in 0..4u32 {
-                        rough[m.to_u64()] = rough[m.to_u64()] * 128 + WHOLE_RATE[m.to_u64()] * t.light
-                        if rough[m.to_u64()] < least { least = rough[m.to_u64()]; mode = m }
-                    }
-                    if t.thorough {
-                        for m in 0..4u32 {
-                            if rough[m.to_u64()] > least + (least >> CLOSE) { continue }
-                            try_whole(m, own, around, t, r, above, beside, mut other)
-                            if other.score < choice.score { choice.levels = other.levels; choice.coefs = other.coefs; choice.ends = other.ends; choice.mode = m; choice.whole = true; choice.score = other.score }
-                        }
-                    }
-                    // Effort 0 leaves rough blocks to the small predictors, unless they are flat and just far off.
-                    else if t.refined || simple > 0 || least - WHOLE_RATE[mode.to_u64()] * t.light < t.luma.ac.to_u32() * ROUGH * 128 || contrast(own.luma) < t.luma.ac { try_whole(mode, own, around, t, r, above, beside, mut choice) }
-                }
-                // Luma in small blocks.
-                other.score = 0xffffffffffffffff
-                let made = rim
-                if !unseen && simple == 0 && (t.thorough || choice.score > t.worth.to_u64() * (if t.refined { CHEAP_REFINED } else { CHEAP })) {
-                    try_small(own, over, t, r, above, beside, up.small[mx * 4..mx * 4 + 4], left, f.small, part, choice.score, mut made, mut other)
-                }
-                if other.score < choice.score {
-                    for i in 0..256u64 { choice.levels[i] = other.levels[i] }
-                    for i in 0..16u64 { choice.ends[i] = other.ends[i] }
-                    choice.small = other.small
-                    choice.whole = false
-                    choice.ends[16] = 0
-                    rim = made
-                } else {
-                    for i in 0..16u64 { choice.small[i] = choice.mode.to_u8() }
-                    if t.refined && !unseen { refine_whole(t, r, above, beside, mut choice) }
-                    finish_whole(around, t, choice, mut rim)
-                }
-    
-                // Chroma.
-                let over_ = [0u8; 24]
-                for x in 0..16u64 { over_[4 + x] = up.colour[mx * 16 + x] }
-                let means = [0u8; 16]
-                let corners = [0u8; 16]
-                for s in 0..2u64 {
-                    let v = mean_of(over_, rim_colour.right, s * 8, 8, my > 0, mx > 0)
-                    for x in 0..8u64 { means[s * 8 + x] = v; corners[s * 8 + x] = corner[1 + s] }
-                }
-                let around_ = Around { above: std.simd.u8x16.load(over_, 4), left: std.simd.u8x16.load(rim_colour.right, 0), corner: std.simd.u8x16.load(corners, 0), mean: std.simd.u8x16.load(means, 0) }
-                let mode: u32 = 0
-                if unseen || simple > 1 { mode = BY_DC }
-                else {
-                    let least: u32 = 0xffffffff
-                    let spreads = [0i16; 256]
-                    spread_all(own.colour, 8, mut spreads)
-                    let rough = guess_whole(spreads, around_, false)
-                    for m in 0..4u32 {
-                        rough[m.to_u64()] = rough[m.to_u64()] * 128 + COLOUR_RATE[m.to_u64()] * t.light
-                        if rough[m.to_u64()] < least { least = rough[m.to_u64()]; mode = m }
-                    }
-                    if t.thorough {
-                        let best: u64 = 0xffffffffffffffff
-                        for m in 0..4u32 {
-                            if rough[m.to_u64()] > least + (least >> CLOSE) { continue }
-                            let c = try_colour(m, own, around_, t, r, above, beside, true, mut other)
-                            if c < best { best = c; mode = m }
-                        }
-                    }
-                }
-                if unseen { choice.colour = mode } else { let _ = try_colour(mode, own, around_, t, r, above, beside, false, mut choice) }
-                finish_colour(around_, t, choice, mut rim_colour)
-    
-                // Send it.
-                tokens_reserve(mut tokens)
-                let some = false
-                for i in 0..25u64 { if choice.ends[i] > 0 { some = true } }
-                let a = above
-                if some {
-                    let first: u64 = 0
-                    let kind = WHOLE
-                    let list = tokens.list.view_of_mut()
-                    let count = tokens.count
-                    if choice.whole {
-                        put_levels(mut list, mut count, mut uses, MEANS, choice.levels, 256, 0, choice.ends[16], (a.flags[8] + beside.flags[8]).to_u64())
-                        a.flags[8] = if choice.ends[16] > 0 { 1u8 } else { 0u8 }
-                        beside.flags[8] = a.flags[8]
-                        first = 1
-                        kind = AFTER_MEAN
-                    }
-                    for b in 0..16u64 {
-                        let near = (a.flags[b & 3] + beside.flags[b >> 2]).to_u64()
-                        put_levels(mut list, mut count, mut uses, kind, choice.levels, b * 16, first, choice.ends[b], near)
-                        let f = if choice.ends[b] > 0 { 1u8 } else { 0u8 }
-                        a.flags[b & 3] = f
-                        beside.flags[b >> 2] = f
-                    }
-                    // U and V in blocks of 2 x 2.
-                    for b in 0..8u64 {
-                        let i = 4 + (b >> 2) * 2 + (b & 1)
-                        let j = 4 + (b >> 2) * 2 + ((b >> 1) & 1)
-                        let near = (a.flags[i] + beside.flags[j]).to_u64()
-                        put_levels(mut list, mut count, mut uses, COLOUR, choice.levels, b * 16 + 272, 0, choice.ends[17 + b], near)
-                        let f = if choice.ends[17 + b] > 0 { 1u8 } else { 0u8 }
-                        a.flags[i] = f
-                        beside.flags[j] = f
-                    }
-                    tokens.count = count
-                } else {
-                    skipped += 1
-                    for i in 0..8u64 { a.flags[i] = 0u8; beside.flags[i] = 0u8 }
-                    if choice.whole { a.flags[8] = 0u8; beside.flags[8] = 0u8 }
-                }
-                up.near[mx] = a
-                tokens_reserve(mut names)
-                if parts {
-                    let v = which[my * across + mx].to_u64()
-                    put(mut names, TREE, v >= 2)
-                    put(mut names, TREE + 1 + (v >> 1), v & 1 != 0)
-                }
-                put(mut names, SKIPPED, !some)
-                put(mut names, GIVEN + 145, choice.whole)
-                if choice.whole {
-                    let m = choice.mode
-                    put(mut names, GIVEN + 156, m == BY_SLOPE || m == BY_LEFT)
-                    if m == BY_SLOPE || m == BY_LEFT { put(mut names, GIVEN + 128, m == BY_SLOPE) } else { put(mut names, GIVEN + 163, m == BY_TOP) }
-                } else {
-                    for b in 0..16u64 { put_small(mut names, choice.small[b], if b < 4 { up.small[mx * 4 + b] } else { choice.small[b - 4] }, if b & 3 == 0 { left[b >> 2] } else { choice.small[b - 1] }) }
-                }
-                let m = choice.colour
-                put(mut names, GIVEN + 142, m != BY_DC)
-                if m != BY_DC {
-                    put(mut names, GIVEN + 114, m != BY_TOP)
-                    if m != BY_TOP { put(mut names, GIVEN + 183, m != BY_LEFT) }
-                }
-                for i in 0..4u64 { up.small[mx * 4 + i] = choice.small[12 + i]; left[i] = choice.small[i * 4 + 3] }
-    
-                // The edges the next macroblocks see.
-                corner = [over[19], over_[11], over_[19]]
-                for x in 0..16u64 { up.luma[mx * 16 + x] = rim.below[x]; up.colour[mx * 16 + x] = rim_colour.below[x] }
             }
-            if !alone {
-                edges_give(f.work.below[my % EDGES], up, from, to)
-                tell(f.work.made[my], to)
-            }
-            from = to
+            // Effort 0 leaves rough blocks to the small predictors, unless they are flat and just far off.
+            else if t.refined || simple > 0 || least - WHOLE_RATE[mode.to_u64()] * t.light < t.luma.ac.to_u32() * ROUGH * 128 || contrast(own.luma) < t.luma.ac { try_whole(mode, own, around, t, r, above, beside, mut choice) }
         }
-        sent_put(f.work.sent[my], tokens.list.view_of()[0..tokens.count * 2], names.list.view_of()[0..names.count * 2], uses, skipped)
-        // One more than there are says that the results are there too.
-        tell(f.work.made[my], across + 1)
+        // Luma in small blocks.
+        other.score = 0xffffffffffffffff
+        let made = rim
+        if !unseen && simple == 0 && (t.thorough || choice.score > t.worth.to_u64() * (if t.refined { CHEAP_REFINED } else { CHEAP })) {
+            try_small(own, over, t, r, above, beside, up.small[mx * 4..mx * 4 + 4], left, f.small, part, choice.score, mut made, mut other)
+        }
+        if other.score < choice.score {
+            for i in 0..256u64 { choice.levels[i] = other.levels[i] }
+            for i in 0..16u64 { choice.ends[i] = other.ends[i] }
+            choice.small = other.small
+            choice.whole = false
+            choice.ends[16] = 0
+            rim = made
+        } else {
+            for i in 0..16u64 { choice.small[i] = choice.mode.to_u8() }
+            if t.refined && !unseen { refine_whole(t, r, above, beside, mut choice) }
+            finish_whole(around, t, choice, mut rim)
+        }
+
+        // Chroma.
+        let over_ = [0u8; 24]
+        for x in 0..16u64 { over_[4 + x] = up.colour[mx * 16 + x] }
+        let means = [0u8; 16]
+        let corners = [0u8; 16]
+        for s in 0..2u64 {
+            let v = mean_of(over_, rim_colour.right, s * 8, 8, my > 0, mx > 0)
+            for x in 0..8u64 { means[s * 8 + x] = v; corners[s * 8 + x] = corner[1 + s] }
+        }
+        let around_ = Around { above: std.simd.u8x16.load(over_, 4), left: std.simd.u8x16.load(rim_colour.right, 0), corner: std.simd.u8x16.load(corners, 0), mean: std.simd.u8x16.load(means, 0) }
+        let mode: u32 = 0
+        if unseen || simple > 1 { mode = BY_DC }
+        else {
+            let least: u32 = 0xffffffff
+            let spreads = [0i16; 256]
+            spread_all(own.colour, 8, mut spreads)
+            let rough = guess_whole(spreads, around_, false)
+            for m in 0..4u32 {
+                rough[m.to_u64()] = rough[m.to_u64()] * 128 + COLOUR_RATE[m.to_u64()] * t.light
+                if rough[m.to_u64()] < least { least = rough[m.to_u64()]; mode = m }
+            }
+            if t.thorough {
+                let best: u64 = 0xffffffffffffffff
+                for m in 0..4u32 {
+                    if rough[m.to_u64()] > least + (least >> CLOSE) { continue }
+                    let c = try_colour(m, own, around_, t, r, above, beside, true, mut other)
+                    if c < best { best = c; mode = m }
+                }
+            }
+        }
+        if unseen { choice.colour = mode } else { let _ = try_colour(mode, own, around_, t, r, above, beside, false, mut choice) }
+        finish_colour(around_, t, choice, mut rim_colour)
+
+        // Send it.
+        tokens_reserve(mut tokens)
+        let some = false
+        for i in 0..25u64 { if choice.ends[i] > 0 { some = true } }
+        let a = above
+        if some {
+            let first: u64 = 0
+            let kind = WHOLE
+            let list = tokens.list.view_of_mut()
+            let count = tokens.count
+            if choice.whole {
+                put_levels(mut list, mut count, mut uses, MEANS, choice.levels, 256, 0, choice.ends[16], (a.flags[8] + beside.flags[8]).to_u64())
+                a.flags[8] = if choice.ends[16] > 0 { 1u8 } else { 0u8 }
+                beside.flags[8] = a.flags[8]
+                first = 1
+                kind = AFTER_MEAN
+            }
+            for b in 0..16u64 {
+                let near = (a.flags[b & 3] + beside.flags[b >> 2]).to_u64()
+                put_levels(mut list, mut count, mut uses, kind, choice.levels, b * 16, first, choice.ends[b], near)
+                let f = if choice.ends[b] > 0 { 1u8 } else { 0u8 }
+                a.flags[b & 3] = f
+                beside.flags[b >> 2] = f
+            }
+            // U and V in blocks of 2 x 2.
+            for b in 0..8u64 {
+                let i = 4 + (b >> 2) * 2 + (b & 1)
+                let j = 4 + (b >> 2) * 2 + ((b >> 1) & 1)
+                let near = (a.flags[i] + beside.flags[j]).to_u64()
+                put_levels(mut list, mut count, mut uses, COLOUR, choice.levels, b * 16 + 272, 0, choice.ends[17 + b], near)
+                let f = if choice.ends[17 + b] > 0 { 1u8 } else { 0u8 }
+                a.flags[i] = f
+                beside.flags[j] = f
+            }
+            tokens.count = count
+        } else {
+            skipped += 1
+            for i in 0..8u64 { a.flags[i] = 0u8; beside.flags[i] = 0u8 }
+            if choice.whole { a.flags[8] = 0u8; beside.flags[8] = 0u8 }
+        }
+        up.near[mx] = a
+        tokens_reserve(mut names)
+        if parts {
+            let v = which[my * across + mx].to_u64()
+            put(mut names, TREE, v >= 2)
+            put(mut names, TREE + 1 + (v >> 1), v & 1 != 0)
+        }
+        put(mut names, SKIPPED, !some)
+        put(mut names, GIVEN + 145, choice.whole)
+        if choice.whole {
+            let m = choice.mode
+            put(mut names, GIVEN + 156, m == BY_SLOPE || m == BY_LEFT)
+            if m == BY_SLOPE || m == BY_LEFT { put(mut names, GIVEN + 128, m == BY_SLOPE) } else { put(mut names, GIVEN + 163, m == BY_TOP) }
+        } else {
+            for b in 0..16u64 { put_small(mut names, choice.small[b], if b < 4 { up.small[mx * 4 + b] } else { choice.small[b - 4] }, if b & 3 == 0 { left[b >> 2] } else { choice.small[b - 1] }) }
+        }
+        let m = choice.colour
+        put(mut names, GIVEN + 142, m != BY_DC)
+        if m != BY_DC {
+            put(mut names, GIVEN + 114, m != BY_TOP)
+            if m != BY_TOP { put(mut names, GIVEN + 183, m != BY_LEFT) }
+        }
+        for i in 0..4u64 { up.small[mx * 4 + i] = choice.small[12 + i]; left[i] = choice.small[i * 4 + 3] }
+
+        // The edges the next macroblocks see.
+        corner = [over[19], over_[11], over_[19]]
+        for x in 0..16u64 { up.luma[mx * 16 + x] = rim.below[x]; up.colour[mx * 16 + x] = rim_colour.below[x] }
     }
+    place = Place { beside, left, corner, rim, rim_colour, skipped }
 }
 
-/// Get ready to code a picture, by one thread if `alone`.
+/// Code all rows.
+priv fn code_rows(f: Frame, bands: [Band], hidden: [u8]) -> Vec<Sent> {
+    let c = coder_new(f)
+    let out: Vec<Sent> = []
+    for my in 0..f.down {
+        let known = c.known
+        for k in known..rows_known(my, f.behind) { coder_learn(mut c, out[k].seen.view_of()) }
+        coder_begin(mut c, my, c.known > known)
+        coder_go(mut c, f, bands, hidden, my, 0, f.across)
+        out.push(coder_end(c))
+    }
+    move out
+}
+
+/// Get ready to code a picture.
 @overflow(wrap)
-priv fn frame_new(bands: [Band], hidden: [u8], logs: [u32], w: u64, h: u64, quality: f32, effort: u32, simple: u32, alone: bool) -> Frame {
+priv fn frame_new(bands: [Band], hidden: [u8], logs: [u32], w: u64, h: u64, quality: f32, effort: u32, simple: u32) -> Frame {
     let across = (w + 15) >> 4
     let down = (h + 15) >> 4
     let index = index_of(quality)
@@ -1166,35 +1142,29 @@ priv fn frame_new(bands: [Band], hidden: [u8], logs: [u32], w: u64, h: u64, qual
     let tunings = [tuning_of(indexes[0], effort), tuning_of(indexes[1], effort), tuning_of(indexes[2], effort), tuning_of(indexes[3], effort)]
     let small = names_of(rates_new(logs), tunings)
     let parts = indexes[0] != indexes[1] || indexes[1] != indexes[2] || indexes[2] != indexes[3]
-    let made: Vec<std.sync.Atomic<u64>> = []
-    let sent: Vec<std.sync.Mutex<Sent>> = []
-    let below: Vec<std.sync.Mutex<Below>> = []
-    for _ in 0..down { made.push(std.sync.Atomic.new(0u64)); sent.push(std.sync.Mutex.new(Sent { tokens: [], names: [], seen: [], skipped: 0 })) }
-    if !alone { for _ in 0..EDGES { below.push(std.sync.Mutex.new(below_new(across))) } }
-    let work = Work { next: std.sync.Atomic.new(0u64), made: move made, below: move below, sent: move sent }
     let behind: u64 = if across * down < FEW_BLOCKS { 0 } else { 3 }
-    Frame { work: move work, across, down, logs: logs.to_vec(), small: move small, tunings, which: move which, index, indexes, parts, simple, behind }
+    Frame { across, down, logs: logs.to_vec(), small: move small, tunings, which: move which, index, indexes, parts, simple, behind }
 }
 
 /// The tokens of all rows, and the header.
 @overflow(wrap)
-priv fn frame_coded(move f: Frame) -> Coded {
-    let Frame { work, across, down, logs, small: _, tunings: _, which, index, indexes, parts, simple: _, behind: _ } = move f
-    let r = rates_new(logs.view_of())
+priv fn frame_coded(f: Frame, results: [Sent]) -> Coded {
+    let across = f.across
+    let down = f.down
+    let index = f.index
+    let indexes = f.indexes
+    let parts = f.parts
+    let which = f.which.view_of()
+    let r = rates_new(f.logs.view_of())
     let probs = TOKEN_PROB
     let changed = [0u8; 1056]
     let seen = [0u64; 1056]
     let skipped: u64 = 0
     let count: u64 = 0
-    let results: Vec<Sent> = []
-    let Work { next: _, made: _, below: edges, sent: slots } = move work
-    for e in move edges { let _ = std.sync.Mutex.into_inner(move e) }
-    for s in move slots {
-        let v = std.sync.Mutex.into_inner(move s)
-        for i in 0..PROBS { seen[i] += v.seen[i] }
-        skipped += v.skipped
-        count += v.tokens.len() / 2
-        results.push(move v)
+    for k in 0..down {
+        for i in 0..PROBS { seen[i] += results[k].seen[i] }
+        skipped += results[k].skipped
+        count += results[k].tokens.len() / 2
     }
     let ways: u64 = if count > MANY { 4 } else { 1 }
     let lists: Vec<Vec<u8>> = []
@@ -1220,7 +1190,7 @@ priv fn frame_coded(move f: Frame) -> Coded {
         for k in 0..4u64 { code_bits(mut c, 1, 1); code_bits(mut c, indexes[k].to_u32(), 7); code_bits(mut c, 0, 1) }
         for k in 0..4u64 { code_bits(mut c, 1, 1); code_bits(mut c, filter_of(indexes[k]), 6); code_bits(mut c, 0, 1) }
         let n = [0u64; 4]
-        for k in which.view_of() { n[k.to_u64()] += 1 }
+        for k in which { n[k.to_u64()] += 1 }
         let odds = [n[0] + n[1], n[2] + n[3], n[0], n[1], n[2], n[3]]
         for k in 0..3u64 {
             let zeros = odds[k * 2]
@@ -1316,39 +1286,8 @@ pub fn encode_lossy(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32, holes
     let logs = made.table.view_of()
     let bands: Vec<Band> = [band_of(if holes { seen.rgba.view_of() } else { rgba }, w, h, hidden, logs, 0, 1)]
     for simple in 0..3u32 {
-        let f = frame_new(bands.view_of(), hidden, logs, w, h, quality, effort, simple, true)
-        code_rows(f, bands.view_of(), hidden, true)
-        let out = frame_file(code_all(frame_coded(move f)).view_of(), w, h)
-        if out.len() > 0 { return out }
-    }
-    []
-}
-
-/// Like `encode_lossy`, and with the same result, but by up to `most` threads if the picture is large.
-pub fn encode_lossy_on(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32, holes: bool, most: u64) -> Vec<u8> needs { std.tasks.Tasks }
-    requires w > 0 && h > 0 && w <= MAX_LOSSY_SIDE && h <= MAX_LOSSY_SIDE && rgba.len() == w * h * 4 {
-    let down = (h + 15) / 16
-    let n = if most > MOST_THREADS { MOST_THREADS } else { most }
-    if n < 2 || down < n || (w + 15) / 16 * down < FEW_BLOCKS { return encode_lossy(rgba, w, h, quality, effort, holes) }
-    let seen = seen_of(rgba, w, h, holes)
-    let hidden = seen.hidden.view_of()
-    let made = logs_new()
-    let logs = made.table.view_of()
-    let from = if holes { seen.rgba.view_of() } else { rgba }
-    let made_ = std.tasks.run_workers(n, |i: u64| -> Band { band_of(from, w, h, hidden, logs, i, n) })
-    let bands = made_.view_of()
-    for simple in 0..3u32 {
-        let f = frame_new(bands, hidden, logs, w, h, quality, effort, simple, false)
-        std.tasks.parallel_for(n, |i: u64| -> () { code_rows(f, bands, hidden, false) })
-        let c = frame_coded(move f)
-        let bodies: Vec<Vec<u8>> = []
-        if c.lists.len() == 1 { bodies = code_all(c) } else {
-            let k = if n > 4 { 4u64 } else { n }
-            let shares = std.tasks.run_workers(k, |i: u64| -> Vec<Vec<u8>> { code_share(c, i, k) })
-            for p in 0..4u64 { bodies.push(shares[p % k][p / k].view_of().to_vec()) }
-            bodies.push(shares[0][shares[0].len() - 1].view_of().to_vec())
-        }
-        let out = frame_file(bodies.view_of(), w, h)
+        let f = frame_new(bands.view_of(), hidden, logs, w, h, quality, effort, simple)
+        let out = frame_file(code_all(frame_coded(f, code_rows(f, bands.view_of(), hidden).view_of())).view_of(), w, h)
         if out.len() > 0 { return out }
     }
     []

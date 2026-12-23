@@ -132,8 +132,8 @@ priv fn weights_of(weight: i32, worth: u32, plain: bool) -> Weights {
 priv fn gains(size: simd<i16, 16>, made: simd<i16, 16>, w: Weights, mut out: [i32; 16]) {
     let m = halves(made)
     let d = halves(size + size - made)
-    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.a) * std.simd.i32x8.widen_i16(d.a)) * w.a), mut out, 0)
-    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.b) * std.simd.i32x8.widen_i16(d.b)) * w.b), mut out, 8)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.a)) * std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(d.a)) * w.a), mut out, 0)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.b)) * std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(d.b)) * w.b), mut out, 8)
 }
 
 /// More than any score.

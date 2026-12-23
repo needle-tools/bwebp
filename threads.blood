@@ -1,0 +1,111 @@
+namespace bwebp
+
+/// Most threads that code a picture, and how many macroblocks they work off before they tell each other.
+const MOST_THREADS: u64 = 8
+const STRETCH: u64 = 4
+
+/// The edges of this many rows are kept for the rows below them. That's more than there are threads.
+const EDGES: u64 = 16
+
+/// What the threads share: the next row to take, how far each row is, its edges and its results.
+priv struct Work { next: std.sync.Atomic<u64>, made: Vec<std.sync.Atomic<u64>>, below: Vec<std.sync.Mutex<Below>>, sent: Vec<std.sync.Mutex<Sent>> }
+
+priv fn learn_from(row: std.sync.Mutex<Sent>, mut c: Coder) { row.with { mut v => coder_learn(mut c, v.seen.view_of()) } }
+
+priv fn edges_take(row: std.sync.Mutex<Below>, mut up: Below, first: u64, last: u64) { row.with { mut v => below_copy(v, mut up, first, last) } }
+
+priv fn edges_give(row: std.sync.Mutex<Below>, up: Below, first: u64, last: u64) { row.with { mut v => below_copy(up, mut v, first, last) } }
+
+priv fn sent_put(row: std.sync.Mutex<Sent>, move s: Sent) { row.with { mut v => { v = move s } } }
+
+priv fn tell(row: std.sync.Atomic<u64>, made: u64) { row.store(made, std.sync.Ordering.Release) }
+
+/// Wait until `made` macroblocks of a row are coded. That's soon, unless the thread at it is stopped.
+priv fn wait_for(row: std.sync.Atomic<u64>, made: u64) {
+    let turns: u32 = 0
+    while row.load(std.sync.Ordering.Acquire) < made {
+        turns += 1
+        if turns > 20000 {
+            let never = std.sync.WaitFlag.new()
+            let _ = never.wait_timeout(50000)
+            std.sync.WaitFlag.close(move never)
+        }
+    }
+}
+
+/// Code rows until none are left, each a little behind the one above.
+priv fn rows_shared(work: Work, f: Frame, bands: [Band], hidden: [u8]) {
+    let c = coder_new(f)
+    loop {
+        let my = work.next.fetch_add(1, std.sync.Ordering.Relaxed)
+        if my >= f.down { return }
+        let known = c.known
+        for k in known..rows_known(my, f.behind) {
+            wait_for(work.made[k], f.across + 1)
+            learn_from(work.sent[k], mut c)
+        }
+        coder_begin(mut c, my, c.known > known)
+        let from: u64 = 0
+        while from < f.across {
+            let to = if from + STRETCH > f.across { f.across } else { from + STRETCH }
+            if my > 0 {
+                // The last block also looks at the pixels above to the right.
+                let end = if to < f.across { to + 1 } else { f.across }
+                wait_for(work.made[my - 1], end)
+                edges_take(work.below[(my - 1) % EDGES], mut c.up, from, end)
+            }
+            coder_go(mut c, f, bands, hidden, my, from, to)
+            edges_give(work.below[my % EDGES], c.up, from, to)
+            tell(work.made[my], to)
+            from = to
+        }
+        sent_put(work.sent[my], coder_end(c))
+        // One more than there are says that the results are there too.
+        tell(work.made[my], f.across + 1)
+    }
+}
+
+/// `code_rows` by `n` threads.
+priv fn rows_on(f: Frame, bands: [Band], hidden: [u8], n: u64) -> Vec<Sent> needs { std.tasks.Tasks } {
+    let made: Vec<std.sync.Atomic<u64>> = []
+    let sent: Vec<std.sync.Mutex<Sent>> = []
+    let below: Vec<std.sync.Mutex<Below>> = []
+    for _ in 0..f.down { made.push(std.sync.Atomic.new(0u64)); sent.push(std.sync.Mutex.new(Sent { tokens: [], names: [], seen: [], skipped: 0 })) }
+    for _ in 0..EDGES { below.push(std.sync.Mutex.new(below_new(f.across))) }
+    let work = Work { next: std.sync.Atomic.new(0u64), made: move made, below: move below, sent: move sent }
+    std.tasks.parallel_for(n, |i: u64| -> () { rows_shared(work, f, bands, hidden) })
+    let Work { next: _, made: _, below: edges, sent: slots } = move work
+    for e in move edges { let _ = std.sync.Mutex.into_inner(move e) }
+    let out: Vec<Sent> = []
+    for s in move slots { out.push(std.sync.Mutex.into_inner(move s)) }
+    move out
+}
+
+/// Like `encode_lossy`, and with the same result, but by up to `most` threads if the picture is large.
+pub fn encode_lossy_on(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32, holes: bool, most: u64) -> Vec<u8> needs { std.tasks.Tasks }
+    requires w > 0 && h > 0 && w <= MAX_LOSSY_SIDE && h <= MAX_LOSSY_SIDE && rgba.len() == w * h * 4 {
+    let down = (h + 15) / 16
+    let n = if most > MOST_THREADS { MOST_THREADS } else { most }
+    if n < 2 || down < n || (w + 15) / 16 * down < FEW_BLOCKS { return encode_lossy(rgba, w, h, quality, effort, holes) }
+    let seen = seen_of(rgba, w, h, holes)
+    let hidden = seen.hidden.view_of()
+    let made = logs_new()
+    let logs = made.table.view_of()
+    let from = if holes { seen.rgba.view_of() } else { rgba }
+    let made_ = std.tasks.run_workers(n, |i: u64| -> Band { band_of(from, w, h, hidden, logs, i, n) })
+    let bands = made_.view_of()
+    for simple in 0..3u32 {
+        let f = frame_new(bands, hidden, logs, w, h, quality, effort, simple)
+        let c = frame_coded(f, rows_on(f, bands, hidden, n).view_of())
+        let bodies: Vec<Vec<u8>> = []
+        if c.lists.len() == 1 { bodies = code_all(c) } else {
+            let k = if n > 4 { 4u64 } else { n }
+            let shares = std.tasks.run_workers(k, |i: u64| -> Vec<Vec<u8>> { code_share(c, i, k) })
+            for p in 0..4u64 { bodies.push(shares[p % k][p / k].view_of().to_vec()) }
+            bodies.push(shares[0][shares[0].len() - 1].view_of().to_vec())
+        }
+        let out = frame_file(bodies.view_of(), w, h)
+        if out.len() > 0 { return out }
+    }
+    []
+}

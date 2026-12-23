@@ -59,20 +59,22 @@ priv fn picture(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8> {
         put_chunk(mut out, "VP8L", encode(rgba, w, h, how.exact, how.effort).view_of())
         return std.bytes.Bytes.into_vec(move out)
     }
-    if !see_through(rgba) {
-        put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), how.effort, false).view_of())
-        return std.bytes.Bytes.into_vec(move out)
-    }
-    // Alpha is stored as the green of a lossless picture without its 5-byte header.
+    let holes = see_through(rgba)
+    if holes { put_alpha(mut out, rgba, w, h, how.effort) }
+    put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), how.effort, holes).view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Store alpha as the green of a lossless picture without its 5-byte header.
+@overflow(wrap)
+priv fn put_alpha(mut out: std.bytes.Bytes, rgba: [u8], w: u64, h: u64, effort: u32) {
     let alpha: Vec<u8> = Vec.filled(w * h * 4, 0u8)
     for i in 0..w * h { alpha[i * 4 + 1] = rgba[i * 4 + 3]; alpha[i * 4 + 3] = 255u8 }
-    let stream = encode(alpha.view_of(), w, h, true, how.effort)
+    let stream = encode(alpha.view_of(), w, h, true, effort)
     let kept = std.bytes.Bytes.with_capacity(stream.len())
     kept.push_byte(1u8)
     kept.push_bytes(stream.view_of()[5..stream.len()])
     put_chunk(mut out, "ALPH", kept.view_of())
-    put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), how.effort, true).view_of())
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// The largest side a picture may have.
@@ -82,12 +84,27 @@ pub fn largest(how: Options) -> u64 { if how.quality >= LOSSLESS { MAX_SIDE } el
 @overflow(wrap)
 pub fn still(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8>
     requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
-    let made = picture(rgba, w, h, how)
-    // Only pictures with transparency start with their alpha.
-    if made[0] != 65u8 { return riff(made.view_of()) }
+    file_of(picture(rgba, w, h, how).view_of(), w, h)
+}
+
+/// The same file made by up to `threads` threads. Only large lossy pictures use more than one.
+pub fn still_on(rgba: [u8], w: u64, h: u64, how: Options, threads: u64) -> Vec<u8> needs { std.tasks.Tasks }
+    requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
+    if how.quality >= LOSSLESS || threads < 2 { return still(rgba, w, h, how) }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let holes = see_through(rgba)
+    if holes { put_alpha(mut out, rgba, w, h, how.effort) }
+    put_chunk(mut out, "VP8 ", encode_lossy_on(rgba, w, h, how.quality.to_f32(), how.effort, holes, threads).view_of())
+    file_of(out.view_of(), w, h)
+}
+
+@overflow(wrap)
+priv fn file_of(made: [u8], w: u64, h: u64) -> Vec<u8> {
+    // Only lossy pictures with transparency start with their alpha.
+    if made[0] != 65u8 { return riff(made) }
     let out = std.bytes.Bytes.with_capacity(made.len() + 18)
     put_header(mut out, w, h, 0x10)
-    out.push_bytes(made.view_of())
+    out.push_bytes(made)
     riff(out.view_of())
 }
 
