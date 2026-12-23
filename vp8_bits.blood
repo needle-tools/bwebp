@@ -3,6 +3,7 @@ namespace bwebp
 /// Where VP8's arithmetic coder is: every bit comes with the probability, out of 256, that it is 0.
 @derive(Copy)
 priv struct Stand {
+    /// How wide the range is, from 128 to 255.
     range: u32
     /// Bits waiting in `value`, less 16.
     bits: i32
@@ -12,28 +13,26 @@ priv struct Stand {
 /// A coder with its output in words of 32 bits, each with a carry into the one before still on top.
 priv struct Lane { stand: Stand, words: Vec<u64> }
 
-priv fn lane_new(capacity: u64) -> Lane { Lane { stand: Stand { range: 254, bits: 0 - 8, value: 0 }, words: Vec.with_capacity(capacity) } }
+priv fn lane_new(capacity: u64) -> Lane { Lane { stand: Stand { range: 255, bits: 0 - 8, value: 0 }, words: Vec.with_capacity(capacity) } }
 
-/// Code one bit, given as 0 or all ones. Bits are hard to predict, so nothing here branches on them.
+/// Code one bit. Bits are hard to predict, so nothing here should branch on them.
 @inline(always)
 @overflow(wrap)
-priv fn after_bit(c: Stand, one: u32, prob: u32) -> Stand {
-    let split = (c.range * prob) >> 8
-    let value = c.value + ((split + 1) & one).to_u64()
-    let left = (if one != 0 { c.range - split - 1 } else { split }) + 1
-    // Shift until the range fills 7 bits again.
+priv fn after_bit(c: Stand, bit: bool, prob: u32) -> Stand {
+    let split = (((c.range - 1) * prob) >> 8) + 1
+    let left = if bit { c.range - split } else { split }
+    let value = c.value + (if bit { split } else { 0u32 }).to_u64()
+    // Shift until the range fills 8 bits again.
     let shift = left.leading_zeros() - 24
-    Stand { range: (left << shift) - 1, bits: c.bits + shift.to_i32(), value: value << shift.to_u64() }
+    Stand { range: left << shift, bits: c.bits + shift.to_i32(), value: value << shift.to_u64() }
 }
 
+/// Code the token in the 16 bits of `four` from bit `at` on.
 @inline(always)
 @overflow(wrap)
-priv fn after_token(c: Stand, tokens: [u8], i: u64, probs: [u8; 4096]) -> Stand {
-    let v = std.bytes.load_u16_le(tokens, i * 2).to_u32()
-    after_bit(c, 0 - (v >> 15), probs[(v & 4095).to_u64()].to_u32())
-}
+priv fn after_token(c: Stand, four: u64, at: u64, probs: [u8; 4096]) -> Stand { after_bit(c, four & (0x8000u64 << at) != 0, probs[((four >> at) & 4095)].to_u32()) }
 
-/// Put 32 bits away if there are that many. This has to happen after every other bit.
+/// Put 32 bits away if there are that many. This has to happen after every third bit.
 @inline(always)
 @overflow(wrap)
 priv fn settle(c: Stand, mut words: Vec<u64>) -> Stand {
@@ -86,43 +85,65 @@ priv fn course_next(mut c: Course, rows: [u64]) -> bool {
 /// Code the first `n` tokens of each: four rows and part of the first partition.
 @inline(never)
 @overflow(wrap)
-priv fn code_five(mut a: Lane, mut b: Lane, mut c: Lane, mut d: Lane, mut head: Lane, ta: [u8], tb: [u8], tc: [u8], td: [u8], th: [u8], n: u64, probs: [u8; 4096]) {
+priv fn code_five(mut a: Lane, mut b: Lane, mut c: Lane, mut d: Lane, mut e: Lane, ta: [u8], tb: [u8], tc: [u8], td: [u8], te: [u8], n: u64, probs: [u8; 4096]) {
     let sa = a.stand
     let sb = b.stand
     let sc = c.stand
     let sd = d.stand
-    let sh = head.stand
+    let se = e.stand
+    // 48 tokens of each at a time, all next to each other, so that one place is enough for all.
+    let some = [0u8; 496]
     let i: u64 = 0
-    while i + 1 < n {
-        sa = after_token(sa, ta, i, probs)
-        sb = after_token(sb, tb, i, probs)
-        sc = after_token(sc, tc, i, probs)
-        sd = after_token(sd, td, i, probs)
-        sh = after_token(sh, th, i, probs)
-        sa = after_token(sa, ta, i + 1, probs)
-        sb = after_token(sb, tb, i + 1, probs)
-        sc = after_token(sc, tc, i + 1, probs)
-        sd = after_token(sd, td, i + 1, probs)
-        sh = after_token(sh, th, i + 1, probs)
-        sa = settle(sa, mut a.words)
-        sb = settle(sb, mut b.words)
-        sc = settle(sc, mut c.words)
-        sd = settle(sd, mut d.words)
-        sh = settle(sh, mut head.words)
-        i += 2
+    while i + 48 <= n {
+        for k in 0..6u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(ta, i * 2 + k * 16), mut some, k * 16)
+            std.simd.u8x16.store(std.simd.u8x16.load(tb, i * 2 + k * 16), mut some, k * 16 + 96)
+            std.simd.u8x16.store(std.simd.u8x16.load(tc, i * 2 + k * 16), mut some, k * 16 + 192)
+            std.simd.u8x16.store(std.simd.u8x16.load(td, i * 2 + k * 16), mut some, k * 16 + 288)
+            std.simd.u8x16.store(std.simd.u8x16.load(te, i * 2 + k * 16), mut some, k * 16 + 384)
+        }
+        for k in 0..16u64 {
+            let wa = std.bytes.load_u64_le(some, k * 6)
+            let wb = std.bytes.load_u64_le(some, k * 6 + 96)
+            let wc = std.bytes.load_u64_le(some, k * 6 + 192)
+            let wd = std.bytes.load_u64_le(some, k * 6 + 288)
+            let we = std.bytes.load_u64_le(some, k * 6 + 384)
+            sa = after_token(sa, wa, 0, probs)
+            sb = after_token(sb, wb, 0, probs)
+            sc = after_token(sc, wc, 0, probs)
+            sd = after_token(sd, wd, 0, probs)
+            se = after_token(se, we, 0, probs)
+            sa = after_token(sa, wa, 16, probs)
+            sb = after_token(sb, wb, 16, probs)
+            sc = after_token(sc, wc, 16, probs)
+            sd = after_token(sd, wd, 16, probs)
+            se = after_token(se, we, 16, probs)
+            sa = after_token(sa, wa, 32, probs)
+            sb = after_token(sb, wb, 32, probs)
+            sc = after_token(sc, wc, 32, probs)
+            sd = after_token(sd, wd, 32, probs)
+            se = after_token(se, we, 32, probs)
+            sa = settle(sa, mut a.words)
+            sb = settle(sb, mut b.words)
+            sc = settle(sc, mut c.words)
+            sd = settle(sd, mut d.words)
+            se = settle(se, mut e.words)
+        }
+        i += 48
     }
-    if i < n {
-        sa = settle(after_token(sa, ta, i, probs), mut a.words)
-        sb = settle(after_token(sb, tb, i, probs), mut b.words)
-        sc = settle(after_token(sc, tc, i, probs), mut c.words)
-        sd = settle(after_token(sd, td, i, probs), mut d.words)
-        sh = settle(after_token(sh, th, i, probs), mut head.words)
+    while i < n {
+        sa = settle(after_token(sa, std.bytes.load_u16_le(ta, i * 2).to_u64(), 0, probs), mut a.words)
+        sb = settle(after_token(sb, std.bytes.load_u16_le(tb, i * 2).to_u64(), 0, probs), mut b.words)
+        sc = settle(after_token(sc, std.bytes.load_u16_le(tc, i * 2).to_u64(), 0, probs), mut c.words)
+        sd = settle(after_token(sd, std.bytes.load_u16_le(td, i * 2).to_u64(), 0, probs), mut d.words)
+        se = settle(after_token(se, std.bytes.load_u16_le(te, i * 2).to_u64(), 0, probs), mut e.words)
+        i += 1
     }
     a.stand = sa
     b.stand = sb
     c.stand = sc
     d.stand = sd
-    head.stand = sh
+    e.stand = se
 }
 
 @inline(never)
@@ -132,27 +153,46 @@ priv fn code_four(mut a: Lane, mut b: Lane, mut c: Lane, mut d: Lane, ta: [u8], 
     let sb = b.stand
     let sc = c.stand
     let sd = d.stand
+    // 48 tokens of each at a time, all next to each other, so that one place is enough for all.
+    let some = [0u8; 400]
     let i: u64 = 0
-    while i + 1 < n {
-        sa = after_token(sa, ta, i, probs)
-        sb = after_token(sb, tb, i, probs)
-        sc = after_token(sc, tc, i, probs)
-        sd = after_token(sd, td, i, probs)
-        sa = after_token(sa, ta, i + 1, probs)
-        sb = after_token(sb, tb, i + 1, probs)
-        sc = after_token(sc, tc, i + 1, probs)
-        sd = after_token(sd, td, i + 1, probs)
-        sa = settle(sa, mut a.words)
-        sb = settle(sb, mut b.words)
-        sc = settle(sc, mut c.words)
-        sd = settle(sd, mut d.words)
-        i += 2
+    while i + 48 <= n {
+        for k in 0..6u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(ta, i * 2 + k * 16), mut some, k * 16)
+            std.simd.u8x16.store(std.simd.u8x16.load(tb, i * 2 + k * 16), mut some, k * 16 + 96)
+            std.simd.u8x16.store(std.simd.u8x16.load(tc, i * 2 + k * 16), mut some, k * 16 + 192)
+            std.simd.u8x16.store(std.simd.u8x16.load(td, i * 2 + k * 16), mut some, k * 16 + 288)
+        }
+        for k in 0..16u64 {
+            let wa = std.bytes.load_u64_le(some, k * 6)
+            let wb = std.bytes.load_u64_le(some, k * 6 + 96)
+            let wc = std.bytes.load_u64_le(some, k * 6 + 192)
+            let wd = std.bytes.load_u64_le(some, k * 6 + 288)
+            sa = after_token(sa, wa, 0, probs)
+            sb = after_token(sb, wb, 0, probs)
+            sc = after_token(sc, wc, 0, probs)
+            sd = after_token(sd, wd, 0, probs)
+            sa = after_token(sa, wa, 16, probs)
+            sb = after_token(sb, wb, 16, probs)
+            sc = after_token(sc, wc, 16, probs)
+            sd = after_token(sd, wd, 16, probs)
+            sa = after_token(sa, wa, 32, probs)
+            sb = after_token(sb, wb, 32, probs)
+            sc = after_token(sc, wc, 32, probs)
+            sd = after_token(sd, wd, 32, probs)
+            sa = settle(sa, mut a.words)
+            sb = settle(sb, mut b.words)
+            sc = settle(sc, mut c.words)
+            sd = settle(sd, mut d.words)
+        }
+        i += 48
     }
-    if i < n {
-        sa = settle(after_token(sa, ta, i, probs), mut a.words)
-        sb = settle(after_token(sb, tb, i, probs), mut b.words)
-        sc = settle(after_token(sc, tc, i, probs), mut c.words)
-        sd = settle(after_token(sd, td, i, probs), mut d.words)
+    while i < n {
+        sa = settle(after_token(sa, std.bytes.load_u16_le(ta, i * 2).to_u64(), 0, probs), mut a.words)
+        sb = settle(after_token(sb, std.bytes.load_u16_le(tb, i * 2).to_u64(), 0, probs), mut b.words)
+        sc = settle(after_token(sc, std.bytes.load_u16_le(tc, i * 2).to_u64(), 0, probs), mut c.words)
+        sd = settle(after_token(sd, std.bytes.load_u16_le(td, i * 2).to_u64(), 0, probs), mut d.words)
+        i += 1
     }
     a.stand = sa
     b.stand = sb
@@ -165,19 +205,32 @@ priv fn code_four(mut a: Lane, mut b: Lane, mut c: Lane, mut d: Lane, ta: [u8], 
 priv fn code_two(mut a: Lane, mut b: Lane, ta: [u8], tb: [u8], n: u64, probs: [u8; 4096]) {
     let sa = a.stand
     let sb = b.stand
+    // 48 tokens of each at a time, all next to each other, so that one place is enough for all.
+    let some = [0u8; 208]
     let i: u64 = 0
-    while i + 1 < n {
-        sa = after_token(sa, ta, i, probs)
-        sb = after_token(sb, tb, i, probs)
-        sa = after_token(sa, ta, i + 1, probs)
-        sb = after_token(sb, tb, i + 1, probs)
-        sa = settle(sa, mut a.words)
-        sb = settle(sb, mut b.words)
-        i += 2
+    while i + 48 <= n {
+        for k in 0..6u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(ta, i * 2 + k * 16), mut some, k * 16)
+            std.simd.u8x16.store(std.simd.u8x16.load(tb, i * 2 + k * 16), mut some, k * 16 + 96)
+        }
+        for k in 0..16u64 {
+            let wa = std.bytes.load_u64_le(some, k * 6)
+            let wb = std.bytes.load_u64_le(some, k * 6 + 96)
+            sa = after_token(sa, wa, 0, probs)
+            sb = after_token(sb, wb, 0, probs)
+            sa = after_token(sa, wa, 16, probs)
+            sb = after_token(sb, wb, 16, probs)
+            sa = after_token(sa, wa, 32, probs)
+            sb = after_token(sb, wb, 32, probs)
+            sa = settle(sa, mut a.words)
+            sb = settle(sb, mut b.words)
+        }
+        i += 48
     }
-    if i < n {
-        sa = settle(after_token(sa, ta, i, probs), mut a.words)
-        sb = settle(after_token(sb, tb, i, probs), mut b.words)
+    while i < n {
+        sa = settle(after_token(sa, std.bytes.load_u16_le(ta, i * 2).to_u64(), 0, probs), mut a.words)
+        sb = settle(after_token(sb, std.bytes.load_u16_le(tb, i * 2).to_u64(), 0, probs), mut b.words)
+        i += 1
     }
     a.stand = sa
     b.stand = sb
@@ -188,14 +241,19 @@ priv fn code_two(mut a: Lane, mut b: Lane, ta: [u8], tb: [u8], n: u64, probs: [u
 priv fn code_one(mut a: Lane, ta: [u8], n: u64, probs: [u8; 4096]) {
     let sa = a.stand
     let i: u64 = 0
-    while i + 1 < n {
-        sa = after_token(sa, ta, i, probs)
-        sa = after_token(sa, ta, i + 1, probs)
-        sa = settle(sa, mut a.words)
-        i += 2
+    while i + 48 <= n {
+        for k in 0..16u64 {
+            let wa = std.bytes.load_u32_le(ta, i * 2 + k * 6).to_u64() | (std.bytes.load_u16_le(ta, i * 2 + k * 6 + 4).to_u64() << 32)
+            sa = after_token(sa, wa, 0, probs)
+            sa = after_token(sa, wa, 16, probs)
+            sa = after_token(sa, wa, 32, probs)
+            sa = settle(sa, mut a.words)
+        }
+        i += 48
     }
-    if i < n {
-        sa = settle(after_token(sa, ta, i, probs), mut a.words)
+    while i < n {
+        sa = settle(after_token(sa, std.bytes.load_u16_le(ta, i * 2).to_u64(), 0, probs), mut a.words)
+        i += 1
     }
     a.stand = sa
 }
@@ -264,5 +322,5 @@ priv fn code_bits(mut c: Lane, value: u32, count: u32) {
 }
 
 priv fn code(mut c: Lane, bit: bool, prob: u32) {
-    c.stand = settle(after_bit(c.stand, if bit { 0xffffffffu32 } else { 0 }, prob), mut c.words)
+    c.stand = settle(after_bit(c.stand, bit, prob), mut c.words)
 }
