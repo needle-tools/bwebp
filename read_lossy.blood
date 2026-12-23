@@ -141,7 +141,7 @@ priv fn paint_row(mut c: Canvas, look: Look, my: u64, mut row: Row) {
     }
 }
 
-/// Smooth what can be after painting row `my`, put it out and make room for the next row.
+/// Smooth what can be after painting row `my`, and put it out.
 @overflow(wrap)
 priv fn finish_rows(mut c: Canvas, look: Look, my: u64, mut out: Vec<u8>) {
     let stride = c.stride
@@ -173,6 +173,12 @@ priv fn finish_rows(mut c: Canvas, look: Look, my: u64, mut out: Vec<u8>) {
         convert_rows(c.px, first, one, two, apart, stride, c.w, pair, mut out.view_of_mut(), done * c.w * 4, mut c.spare.view_of_mut())
         c.done += if pair { 2 } else { 1 }
     }
+}
+
+/// Make room for the next row.
+@overflow(wrap)
+priv fn next_slot(mut c: Canvas) {
+    let stride = c.stride
     c.slot += 1
     if c.slot > KEPT {
         // Back to the start with the last two rows.
@@ -182,9 +188,12 @@ priv fn finish_rows(mut c: Canvas, look: Look, my: u64, mut out: Vec<u8>) {
     }
 }
 
-/// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels to RGBA.
+/// What the header says.
+priv struct Head { rules: Rules, look: Look, now: Progress }
+
+/// Read the header of the payload of a `VP8 ` chunk, and prepare `probs` and `links`.
 @overflow(wrap)
-priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: [u64; 4096]) -> Head fails { Broken } {
     if data.len() < 10 { fail Broken { at: data.len() } }
     let tag = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16)
     if tag & 1 != 0 || (tag >> 4) & 1 == 0 || data[3] != 0x9du8 || data[4] != 1u8 || data[5] != 0x2au8 { fail Broken { at: 0 } }
@@ -249,9 +258,7 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
     number_of(mut r, data, 1)
     let given = TOKEN_PROB
     for i in 0..PROBS { if bit(mut r, data, UPDATE_PROB[i].to_u64()) { given[i] = prob_of(mut r, data).to_u8() } }
-    let probs = [0u8; 4096]
     spread_probs(given, mut probs)
-    let links = [0u64; 4096]
     // Worth preparing if there are enough levels.
     let dense = data.len() > DENSE
     if dense { links_of(mut probs, mut links) }
@@ -264,16 +271,27 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
         let l = levels[k] + by_ref[0]
         smooth[k] = [pinned(l, 63).to_u8(), pinned(l + by_mode[0], 63).to_u8()]
     }
-    let look = Look { across, steps, smooth, simple, filtered: strength != 0, sharp }
-    let rules = Rules { mapped, tree, skips, skip_prob, dense }
-    let now = Progress { first: r, others: move readers, up_some: Vec.filled(across, 0u32), up_small: Vec.filled(across * 4, 0u8) }
-    let row = row_of(across)
+    Head {
+        look: Look { across, steps, smooth, simple, filtered: strength != 0, sharp },
+        rules: Rules { mapped, tree, skips, skip_prob, dense },
+        now: Progress { first: r, others: move readers, up_some: Vec.filled(across, 0u32), up_small: Vec.filled(across * 4, 0u8) } }
+}
+
+/// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels to RGBA.
+@overflow(wrap)
+priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+    let probs = [0u8; 4096]
+    let links = [0u64; 4096]
+    let head = read_head(data, w, h, mut probs, mut links)?
+    let look = head.look
+    let row = row_of(look.across)
     let c = canvas_of(w, h, look)
     let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
     for my in 0..c.down {
-        read_row(data, rules, look, probs, links, my, mut now, mut row)?
+        read_row(data, head.rules, look, probs, links, my, mut head.now, mut row)?
         paint_row(mut c, look, my, mut row)
         finish_rows(mut c, look, my, mut out)
+        next_slot(mut c)
     }
     out
 }

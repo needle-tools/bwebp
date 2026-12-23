@@ -1,0 +1,93 @@
+namespace bwebp
+
+// Lossy decoding on three cores: one reads, one paints and one smooths and converts. Each works on a row
+// of macroblocks and passes it on. The rows go in circles, so nothing is allocated on the way.
+
+/// How many rows can wait between two of them.
+const WAITING: u64 = 8
+
+/// A painted row of macroblocks, luma first, and the strengths of its filter.
+priv struct Strip { px: Vec<u8>, smooth: Vec<u8> }
+
+/// Paint the rows that arrive and pass them on.
+@overflow(wrap)
+priv fn paint_all(w: u64, h: u64, look: Look, full: std.sync.Channel<Row>, empty: std.sync.Channel<Row>, painted: std.sync.Channel<Strip>, blank: std.sync.Channel<Strip>) {
+    let c = canvas_of(w, h, look)
+    let small = 8 * c.stride
+    for my in 0..c.down {
+        let row = try { full.recv()? } catch { std.sync.ChannelClosed {} => { break } }
+        paint_row(mut c, look, my, mut row)
+        let _ = empty.try_send(move row)
+        let strip = try { blank.recv()? } catch { std.sync.ChannelClosed {} => { break } }
+        move_across(c.px, c.slot * 2 * small, mut strip.px.view_of_mut(), 0, 2 * small)
+        move_across(c.px, c.chroma - 32 + c.slot * small, mut strip.px.view_of_mut(), 2 * small, small)
+        std.mem.swap(mut c.smooth, mut strip.smooth)
+        let _ = painted.try_send(move strip)
+        next_slot(mut c)
+    }
+    painted.close()
+}
+
+/// Smooth and convert the rows that arrive.
+@overflow(wrap)
+priv fn finish_all(w: u64, h: u64, look: Look, painted: std.sync.Channel<Strip>, blank: std.sync.Channel<Strip>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let c = canvas_of(w, h, look)
+    let small = 8 * c.stride
+    for my in 0..c.down {
+        let strip = try { painted.recv()? } catch { std.sync.ChannelClosed {} => { break } }
+        move_across(strip.px, 0, mut c.px.view_of_mut(), c.slot * 2 * small, 2 * small)
+        move_across(strip.px, 2 * small, mut c.px.view_of_mut(), c.chroma - 32 + c.slot * small, small)
+        std.mem.swap(mut c.smooth, mut strip.smooth)
+        let _ = blank.try_send(move strip)
+        finish_rows(mut c, look, my, mut out)
+        next_slot(mut c)
+    }
+    out
+}
+
+/// Copy `count` bytes, a multiple of 32.
+@overflow(wrap)
+priv fn move_across(from: [u8], at: u64, mut to: [u8], start: u64, count: u64) {
+    let i: u64 = 0
+    while i < count { std.simd.u8x32.store(std.simd.u8x32.load(from, at + i), mut to, start + i); i += 32 }
+}
+
+/// The same as `read_lossy`, but on up to three cores.
+@overflow(wrap)
+priv fn read_lossy_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Broken } {
+    let probs = [0u8; 4096]
+    let links = [0u64; 4096]
+    let head = read_head(data, w, h, mut probs, mut links)?
+    let look = head.look
+    let down = (h + 15) >> 4
+    let size = 24 * (look.across * 16 + 128)
+    let full: std.sync.Channel<Row> = std.sync.Channel.new(WAITING)
+    let empty: std.sync.Channel<Row> = std.sync.Channel.new(WAITING)
+    let painted: std.sync.Channel<Strip> = std.sync.Channel.new(WAITING)
+    let blank: std.sync.Channel<Strip> = std.sync.Channel.new(WAITING)
+    for _ in 0..WAITING {
+        let _ = empty.try_send(row_of(look.across))
+        let _ = blank.try_send(Strip { px: Vec.filled(size, 0u8), smooth: Vec.filled(look.across, 0u8) })
+    }
+    let bad: Option<Broken> = .None
+    let out = scope {
+        let painter = fork { paint_all(w, h, look, full, empty, painted, blank) }
+        let finisher = fork { finish_all(w, h, look, painted, blank) }
+        for my in 0..down {
+            let row = try { empty.recv()? } catch { std.sync.ChannelClosed {} => { break } }
+            let read = try { read_row(data, head.rules, look, probs, links, my, mut head.now, mut row)?; true } catch { Broken { at } => { bad = .Some(Broken { at }); false } }
+            if !read { break }
+            let _ = full.try_send(move row)
+        }
+        full.close()
+        std.tasks.Task.join_ok(move painter)
+        std.tasks.Task.join_ok(move finisher)
+    }
+    std.sync.Channel.release(move full)
+    std.sync.Channel.release(move empty)
+    std.sync.Channel.release(move painted)
+    std.sync.Channel.release(move blank)
+    if bad is .Some(b) { fail b }
+    out
+}
