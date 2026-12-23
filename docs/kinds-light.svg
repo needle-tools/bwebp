@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 473" width="860" height="473" role="img" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title>Lossless file size by kind of picture, bwebp and the image package against libwebp</title>
+<rect width="860" height="473" fill="#ffffff"/>
+<text x="16.0" y="26.0" fill="#191919" font-size="14" text-anchor="start" font-weight="600">Lossless file size by kind of picture</text>
+<text x="16.0" y="46.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">libwebp’s default = 100%, further left is smaller</text>
+<circle cx="605.0" cy="22.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="615.0" y="26.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">bwebp</text>
+<circle cx="677.0" cy="22.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="687.0" y="26.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">Blood’s image package</text>
+<line x1="271.0" y1="66.0" x2="271.0" y2="441.0" stroke="#e6e6e6"/>
+<text x="271.0" y="459.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">100%</text>
+<line x1="393.0" y1="66.0" x2="393.0" y2="441.0" stroke="#e6e6e6"/>
+<text x="393.0" y="459.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">120%</text>
+<line x1="515.0" y1="66.0" x2="515.0" y2="441.0" stroke="#e6e6e6"/>
+<text x="515.0" y="459.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">140%</text>
+<line x1="637.0" y1="66.0" x2="637.0" y2="441.0" stroke="#e6e6e6"/>
+<text x="637.0" y="459.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">160%</text>
+<line x1="759.0" y1="66.0" x2="759.0" y2="441.0" stroke="#e6e6e6"/>
+<text x="759.0" y="459.0" fill="#666666" font-size="11" text-anchor="middle" font-weight="400">180%</text>
+<line x1="271.0" y1="66.0" x2="271.0" y2="441.0" stroke="#666666" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="176.0" y="82.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Icons <tspan fill="#666666" font-size="11">(426)</tspan></text>
+<line x1="292.9" y1="78.0" x2="784.4" y2="78.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="292.9" cy="78.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="784.4" cy="78.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="794.4" y="82.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">184%</text>
+<text x="176.0" y="107.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Charts <tspan fill="#666666" font-size="11">(75)</tspan></text>
+<line x1="266.8" y1="103.0" x2="759.4" y2="103.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="266.8" cy="103.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="759.4" cy="103.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="769.4" y="107.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">180%</text>
+<text x="176.0" y="132.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Small PNG test files <tspan fill="#666666" font-size="11">(149)</tspan></text>
+<line x1="243.0" y1="128.0" x2="642.4" y2="128.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="243.0" cy="128.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="642.4" cy="128.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="652.4" y="132.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">161%</text>
+<text x="176.0" y="157.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Scanned pages <tspan fill="#666666" font-size="11">(38)</tspan></text>
+<line x1="250.6" y1="153.0" x2="485.6" y2="153.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="250.6" cy="153.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="485.6" cy="153.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="495.6" y="157.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">135%</text>
+<text x="176.0" y="182.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Web pages <tspan fill="#666666" font-size="11">(13)</tspan></text>
+<line x1="252.9" y1="178.0" x2="477.2" y2="178.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="252.9" cy="178.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="477.2" cy="178.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="487.2" y="182.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">134%</text>
+<text x="176.0" y="207.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Games <tspan fill="#666666" font-size="11">(618)</tspan></text>
+<line x1="255.4" y1="203.0" x2="466.3" y2="203.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="255.4" cy="203.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="466.3" cy="203.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="476.3" y="207.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">132%</text>
+<text x="176.0" y="232.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Emoji <tspan fill="#666666" font-size="11">(192)</tspan></text>
+<line x1="268.0" y1="228.0" x2="462.7" y2="228.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="268.0" cy="228.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="462.7" cy="228.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="472.7" y="232.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">131%</text>
+<text x="176.0" y="257.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">App screenshots <tspan fill="#666666" font-size="11">(88)</tspan></text>
+<line x1="262.4" y1="253.0" x2="446.2" y2="253.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="262.4" cy="253.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="446.2" cy="253.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="456.2" y="257.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">129%</text>
+<text x="176.0" y="282.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Cut-outs <tspan fill="#666666" font-size="11">(187)</tspan></text>
+<line x1="281.6" y1="278.0" x2="430.6" y2="278.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="281.6" cy="278.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="430.6" cy="278.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="440.6" y="282.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">126%</text>
+<text x="176.0" y="307.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Maps and comics <tspan fill="#666666" font-size="11">(8)</tspan></text>
+<line x1="276.9" y1="303.0" x2="406.1" y2="303.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="276.9" cy="303.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="406.1" cy="303.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="416.1" y="307.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">122%</text>
+<text x="176.0" y="332.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Textures <tspan fill="#666666" font-size="11">(1,430)</tspan></text>
+<line x1="270.3" y1="328.0" x2="375.4" y2="328.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="270.3" cy="328.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="375.4" cy="328.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="385.4" y="332.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">117%</text>
+<text x="176.0" y="357.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Pixel art <tspan fill="#666666" font-size="11">(201)</tspan></text>
+<line x1="266.9" y1="353.0" x2="372.4" y2="353.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="266.9" cy="353.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="372.4" cy="353.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="382.4" y="357.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">117%</text>
+<text x="176.0" y="382.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Science <tspan fill="#666666" font-size="11">(50)</tspan></text>
+<line x1="269.4" y1="378.0" x2="370.4" y2="378.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="269.4" cy="378.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="370.4" cy="378.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="380.4" y="382.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">116%</text>
+<text x="176.0" y="407.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Grey photos and relief <tspan fill="#666666" font-size="11">(20)</tspan></text>
+<line x1="266.3" y1="403.0" x2="364.6" y2="403.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="266.3" cy="403.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="364.6" cy="403.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="374.6" y="407.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">115%</text>
+<text x="176.0" y="432.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">Color photos <tspan fill="#666666" font-size="11">(228)</tspan></text>
+<line x1="259.7" y1="428.0" x2="327.7" y2="428.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="259.7" cy="428.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="327.7" cy="428.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="337.7" y="432.0" fill="#666666" font-size="11" text-anchor="start" font-weight="400">109%</text>
+</svg>

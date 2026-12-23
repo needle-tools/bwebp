@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 262" width="860" height="262" role="img" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title>Pictures that come out much larger than libwebp makes them</title>
+<rect width="860" height="262" fill="#ffffff"/>
+<text x="16.0" y="26.0" fill="#191919" font-size="14" text-anchor="start" font-weight="600">How many of 3,723 pictures come out much larger than libwebp’s</text>
+<text x="16.0" y="46.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">lossless, everyone at their default</text>
+<circle cx="605.0" cy="42.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="615.0" y="46.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">bwebp</text>
+<circle cx="677.0" cy="42.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="687.0" y="46.0" fill="#666666" font-size="12" text-anchor="start" font-weight="400">Blood’s image package</text>
+<text x="198.0" y="91.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">more than 10% larger</text>
+<rect x="210" y="70" width="39.3" height="15" rx="4.0" fill="#257de0"/>
+<text x="255.3" y="82.0" fill="#191919" font-size="12" text-anchor="start" font-weight="400">188</text>
+<rect x="210" y="87" width="560.0" height="15" rx="4.0" fill="#f47230"/>
+<text x="776.0" y="99.0" fill="#191919" font-size="12" text-anchor="start" font-weight="400">2,677</text>
+<text x="198.0" y="137.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">more than 50% larger</text>
+<rect x="210" y="116" width="2.0" height="15" rx="0.5" fill="#257de0"/>
+<text x="218.0" y="128.0" fill="#191919" font-size="12" text-anchor="start" font-weight="400">5</text>
+<rect x="210" y="133" width="170.1" height="15" rx="4.0" fill="#f47230"/>
+<text x="386.1" y="145.0" fill="#191919" font-size="12" text-anchor="start" font-weight="400">813</text>
+<text x="198.0" y="183.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">more than twice as large</text>
+<text x="212.0" y="174.0" fill="#191919" font-size="12" text-anchor="start" font-weight="400">0</text>
+<rect x="210" y="179" width="45.6" height="15" rx="4.0" fill="#f47230"/>
+<text x="261.6" y="191.0" fill="#191919" font-size="12" text-anchor="start" font-weight="400">218</text>
+<text x="198.0" y="229.0" fill="#191919" font-size="12" text-anchor="end" font-weight="400">more than 3× as large</text>
+<text x="212.0" y="220.0" fill="#191919" font-size="12" text-anchor="start" font-weight="400">0</text>
+<rect x="210" y="225" width="9.0" height="15" rx="4.0" fill="#f47230"/>
+<text x="225.0" y="237.0" fill="#191919" font-size="12" text-anchor="start" font-weight="400">43</text>
+<line x1="210.0" y1="64.0" x2="210.0" y2="246.0" stroke="#666666"/>
+</svg>
