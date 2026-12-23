@@ -147,6 +147,7 @@ priv fn span_of(mode: u32, late: bool, px: [u8], stride: u64, row: u64, from: u6
 }
 
 /// Residuals for the bytes `from..to` of one row. Up to 12 bytes after `to` are overwritten too.
+@inline(always)
 priv fn residual_span(mode: u32, late: bool, px: [u8], stride: u64, row: u64, from: u64, to: u64, mut out: [u8]) {
     match mode {
         0 => span_of(0, late, px, stride, row, from, to, mut out),
