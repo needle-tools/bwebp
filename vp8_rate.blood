@@ -191,8 +191,8 @@ priv fn refine(mut c: [i32; 16], s: Steps, r: Rates, kind: u64, first: u64, near
 
 /// The tokens of a picture in the order they are sent: the bit in the top, then either a place in
 /// the probability table or, with `GIVEN`, the probability itself. `seen` counts how often each
-/// place was used and how often with a 1.
-priv struct Tokens { list: Vec<u16>, seen: Vec<u32> }
+/// place was used, in the upper half, and how often with a 1.
+priv struct Tokens { list: Vec<u16>, seen: Vec<u64> }
 
 const GIVEN: u32 = 0x4000
 
@@ -200,8 +200,7 @@ const GIVEN: u32 = 0x4000
 @overflow(wrap)
 priv fn put(mut t: Tokens, place: u64, bit: bool) {
     let b = if bit { 1u32 } else { 0u32 }
-    t.seen[place * 2] += 1
-    t.seen[place * 2 + 1] += b
+    t.seen[place] += (1 << 32) | b.to_u64()
     t.list.push(((b << 15) | place.to_u32()).to_u16())
 }
 
@@ -255,10 +254,10 @@ priv fn put_levels(mut t: Tokens, kind: u64, levels: [i16], first: u64, end: u64
 /// Move `probs` to what the tokens so far suggest, where that pays for sending the change.
 /// `changed` receives which ones moved from the defaults.
 @overflow(wrap)
-priv fn fit_probs(r: Rates, seen: [u32], mut probs: [u8], mut changed: [u8]) {
+priv fn fit_probs(r: Rates, seen: [u64], mut probs: [u8], mut changed: [u8]) {
     for i in 0..PROBS {
-        let all = seen[i * 2].to_u64()
-        let ones = seen[i * 2 + 1].to_u64()
+        let all = seen[i] >> 32
+        let ones = seen[i] & 0xffffffff
         let old = TOKEN_PROB[i].to_u64()
         let new = if all == 0 { old } else { let v = 255 - ones * 255 / all; if v == 0 { 1u64 } else { v } }
         let flag = UPDATE_PROB[i].to_u64()

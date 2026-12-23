@@ -18,6 +18,51 @@ priv struct Tuning {
     refined: bool
 }
 
+/// Eight values from 0 to 255 as bytes.
+@inline(always)
+@overflow(wrap)
+priv fn put8(v: simd<i32, 8>, mut to: [u8], at: u64) {
+    let a = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(v, std.simd.i32x8.splat(0)), std.simd.i32x8.splat(255)))
+    let b = [0u8; 8]
+    for i in 0..8u64 { b[i] = a[i].to_u8() }
+    for i in 0..8u64 { to[at + i] = b[i] }
+}
+
+/// Luma of eight pixels.
+@inline(always)
+@overflow(wrap)
+priv fn luma8(rgba: [u8], x: u64, mut to: [u8], at: u64) {
+    let p = std.simd.i32x8.load(rgba, x * 4)
+    let low = std.simd.i32x8.splat(255)
+    let red = p & low
+    let green = (p >> std.simd.i32x8.splat(8)) & low
+    let blue = (p >> std.simd.i32x8.splat(16)) & low
+    let sum = red * std.simd.i32x8.splat(16839) + green * std.simd.i32x8.splat(33059) + blue * std.simd.i32x8.splat(6420) + std.simd.i32x8.splat(32768 + (16 << 16))
+    put8(sum >> std.simd.i32x8.splat(16), mut to, at)
+}
+
+/// U and V of eight squares of 2 x 2 pixels in the rows `a` and `b`.
+@inline(always)
+@overflow(wrap)
+priv fn chroma8(a: [u8], b: [u8], x: u64, mut blue: [u8], mut red: [u8], at: u64) {
+    let sums = [[0i32; 8]; 3]
+    let low = std.simd.i32x8.splat(255)
+    let four = [std.simd.i32x8.load(a, x * 8), std.simd.i32x8.load(a, x * 8 + 32), std.simd.i32x8.load(b, x * 8), std.simd.i32x8.load(b, x * 8 + 32)]
+    for c in 0..3u64 {
+        let by = std.simd.i32x8.splat((c * 8).to_i32())
+        let one = std.simd.i32x8.to_array(((four[0] >> by) & low) + ((four[2] >> by) & low))
+        let two = std.simd.i32x8.to_array(((four[1] >> by) & low) + ((four[3] >> by) & low))
+        for i in 0..4u64 { sums[c][i] = one[i * 2] + one[i * 2 + 1]; sums[c][4 + i] = two[i * 2] + two[i * 2 + 1] }
+    }
+    let r = std.simd.i32x8.from_array(sums[0])
+    let g = std.simd.i32x8.from_array(sums[1])
+    let c = std.simd.i32x8.from_array(sums[2])
+    let half = std.simd.i32x8.splat(131072 + (128 << 18))
+    let by = std.simd.i32x8.splat(18)
+    put8((c * std.simd.i32x8.splat(28800) - r * std.simd.i32x8.splat(9719) - g * std.simd.i32x8.splat(19081) + half) >> by, mut blue, at)
+    put8((r * std.simd.i32x8.splat(28800) - g * std.simd.i32x8.splat(24116) - c * std.simd.i32x8.splat(4684) + half) >> by, mut red, at)
+}
+
 /// RGBA pixels as VP8's planes. Chroma is the average of four pixels.
 @overflow(wrap)
 priv fn planes_of(rgba: [u8], w: u64, h: u64) -> Planes {
@@ -33,7 +78,9 @@ priv fn planes_of(rgba: [u8], w: u64, h: u64) -> Planes {
     for row in 0..h {
         let from = rgba[row * w * 4..(row + 1) * w * 4]
         let to = row * stride
-        for x in 0..w {
+        let whole = w & 0xfffffffffffffff8
+        for x in 0..whole / 8 { luma8(from, x * 8, mut luma, to + x * 8) }
+        for x in whole..w {
             let p = std.bytes.load_u32_le(from, x * 4)
             luma[to + x] = (((p & 255) * 16839 + ((p >> 8) & 255) * 33059 + ((p >> 16) & 255) * 6420 + 32768 + (16 << 16)) >> 16).to_u8()
         }
@@ -45,7 +92,9 @@ priv fn planes_of(rgba: [u8], w: u64, h: u64) -> Planes {
         let a = rgba[row * 2 * w * 4..(row * 2 + 1) * w * 4]
         let below = if row * 2 + 1 < h { row * 2 + 1 } else { h - 1 }
         let b = rgba[below * w * 4..(below + 1) * w * 4]
-        for x in 0..(w + 1) / 2 {
+        let whole = w / 16 * 8
+        for x in 0..whole / 8 { chroma8(a, b, x * 8, mut blue, mut red, row * half + x * 8) }
+        for x in whole..(w + 1) / 2 {
             let i = x * 8
             let j = if x * 2 + 1 < w { i + 4 } else { i }
             let r = (a[i].to_u32() + a[j].to_u32() + b[i].to_u32() + b[j].to_u32()).to_i32()
@@ -138,14 +187,36 @@ priv struct Near { flags: [u8; 9] }
 const WHOLE_RATE: [u32; 4] = [663, 919, 872, 919]
 const COLOUR_RATE: [u32; 4] = [302, 984, 439, 642]
 const SMALL_RATE: u32 = 211
-/// Effort 0 leaves luma that costs less than this whole, in 1/256 bits.
+const EVERY_FOURTH: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+/// Effort 0 leaves luma that costs less than this whole, in 1/256 bits, and only tries small blocks
+/// where the best whole predictor is rougher than this many steps.
 const CHEAP: u64 = 24000
+const ROUGH: u32 = 64
 
 @inline(always)
 @overflow(wrap)
 priv fn keep(mut c: Choice, block: u64, levels: [i16; 16], end: u64) {
     for i in 0..16u64 { c.levels[block * 16 + i] = levels[i] }
     c.ends[block] = end
+}
+
+/// How far the darkest and the lightest luma of a macroblock are apart.
+@inline(always)
+@overflow(wrap)
+priv fn contrast(src: [u8]) -> i32 {
+    let low = std.simd.u8x16.load(src, LUMA)
+    let high = low
+    for y in 1..16u64 {
+        let row = std.simd.u8x16.load(src, LUMA + y * SPAN8)
+        low = std.simd.u8x16.min(low, row)
+        high = std.simd.u8x16.max(high, row)
+    }
+    let a = std.simd.u8x16.to_array(low)
+    let b = std.simd.u8x16.to_array(high)
+    let least = 255u8
+    let most = 0u8
+    for i in 0..16u64 { if a[i] < least { least = a[i] }; if b[i] > most { most = b[i] } }
+    most.to_i32() - least.to_i32()
 }
 
 /// Predict luma whole by `mode` into `out` and `choice`.
@@ -224,7 +295,7 @@ priv fn left_by(sides: [u8; 256], b: u64, preds: [u8; 256], m: u64) -> [i32; 16]
 /// Predict luma in 4x4 blocks, working in `px`, which starts out with the neighbours. Gives up once
 /// the score passes `limit`. `sides` holds the pixels of `src` with those of each block in a lane.
 @overflow(wrap)
-priv fn try_small(src: [u8], sides: [u8; 256], mut px: [u8], t: Tuning, r: Rates, above: Near, beside: Near, up: [u8], left: [u8; 4], limit: u64, mut choice: Choice) {
+priv fn try_small(src: [u8], sides: [u8; 256], mut px: [u8], t: Tuning, r: Rates, above: Near, beside: Near, up: [u8], left: [u8; 4], small: [u32], limit: u64, mut choice: Choice) {
     let a = above
     let l = beside
     let worth = t.worth.to_u64()
@@ -232,6 +303,9 @@ priv fn try_small(src: [u8], sides: [u8; 256], mut px: [u8], t: Tuning, r: Rates
     let preds = [0u8; 256]
     // What a bit is worth against roughness rather than squared error grows with the step.
     let light = (t.luma.ac / 4 + 1).to_u32()
+    // With one try and nothing to beat, the score doesn't matter.
+    let only = t.tries == 1 && limit == 0xffffffffffffffff
+    let d = [0i16; 256]
     for b in 0..16u64 {
         let x = b & 3
         let y = b >> 2
@@ -239,9 +313,9 @@ priv fn try_small(src: [u8], sides: [u8; 256], mut px: [u8], t: Tuning, r: Rates
         predict_small(px, at, mut preds)
         let over = if y == 0 { up[x] } else { choice.small[b - 4] }
         let next = if x == 0 { left[y] } else { choice.small[b - 1] }
-        let rates = small_rates(r, over, next)
+        let row = (over.to_u64() * 10 + next.to_u64()) * 10
+        let rates = small[row..row + 10]
         let guess = [0u32; 10]
-        let d = [0i16; 256]
         for p in 0..16u64 {
             let s = std.simd.i16x16.splat(sides[p * 16 + b].to_i16())
             std.simd.i16x16.store_slice(s - std.simd.i16x16.widen_u8(std.simd.u8x16.load(preds, p * 16)), mut d, p * 16)
@@ -263,7 +337,7 @@ priv fn try_small(src: [u8], sides: [u8; 256], mut px: [u8], t: Tuning, r: Rates
             let levels = [0i16; 16]
             let end = quantize(mut c, t.luma, 0, mut levels)
             // Squared errors alone would favour blurry predictions.
-            let full = squared(was, c).to_u64() * 64 + (rates[m] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth
+            let full = if only { 0u64 } else { squared(was, c).to_u64() * 64 + (rates[m] + rate_of(r, WHOLE, levels, 0, end, near)).to_u64() * worth }
             let score = full + rough[m].to_u64() * t.luma.ac.to_u64() * 16
             if score < best {
                 best = score
@@ -445,6 +519,9 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     let indexes = segment(planes, hidden, made.table.view_of(), index, mut which.view_of_mut())
     let tunings = [tuning_of(indexes[0], effort), tuning_of(indexes[1], effort), tuning_of(indexes[2], effort), tuning_of(indexes[3], effort)]
     let r = rates_new(made.table.view_of())
+    // What each 4x4 predictor costs to name next to any two others.
+    let small: Vec<u32> = Vec.with_capacity(1000)
+    for k in 0..100u8 { for v in small_rates(r, k / 10, k % 10) { small.push(v) } }
     let probs = TOKEN_PROB
     let changed = [0u8; 1056]
     rates_update(mut r, probs)
@@ -456,7 +533,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     let blue = planes.u.view_of()
     let red = planes.v.view_of()
 
-    let tokens = Tokens { list: Vec.with_capacity(w * h / 4 + 1024), seen: Vec.filled(PROBS * 2, 0u32) }
+    let tokens = Tokens { list: Vec.with_capacity(w * h / 4 + 1024), seen: Vec.filled(PROBS, 0u64) }
     // For each macroblock its predictors and whether it has anything to send, and the 4x4 predictors.
     let kinds: Vec<u8> = Vec.with_capacity(across * down * 4)
     let smalls: Vec<u8> = Vec.with_capacity(across * down * 16)
@@ -508,9 +585,10 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
 
             // The same luma with the pixels of each 4x4 block in a lane.
             let sides = [0u8; 256]
-            for y in 0..16u64 { for x in 0..16u64 {
-                sides[((y & 3) * 4 + (x & 3)) * 16 + (y & 12) + (x >> 2)] = src[LUMA + y * SPAN8 + x]
-            } }
+            for y in 0..16u64 {
+                let row = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, LUMA + y * SPAN8), std.simd.u8x16.load(EVERY_FOURTH, 0)))
+                for k in 0..4u64 { for x in 0..4u64 { sides[((y & 3) * 4 + k) * 16 + (y & 12) + x] = row[k * 4 + x] } }
+            }
 
             // Luma, whole.
             choice.score = 0xffffffffffffffff
@@ -534,12 +612,15 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
                     let c = rough[m.to_u64()] * 128 + WHOLE_RATE[m.to_u64()] * (t.luma.ac / 4 + 1).to_u32()
                     if c < least { least = c; mode = m }
                 }
-                predict_square(mode, px, LUMA, 16, my > 0, mx > 0, mut pred)
-                try_whole(mode, src, pred, t, r, above, beside, mut whole, mut choice)
+                // Effort 0 leaves rough blocks to the small predictors, unless they are flat and just far off.
+                if t.refined || simple > 0 || rough[mode.to_u64()] < t.luma.ac.to_u32() * ROUGH || contrast(src) < t.luma.ac {
+                    predict_square(mode, px, LUMA, 16, my > 0, mx > 0, mut pred)
+                    try_whole(mode, src, pred, t, r, above, beside, mut whole, mut choice)
+                }
             }
             // Luma in small blocks.
             other.score = 0xffffffffffffffff
-            if !unseen && simple == 0 && (t.refined || choice.score > t.worth.to_u64() * CHEAP) { try_small(src, sides, mut px, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, choice.score, mut other) }
+            if !unseen && simple == 0 && (t.refined || choice.score > t.worth.to_u64() * CHEAP) { try_small(src, sides, mut px, t, r, above, beside, up_small[mx * 4..mx * 4 + 4], left, small.view_of(), choice.score, mut other) }
             if other.score < choice.score {
                 for i in 0..256u64 { choice.levels[i] = other.levels[i] }
                 for i in 0..16u64 { choice.ends[i] = other.ends[i] }
@@ -685,7 +766,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
         for mx in 0..across {
             let i = my * across + mx
             let k = kinds.view_of()[i * 4..i * 4 + 4]
-            let small = smalls.view_of()[i * 16..i * 16 + 16]
+            let own = smalls.view_of()[i * 16..i * 16 + 16]
             if parts {
                 let v = which[i].to_u64()
                 code(mut c, v >= 2, tree[0])
@@ -700,7 +781,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
                 for x in 0..4u64 { up_small[mx * 4 + x] = k[1]; left[x] = k[1] }
             } else {
                 for b in 0..16u64 {
-                    let v = small[b]
+                    let v = own[b]
                     code_small(mut c, v.to_u32(), up_small[mx * 4 + (b & 3)], left[b >> 2])
                     up_small[mx * 4 + (b & 3)] = v
                     left[b >> 2] = v
@@ -718,10 +799,7 @@ priv fn encode_frame(planes: Planes, hidden: [u8], w: u64, h: u64, quality: f32,
     // The file has 19 bits for this size.
     if head.len() >= 1 << 19 { return [] }
     let c = coder_new(tokens.list.len() / 8 + 1024)
-    for t in tokens.list {
-        let v = t.to_u32()
-        code(mut c, v >= 0x8000, if v & GIVEN != 0 { v & 255 } else { probs[(v & 0x3fff).to_u64()].to_u32() })
-    }
+    code_tokens(mut c, tokens.list.view_of(), probs)
     let body = coder_finish(move c)
 
     let out = std.bytes.Bytes.with_capacity(head.len() + body.len() + 16)

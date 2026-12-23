@@ -4,7 +4,7 @@ namespace bwebp
 priv struct Coder {
     priv out: Vec<u8>
     priv range: u32
-    priv value: u32
+    priv value: u64
     /// Bits waiting in `value`, less 8.
     priv bits: i32
     /// Bytes of 0xff held back in case a carry comes.
@@ -15,7 +15,7 @@ priv fn coder_new(capacity: u64) -> Coder { Coder { out: Vec.with_capacity(capac
 
 @overflow(wrap)
 priv fn coder_flush(mut c: Coder) {
-    let s = (8 + c.bits).to_u32()
+    let s = (8 + c.bits).to_u64()
     let b = c.value >> s
     c.value -= b << s
     c.bits -= 8
@@ -30,19 +30,48 @@ priv fn coder_flush(mut c: Coder) {
 @inline(always)
 @overflow(wrap)
 priv fn code(mut c: Coder, bit: bool, prob: u32) {
+    // Bits are hard to predict, so nothing here branches on them.
     let split = (c.range * prob) >> 8
-    if bit {
-        c.value += split + 1
-        c.range -= split + 1
-    } else { c.range = split }
-    if c.range < 127 {
-        // Shift until the range fills 7 bits again.
-        let shift = (c.range + 1).leading_zeros() - 24
-        c.range = ((c.range + 1) << shift) - 1
-        c.value = c.value << shift
-        c.bits += shift.to_i32()
-        if c.bits > 0 { coder_flush(mut c) }
+    let one = if bit { 0xffffffffu32 } else { 0 }
+    c.value += ((split + 1) & one).to_u64()
+    let left = (split & ~one) | ((c.range - split - 1) & one)
+    // Shift until the range fills 7 bits again.
+    let shift = (left + 1).leading_zeros() - 24
+    c.range = ((left + 1) << shift) - 1
+    c.value = c.value << shift.to_u64()
+    c.bits += shift.to_i32()
+    if c.bits > 0 { coder_flush(mut c) }
+}
+
+/// Code every token of a picture. The coder's state stays in registers for some 32 bits at a time.
+@overflow(wrap)
+priv fn code_tokens(mut c: Coder, tokens: [u16], probs: [u8; 1056]) {
+    let range = c.range
+    let value = c.value
+    let bits = c.bits
+    for t in tokens {
+        let v = t.to_u32()
+        let prob = if v & GIVEN != 0 { v & 255 } else { probs[(v & 0x3fff).to_u64()].to_u32() }
+        let split = (range * prob) >> 8
+        let one = 0 - (v >> 15)
+        value += ((split + 1) & one).to_u64()
+        let left = (split & ~one) | ((range - split - 1) & one)
+        let shift = (left + 1).leading_zeros() - 24
+        range = ((left + 1) << shift) - 1
+        value = value << shift.to_u64()
+        bits += shift.to_i32()
+        if bits > 32 {
+            c.value = value
+            c.bits = bits
+            while c.bits > 0 { coder_flush(mut c) }
+            value = c.value
+            bits = c.bits
+        }
     }
+    c.range = range
+    c.value = value
+    c.bits = bits
+    while c.bits > 0 { coder_flush(mut c) }
 }
 
 /// `count` bits of `value`, highest first, each as likely as not.
