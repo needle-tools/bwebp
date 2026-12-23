@@ -1154,6 +1154,50 @@ priv fn whole_size(logs: [u32], mut counts: [u32; 2112], times: u64) -> u64 {
     once + (size_of(logs, counts) - once) * (times - 1)
 }
 
+/// Whether most new pixels start a repeat of others from further away, and whether instead most
+/// differences from the pixel to the left are large ones seen before, judged by three stretches.
+/// The latter is so where colours repeat and alpha doesn't.
+@overflow(wrap)
+priv fn repeating(px: [u8], n: u64, w: u64) -> (bool, bool) {
+    let part: u64 = if n < 3 * STRIP { n / 3 } else { STRIP }
+    if part < 64 { return (false, false) }
+    let raw = [0u16; 4096]
+    let known = [0u32; 1024]
+    let moved = [0u32; 1024]
+    let fresh: u64 = 0
+    let groups: u64 = 0
+    let whole: u64 = 0
+    let steps: u64 = 0
+    for k in 0..3u64 {
+        let from = (n - part) * k / 2
+        for j in 0..4096u64 { raw[j] = 0 }
+        for j in 0..1024u64 { known[j] = 0; moved[j] = 0 }
+        for j in 2..part - 8 {
+            let i = from + j
+            let p = pixel(px, i)
+            let a = pixel(px, i - 1)
+            if p == a || i >= w && p == pixel(px, i - w) { continue }
+            fresh += 1
+            let slot = ((pair(px, i) * 0x9e37_79b1_85eb_ca87) >> 52) & 4095
+            let at = raw[slot].to_u64()
+            if at > 0 && equal4(px, from + at, i, 2) { groups += 1 }
+            raw[slot] = j.to_u16()
+            let key = cache_key(p)
+            if known[key] == p { whole += 1 }
+            known[key] = p
+            let d = minus(p, a)
+            let key = cache_key(d)
+            // Small differences are common in photos.
+            if moved[key] == d && ((d + 0x101010) & 0xe0e0e0) != 0 { steps += 1 }
+            moved[key] = d
+        }
+    }
+    (groups * 2 > fresh && fresh > 32, steps * 2 > fresh && steps > whole * 2 && fresh > 32)
+}
+
+/// Pixels in one of the stretches `repeating` looks at.
+const STRIP: u64 = 8192
+
 /// Whether most pixels are like the one to the left or above, judged by every eighth row.
 @overflow(wrap)
 priv fn flat(px: [u8], w: u64, h: u64) -> bool {
@@ -1232,8 +1276,14 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
         if way.indexed { return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, way).file }
         return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut held, w, h, none.view_of(), logs, effort, way).file
     }
+    let (copies, shifted) = if level < 2 && colours.len() == 0 { repeating(held, n, w) } else { (false, false) }
+    if shifted {
+        // One predictor for all of it keeps the repeats.
+        return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: NEVER, predict: 1, mode: 1, indexed: false, small: true, last: true }).file
+    }
+    if !small && copies { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true }).file }
     if !small { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }).file }
-    if level == 0 { return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, guess_way(logs, held, w, h)).file }
+    if level == 0 { return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, if copies { Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true } } else { guess_way(logs, held, w, h) }).file }
 
     // Estimates are poor for small pictures, so try everything quickly and then do the best one well.
     let thorough = level > 1
@@ -1394,7 +1444,7 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     } else { raw = Vec.filled(tiles, 0u64) }
     for t in 0..tiles { if busy[t] != 0u8 { raw[t] = 1 << 40 } }
     if way.predict < 2 { for t in 0..tiles { raw[t] = way.predict.to_u64() << 40 } }
-    let copied = way.predict == 0 || way.small && (!way.last || given.again > 1 || given.again > 0 && n <= 16384) || way.predict == 2 && made + (photos << (tb * 2)) < n / 16
+    let copied = way.predict == 0 || way.mode > 0 && way.last || way.small && (!way.last || given.again > 1 || given.again > 0 && n <= 16384) || way.predict == 2 && made + (photos << (tb * 2)) < n / 16
     let modes: Vec<u8> = Vec.filled(tiles, 0u8)
     let bits = CACHE_BITS.to_u64()
     if green == BEFORE {
