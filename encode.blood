@@ -86,17 +86,27 @@ priv fn log2(logs: [u32], v: u32) -> u32 {
     logs[(v >> down).to_u64()] + (down << 8)
 }
 
+/// The most a symbol may seem to cost.
+const ALONE: u32 = 1 << 18
+
 /// What every symbol of a histogram costs, in 1/256 bits.
 @overflow(wrap)
 priv fn prices(logs: [u32], counts: [u32], mut out: [u32]) {
     let bounds = [GREEN, RED, BLUE, ALPHA, DIST, TABLE]
     for a in 0..5u64 {
         let sum: u32 = 0
-        for i in bounds[a]..bounds[a + 1] { sum += counts[i] }
+        let most: u32 = 0
+        for i in bounds[a]..bounds[a + 1] { sum += counts[i]; if counts[i] > most { most = counts[i] } }
         let whole = log2(logs, sum)
+        // A code with a single symbol takes no bits. With a second one, every symbol takes at least one,
+        // so a tile that brings one along makes all the others pay.
+        let alone = most == sum && sum > 0
+        let least: u32 = if alone { 0 } else { 256 }
+        let new: u32 = if !alone { 1300 } else if sum < ALONE / 256 { 1300 + sum * 256 } else { ALONE }
         for i in bounds[a]..bounds[a + 1] {
             // A symbol this group never saw would have to be added to its code.
-            out[i] = if counts[i] == 0 { whole + 1300 } else { whole - log2(logs, counts[i]) }
+            let v = whole - log2(logs, counts[i])
+            out[i] = if counts[i] == 0 { whole + new } else if v < least { least } else { v }
         }
     }
 }
@@ -263,18 +273,32 @@ priv fn cluster(logs: [u32], lists: Lists, tiles: u64, effort: Effort, mut group
     let price: Vec<u32> = Vec.filled(TABLE * effort.groups, 0u32)
     let costs = price.view_of_mut()
     prices(logs, whole, mut costs[0..TABLE])
+    // Tiles with only the commonest alpha store it for free as long as no others join them.
+    let plain = ALPHA
+    for i in ALPHA..DIST { if whole[i] > whole[plain] { plain = i } }
+    let odds: u64 = 0
     for t in 0..tiles {
         let n: u32 = 0
+        let odd: u64 = 0
         for x in lists.items.view_of()[lists.ends[t]..lists.ends[t + 1]] {
-            if (x >> 16).to_u64() >= RED { break }
-            n += x & 0xffff
+            let symbol = (x >> 16).to_u64()
+            if symbol < RED { n += x & 0xffff }
+            else if symbol >= ALPHA && symbol < DIST && symbol != plain { odd = 1 }
         }
-        if n > 0 { order.push(((tile_dot(lists, t, costs[0..TABLE]) / n).to_u64() << 32) | t) }
+        if n > 0 { odds += odd; order.push((odd << 63) | ((tile_dot(lists, t, costs[0..TABLE]) / n).to_u64() << 32) | t) }
     }
     order.sort()
     let used = order.len()
     let groups = if used / 8 + 1 < effort.groups { used / 8 + 1 } else { effort.groups }
-    for i in 0..used { group[order[i] & 0xffffffff] = (i * groups / used).to_u8() }
+    let evens = used - odds
+    if odds == 0 || evens == 0 || groups < 2 { for i in 0..used { group[order[i] & 0xffffffff] = (i * groups / used).to_u8() } }
+    else {
+        let few = groups * odds / used
+        if few < 1 { few = 1 }
+        if few >= groups { few = groups - 1 }
+        for i in 0..evens { group[order[i] & 0xffffffff] = (i * (groups - few) / evens).to_u8() }
+        for i in 0..odds { group[order[evens + i] & 0xffffffff] = (groups - few + i * few / odds).to_u8() }
+    }
     let sums: Vec<u32> = Vec.filled(TABLE * groups, 0u32)
     for pass in 0..2u32 {
         for round in 0..effort.rounds {
