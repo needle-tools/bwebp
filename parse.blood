@@ -42,6 +42,16 @@ priv fn even4(px: [u8], i: u64, wide: u64) -> bool {
     if wide == 0 { let v = std.bytes.load_u32_le(px, i); v == v.rotate_left(8) } else { plain4(px, i) }
 }
 
+/// Which of the 16 pixels from `a` on are like those from `b` on, one bit each.
+@inline(always)
+@overflow(wrap)
+priv fn same16(px: [u8], a: u64, b: u64, wide: u64) -> u32 {
+    if wide == 0 { return (load(px, a) == load(px, b)).bitmask() }
+    let m: u32 = 0
+    for k in 0..4u64 { m |= (std.simd.u32x4.load(px, (a + k * 4) * 4) == std.simd.u32x4.load(px, (b + k * 4) * 4)).bitmask() << (k * 4).to_u32() }
+    m
+}
+
 /// How far the pixels from `from` to `to` repeat those `d` before them.
 @inline(always)
 @overflow(wrap)
@@ -49,25 +59,30 @@ priv fn runs(px: [u8], from: u64, to: u64, d: u64, wide: u64, mut out: [u16]) {
     let l: u32 = 0
     let i = to
     let least = if from < d { d } else { from }
-    let down = std.simd.u16x16.from_array([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
+    let place = std.simd.u16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let before = std.simd.u16x16.from_array([0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 8191, 16383, 32767])
+    let one = std.simd.u16x16.splat(1u16)
+    let full = std.simd.u16x16.splat(16u16)
+    let none = std.simd.u16x16.splat(0u16)
     while i > least {
-        // Mostly either all of the next 16 are repeated or none.
-        if wide == 0 && i >= least + 16 && l < 4000 {
-            let m = (load(px, i - 16) == load(px, i - 16 - d)).bitmask()
-            if m == 0 || m == 0xffff {
-                i -= 16
-                let v = if m == 0 { std.simd.u16x16.splat(0u16) } else { down + std.simd.u16x16.splat(l.to_u16()) }
-                std.simd.u16x16.store_slice(v, mut out, i - from)
-                l = if m == 0 { 0 } else { l + 16 }
-                continue
-            }
+        if i >= least + 16 && l < 4000 {
+            i -= 16
+            let m = same16(px, i, i - d, wide)
+            // With the pixels before each one taken as the same, the ones at the low end of the mask reach
+            // to where its run ends. Those that reach the end go on in the pixels after it.
+            let v = std.simd.u16x16.splat(m.to_u16()) | before
+            let ends = std.simd.u16x16.popcount(v & ~(v + one))
+            std.simd.u16x16.store_slice(ends - place + std.simd.u16x16.select(ends == full, std.simd.u16x16.splat(l.to_u16()), none), mut out, i - from)
+            l = if m == 0xffff { l + 16 } else { (~m).trailing_zeros() }
+            continue
         }
-        let stop = if wide == 0 && i >= least + 16 && l < 4000 { i - 16 } else if i >= least + 4096 { i - 4096 } else { least }
+        let stop = if i >= least + 4096 { i - 4096 } else { least }
         while i > stop {
             i -= 1
             l = if value(px, i, wide) == value(px, i - d, wide) { l + 1 } else { 0 }
             if l > 4095 { l = 4095 }
             out[i - from] = l.to_u16()
+            if l == 0 { break }
         }
     }
     while i > from { i -= 1; out[i - from] = 0 }
@@ -109,8 +124,19 @@ priv fn search(px: [u8], n: u64, w: u64, from: u64, to: u64, depth: u64, good: u
     let before: u64 = 0
     // Where the next row starts.
     let edge = from
-    if wide > 0 { for i in from..to { single_[i - from] = single(pixel(px, i), mut cache) } }
     let i = from
+    while wide > 0 && i < to {
+        let t = single(pixel(px, i), mut cache)
+        single_[i - from] = t
+        i += 1
+        // The cache knows the pixels that follow if they are the same.
+        let same = if i < to { left[i - from].to_u64() } else { 0 }
+        if same < 4 { continue }
+        let t = single(pixel(px, i), mut cache)
+        for k in i - from..i - from + same { single_[k] = t }
+        i += same
+    }
+    i = from
     while i < to {
         let k = i - from
         let near = if above[k] > left[k] { above[k].to_u64() } else { left[k].to_u64() }
@@ -213,7 +239,7 @@ priv fn weigh(kind: u32, m: u64, i: u64, price: u32, after: u32, lengths: [u32],
     let short = m < 4
     let at = if short { 260 + m * 4 } else { m - 3 }
     let to = if short { i + 1 } else { i + m - 3 }
-    let v = std.simd.u32x4.load_slice(lengths, at & 511) + std.simd.u32x4.load_slice(cost, to & (STRETCH * 2 - 1)) + std.simd.u32x4.splat(price - after + LIFT)
+    let v = std.simd.u32x4.load_slice(lengths, at & 511) + std.simd.u32x4.load_slice(cost, to & (cost.len() - 5)) + std.simd.u32x4.splat(price - after + LIFT)
     (v << std.simd.u32x4.splat(4u32)) | std.simd.u32x4.from_array([kind, kind + 1, kind + 2, kind + 3])
 }
 
@@ -326,7 +352,7 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
                 best = least4(v)
             }
             after += (best >> 4) - LIFT
-            cost[i & (STRETCH * 2 - 1)] = after
+            cost[i & (cost.len() - 5)] = after
             choice[i] = best & 15
         }
     }
@@ -392,7 +418,10 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
     let code = held_code.view_of_mut()
     let singles = held_single.view_of_mut()
     let block = if n < STRETCH { n } else { STRETCH }
-    let costs: Vec<u32> = Vec.filled(COSTS, 0u32)
+    // A power of two and room for one more vector. Clearing more than small pictures need takes longer than splitting them.
+    let room: u64 = 16
+    while room < block + 8 { room *= 2 }
+    let costs: Vec<u32> = Vec.filled(room + 4, 0u32)
     let choices: Vec<u32> = Vec.filled(block + 8, 0u32)
     let cost = costs.view_of_mut()
     let choice = choices.view_of_mut()
@@ -427,7 +456,7 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
             for b in 0..4u64 {
                 let p = (seen - part) * (b * 2 + 1) / 8
                 let q = p + part
-                let got = cheapest_block(px, w, p, q, wide, above[p..q], left[p..q], far[p..q], code[p..q], singles[if wide > 0 { p } else { 0 }..if wide > 0 { q } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost[0..COSTS], mut choice, mut tokens)
+                let got = cheapest_block(px, w, p, q, wide, above[p..q], left[p..q], far[p..q], code[p..q], singles[if wide > 0 { p } else { 0 }..if wide > 0 { q } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost, mut choice, mut tokens)
                 for t in tokens[0..got] { count_token(t, mut counts) }
             }
             prices(logs, counts, mut guess)
@@ -435,7 +464,7 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
         }
         let at = if again > 0 { from } else { 0u64 }
         let end = at + to - from
-        made += cheapest_block(px, w, from, to, wide, above[at..end], left[at..end], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost[0..COSTS], mut choice, mut tokens[made..n + 8])
+        made += cheapest_block(px, w, from, to, wide, above[at..end], left[at..end], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost, mut choice, mut tokens[made..n + 8])
         from = to
     }
     for _ in 0..again {
@@ -450,15 +479,12 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
         from = 0
         while from < n {
             let to = if from + STRETCH < n { from + STRETCH } else { n }
-            made += cheapest_block(px, w, from, to, wide, above[from..to], left[from..to], far[from..to], code[from..to], singles[if wide > 0 { from } else { 0 }..if wide > 0 { to } else { 0 }], blank, all, lengths.view_of(), plan, mut cost[0..COSTS], mut choice, mut tokens[made..n + 8])
+            made += cheapest_block(px, w, from, to, wide, above[from..to], left[from..to], far[from..to], code[from..to], singles[if wide > 0 { from } else { 0 }..if wide > 0 { to } else { 0 }], blank, all, lengths.view_of(), plan, mut cost, mut choice, mut tokens[made..n + 8])
             from = to
         }
     }
     made
 }
-
-/// Room for costs, a constant so that indices need no checks.
-const COSTS: u64 = STRETCH * 2 + 4
 
 /// Pixels up to which a picture is split more than once.
 const KEPT: u64 = 1 << 24

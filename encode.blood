@@ -1382,6 +1382,12 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Ve
         way.small = small
         if unsure {
             other.small = small
+            if n > 16384 {
+                // A part done quickly tells which is better. That finds fewer copies, which matter more without predicting.
+                let some = Trial { w, h, across, rows: (h + 7) / 8, bands: 1 }
+                let sizes = Hands.tries_of([way, other], false, some, start.view_of(), held, places.view_of(), colours, logs, effort_of(0))
+                return try_way(if sizes[1].size * 85 < sizes[0].size * 100 { other } else { way }, true, some, start.view_of(), held, places.view_of(), colours, logs, effort).file
+            }
             return smaller_of([way, other], Trial { w, h, across, rows: h, bands: 1 }, start.view_of(), held, places.view_of(), colours, logs, effort)
         }
         if way.indexed && way.predict == 0 && colours.len() > 16 && n <= ORDERED {
