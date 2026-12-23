@@ -1,11 +1,12 @@
 namespace bwebp
 
-/// Most threads that code a picture, and how many macroblocks they work off before they tell each other.
-const MOST_THREADS: u64 = 8
+/// Most threads that code a picture. As a row knows the results of the row 4 above it, further ones would
+/// mostly wait. And how many macroblocks they work off before they tell each other.
+const MOST_THREADS: u64 = 4
 const STRETCH: u64 = 4
 
 /// The edges of this many rows are kept for the rows below them. That's more than there are threads.
-const EDGES: u64 = 16
+const EDGES: u64 = 8
 
 /// What the threads share: the next row to take, how far each row is, its edges and its results.
 priv struct Work { next: std.sync.Atomic<u64>, made: Vec<std.sync.Atomic<u64>>, below: Vec<std.sync.Mutex<Below>>, sent: Vec<std.sync.Mutex<Sent>> }
@@ -25,7 +26,7 @@ priv fn wait_for(row: std.sync.Atomic<u64>, made: u64) {
     let turns: u32 = 0
     while row.load(std.sync.Ordering.Acquire) < made {
         turns += 1
-        if turns > 20000 {
+        if turns > 400000 {
             let never = std.sync.WaitFlag.new()
             let _ = never.wait_timeout(50000)
             std.sync.WaitFlag.close(move never)
