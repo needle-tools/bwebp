@@ -76,7 +76,7 @@ priv fn read_lossy_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks
         let finisher = fork { finish_all(w, h, look, painted, blank) }
         for my in 0..down {
             let row = try { empty.recv()? } catch { std.sync.ChannelClosed {} => { break } }
-            let read = try { read_row(data, head.rules, look, probs, links, my, mut head.now, mut row)?; true } catch { Broken { at } => { bad = .Some(Broken { at }); false } }
+            let read = try { read_guesses(data, head.rules, mut head.guesses, mut row)?; read_amounts(data, head.rules.dense, look, probs, links, my, mut head.amounts, mut row)?; true } catch { Broken { at } => { bad = .Some(Broken { at }); false } }
             if !read { break }
             let _ = full.try_send(move row)
         }

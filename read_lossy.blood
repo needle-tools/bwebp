@@ -25,76 +25,85 @@ priv struct Look { across: u64, steps: [[i32; 6]; 4], smooth: [[u8; 2]; 4], simp
 @derive(Copy)
 priv struct Rules { mapped: bool, tree: [u64; 3], skips: bool, skip_prob: u64, dense: bool }
 
-/// A macroblock as read. `small` has the predictors of its 16 blocks unless it is predicted as a `whole`.
+/// A macroblock as read. An `empty` one has no levels. `small` has the predictors of its 16 blocks unless it is predicted as a `whole`.
 /// `has` and `further` tell which blocks have levels, and which more than the first.
 @derive(Copy)
-priv struct Block { part: u8, whole: bool, mode: u8, colour: u8, has: u32, further: u32, small: [u8; 16] }
+priv struct Block { part: u8, empty: bool, whole: bool, mode: u8, colour: u8, has: u32, further: u32, small: [u8; 16] }
 
 /// A row of macroblocks, with the levels of those that have any, one after the other.
 priv struct Row { blocks: Vec<Block>, levels: Vec<[i16; 512]> }
 
 priv fn row_of(across: u64) -> Row {
-    Row { blocks: Vec.filled(across, Block { part: 0u8, whole: true, mode: 0u8, colour: 0u8, has: 0, further: 0, small: [0u8; 16] }), levels: Vec.filled(across, [0i16; 512]) }
+    Row { blocks: Vec.filled(across, Block { part: 0u8, empty: true, whole: true, mode: 0u8, colour: 0u8, has: 0, further: 0, small: [0u8; 16] }), levels: Vec.filled(across, [0i16; 512]) }
 }
 
-/// Where reading stands. `up_some` and `up_small` have what the macroblocks above say about those below,
-/// whether they have levels and their predictors.
-priv struct Progress { first: Reader, others: Vec<Reader>, up_some: Vec<u32>, up_small: Vec<u8> }
+/// Where reading the predictors stands, and those of the blocks above.
+priv struct Guesses { from: Reader, above: Vec<u8> }
 
-/// Read row `my`.
+/// Where reading the levels stands, and which blocks above have any.
+priv struct Amounts { from: Vec<Reader>, above: Vec<u32> }
+
+/// Read the predictors of a row.
 @overflow(wrap)
-priv fn read_row(data: [u8], rules: Rules, look: Look, probs: [u8; 4096], links: [u64; 4096], my: u64, mut now: Progress, mut row: Row) fails { Broken } {
-    let r = now.first
-    let own = my & (now.others.len() - 1)
-    let beside: u32 = 0
+priv fn read_guesses(data: [u8], rules: Rules, mut now: Guesses, mut row: Row) fails { Broken } {
+    let r = now.from
     let left = [0u8; 4]
-    let used: u64 = 0
-    for mx in 0..look.across {
-        // The predictors.
+    for mx in 0..row.blocks.len() {
         let part = if !rules.mapped { 0u64 } else if bit(mut r, data, rules.tree[0]) { if bit(mut r, data, rules.tree[2]) { 3 } else { 2 } } else if bit(mut r, data, rules.tree[1]) { 1 } else { 0 }
         let empty = rules.skips && bit(mut r, data, rules.skip_prob)
         let whole = bit(mut r, data, 145)
         let mode: u32 = 0
         if whole {
             mode = if bit(mut r, data, 156) { if bit(mut r, data, 128) { BY_SLOPE } else { BY_LEFT } } else if bit(mut r, data, 163) { BY_TOP } else { BY_DC }
-            for x in 0..4u64 { now.up_small[mx * 4 + x] = mode.to_u8(); left[x] = mode.to_u8() }
+            for x in 0..4u64 { now.above[mx * 4 + x] = mode.to_u8(); left[x] = mode.to_u8() }
         } else {
             let alone = r
             for b in 0..16u64 {
-                let v = read_small(mut alone, data, now.up_small[mx * 4 + (b & 3)], left[b >> 2])
+                let v = read_small(mut alone, data, now.above[mx * 4 + (b & 3)], left[b >> 2])
                 row.blocks[mx].small[b] = v
-                now.up_small[mx * 4 + (b & 3)] = v
+                now.above[mx * 4 + (b & 3)] = v
                 left[b >> 2] = v
             }
             r = alone
         }
         let colour = if !bit(mut r, data, 142) { BY_DC } else if !bit(mut r, data, 114) { BY_TOP } else if bit(mut r, data, 183) { BY_SLOPE } else { BY_LEFT }
         if r.missing > 9 { fail Broken { at: r.at } }
-
-        // The levels.
-        let has: u32 = 0
-        let further: u32 = 0
-        if empty {
-            // Blocks without means don't say anything about them.
-            let keep = if whole { 0u32 } else { 256 }
-            now.up_some[mx] = now.up_some[mx] & keep
-            beside = beside & keep
-        } else {
-            let (a, b) = if rules.dense { read_many(mut now.others[own], data, probs, links, whole, look.steps[part], mut now.up_some[mx], mut beside, mut row.levels[used]) }
-                else { read_few(mut now.others[own], data, probs, links, whole, look.steps[part], mut now.up_some[mx], mut beside, mut row.levels[used]) }
-            has = a
-            further = b
-            if has != 0 { used += 1 }
-            if now.others[own].missing > 9 { fail Broken { at: now.others[own].at } }
-        }
         row.blocks[mx].part = part.to_u8()
+        row.blocks[mx].empty = empty
         row.blocks[mx].whole = whole
         row.blocks[mx].mode = mode.to_u8()
         row.blocks[mx].colour = colour.to_u8()
+    }
+    now.from = r
+}
+
+/// Read the levels of row `my`, whose predictors are known.
+@overflow(wrap)
+priv fn read_amounts(data: [u8], dense: bool, look: Look, probs: [u8; 4096], links: [u64; 4096], my: u64, mut now: Amounts, mut row: Row) fails { Broken } {
+    let own = my & (now.from.len() - 1)
+    let beside: u32 = 0
+    let used: u64 = 0
+    for mx in 0..look.across {
+        let whole = row.blocks[mx].whole
+        let has: u32 = 0
+        let further: u32 = 0
+        if row.blocks[mx].empty {
+            // Blocks without means don't say anything about them.
+            let keep = if whole { 0u32 } else { 256 }
+            now.above[mx] = now.above[mx] & keep
+            beside = beside & keep
+        } else {
+            let steps = look.steps[row.blocks[mx].part.to_u64()]
+            let (a, b) = if dense { read_many(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
+                else { read_few(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
+            has = a
+            further = b
+            if has != 0 { used += 1 }
+            if now.from[own].missing > 9 { fail Broken { at: now.from[own].at } }
+        }
         row.blocks[mx].has = has
         row.blocks[mx].further = further
     }
-    now.first = r
 }
 
 /// The pixels while they are worked on. Only the last few rows of macroblocks are kept in `px`, first the
@@ -189,7 +198,7 @@ priv fn next_slot(mut c: Canvas) {
 }
 
 /// What the header says.
-priv struct Head { rules: Rules, look: Look, now: Progress }
+priv struct Head { rules: Rules, look: Look, guesses: Guesses, amounts: Amounts }
 
 /// Read the header of the payload of a `VP8 ` chunk, and prepare `probs` and `links`.
 @overflow(wrap)
@@ -274,7 +283,7 @@ priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: 
     Head {
         look: Look { across, steps, smooth, simple, filtered: strength != 0, sharp },
         rules: Rules { mapped, tree, skips, skip_prob, dense },
-        now: Progress { first: r, others: move readers, up_some: Vec.filled(across, 0u32), up_small: Vec.filled(across * 4, 0u8) } }
+        guesses: Guesses { from: r, above: Vec.filled(across * 4, 0u8) }, amounts: Amounts { from: move readers, above: Vec.filled(across, 0u32) } }
 }
 
 /// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels to RGBA.
@@ -288,7 +297,8 @@ priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
     let c = canvas_of(w, h, look)
     let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
     for my in 0..c.down {
-        read_row(data, head.rules, look, probs, links, my, mut head.now, mut row)?
+        read_guesses(data, head.rules, mut head.guesses, mut row)?
+        read_amounts(data, head.rules.dense, look, probs, links, my, mut head.amounts, mut row)?
         paint_row(mut c, look, my, mut row)
         finish_rows(mut c, look, my, mut out)
         next_slot(mut c)
