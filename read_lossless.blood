@@ -664,9 +664,61 @@ priv fn read_pairs(mut from: Source, data: [u8], one: [u32], fixed: u32, mut out
     odd
 }
 
+/// Read pixel `i` of a group of kind `HALVES`, or two from the cache, with 20 bits at hand. Gives whether the entry
+/// `e` is something else.
+@inline(always)
+@overflow(wrap)
+priv fn read_halves(mut s: Source, data: [u8], t: [u32], g: Group, one: [u32], two: [u32], mask: u64, mut out: [u8], mut i: u64, stop: u64, mut cache: [u32], shift: u32, cached: bool, mut e: u32) -> bool {
+    e = one[s.held & mask]
+    if e & (OTHER | FROM_CACHE) == OTHER {
+        if e & LONGER != 0 || e >= 256 << 8 { return true }
+        // Only green did fit.
+        s.held >>= (e & 63).to_u64()
+        s.count -= (e & 63).to_u64()
+        fill(mut s, data)
+        e = (e >> 8) << 16 | (symbol(mut s, t, g.first[1], g.wide[1]) << 24).to_u32()
+    } else if e & OTHER != 0 {
+        // Usually there are two of them, and otherwise the next pixel goes over the second.
+        if i + 1 == stop { e = OTHER | LONGER; return true }
+        s.held >>= (e & 63).to_u64()
+        s.count -= (e & 63).to_u64()
+        set_pixel(mut out, i, cached_pixel(mut cache, (e >> 8) & 2047))
+        set_pixel(mut out, i + 1, cached_pixel(mut cache, (e >> 19) & 2047))
+        i += 1 + ((e >> 6) & 1).to_u64()
+        return false
+    }
+    s.held >>= (e & 63).to_u64()
+    s.count -= (e & 63).to_u64()
+    let f = two[s.held & 255]
+    s.held >>= (f & 63).to_u64()
+    s.count -= (f & 63).to_u64()
+    let p = (e >> 8) | ((f >> 8) & 255) | ((f << 8) & 0xff000000)
+    if f & OTHER != 0 {
+        fill(mut s, data)
+        let b = symbol(mut s, t, g.first[2], g.wide[2])
+        p = (e >> 8) | b.to_u32() | (symbol(mut s, t, g.first[3], g.wide[3]) << 24).to_u32()
+    }
+    set_pixel(mut out, i, p)
+    if cached { cache_pixel(mut cache, shift, p) }
+    i += 1
+    false
+}
+
+/// Pixels on the way: where the bits are, and the `i`-th of `n` is next, which is in row `y` that starts at `row`.
+/// Those from `behind` on aren't in the cache yet if `cached` is off.
+priv struct PixelReader { s: Source, w: u64, n: u64, tile: u64, across: u64, which: Vec<u8>, groups: Vec<Group>, cache: Vec<u32>, shift: u32, cached: bool, i: u64, row: u64, y: u64, behind: u64 }
+
 /// Read `w` x `h` pixels to `out`. `main` is set for the picture itself, which may use several groups of codes.
 @overflow(wrap)
 priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mut d: Desk, mut out: [u8]) fails { Broken } {
+    let r = open_pixels(mut from, data, w, h, main, mut d)?
+    read_part(mut r, data, d, mut out, w * h)?
+    from = r.s
+}
+
+/// Read all that comes before `w` x `h` pixels. The codes stay in `d`.
+@overflow(wrap)
+priv fn open_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mut d: Desk) -> PixelReader fails { Broken } {
     let cache_bits: u64 = 0
     if take(mut from, data, 1) == 1 {
         cache_bits = take(mut from, data, 4).to_u64()
@@ -729,25 +781,37 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
     let cached = hits > many * (if cache_bits < 2 { 8 * RARE } else { RARE })
     let to = d.main.view_of_mut()
     for k in 0..many { build_main(d.tables.view_of(), mut groups[k], cached, mut to[groups[k].main..room]) }
-    // A copy stays in registers.
-    let s = from
+    PixelReader { s: from, w, n, tile, across, which: move which, groups: move groups, cache: Vec.filled(1 << cache_bits, 0u32), shift: 32 - cache_bits.to_u32(), cached, i: 0, row: 0, y: 0, behind: 0 }
+}
+
+/// Read on up to pixel `to`, which starts a row or is the end. A copy may go past it.
+@overflow(wrap)
+priv fn read_part(mut r: PixelReader, data: [u8], d: Desk, mut out: [u8], to: u64) fails { Broken } {
+    // Copies stay in registers.
+    let s = r.s
+    let i = r.i
+    let row = r.row
+    let y = r.y
+    let behind = r.behind
+    let w = r.w
+    let n = r.n
+    let tile = r.tile
+    let across = r.across
+    let cached = r.cached
+    let shift = r.shift
+    let which = r.which.view_of()
+    let groups = r.groups.view_of()
+    let cache = r.cache.view_of_mut()
     let t = d.tables.view_of()
-    let store: Vec<u32> = Vec.filled(1 << cache_bits, 0u32)
-    let cache = store.view_of_mut()
-    let shift = 32 - cache_bits.to_u32()
-    let i: u64 = 0
-    let row: u64 = 0
-    let y: u64 = 0
     let g = groups[0]
     let mask = g.mask
     let one = d.main.view_of()[g.main..g.main + mask + 1]
     let two = one
     if g.kind == HALVES { two = d.main.view_of()[g.main + mask + 1..g.main + mask + 257] }
     if g.kind == COLOURS { one = d.main.view_of()[g.main..g.main + 3 * mask + 3] }
-    let behind: u64 = 0
     let raw = [0u8; 1024]
-    let stop: u64 = if many > 1 { 0 } else { n }
-    while i < n {
+    let stop: u64 = if groups.len() > 1 { 0 } else { to }
+    while i < to {
         if i >= stop {
             // On to the pixels up to the next group of codes, or the end of the row.
             while i >= row + w { row += w; y += 1 }
@@ -777,44 +841,11 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
             i = at
             if v == NO_SYMBOL { continue }
         } else if g.kind == HALVES {
-            let odd = false
-            while i < stop && !odd {
+            // Written out twice, the processor guesses better what comes next.
+            while i < stop {
                 fill(mut s, data)
-                for _ in 0..2u64 {
-                    if i >= stop { break }
-                    e = one[s.held & mask]
-                    if e & (OTHER | FROM_CACHE) == OTHER {
-                        if e & LONGER != 0 || e >= 256 << 8 { odd = true; break }
-                        // Only green did fit.
-                        s.held >>= (e & 63).to_u64()
-                        s.count -= (e & 63).to_u64()
-                        fill(mut s, data)
-                        e = (e >> 8) << 16 | (symbol(mut s, t, g.first[1], g.wide[1]) << 24).to_u32()
-                    } else if e & OTHER != 0 {
-                        // Usually there are two of them, and otherwise the next pixel goes over the second.
-                        if i + 1 == stop { e = OTHER | LONGER; odd = true; break }
-                        s.held >>= (e & 63).to_u64()
-                        s.count -= (e & 63).to_u64()
-                        set_pixel(mut out, i, cached_pixel(mut cache, (e >> 8) & 2047))
-                        set_pixel(mut out, i + 1, cached_pixel(mut cache, (e >> 19) & 2047))
-                        i += 1 + ((e >> 6) & 1).to_u64()
-                        continue
-                    }
-                    s.held >>= (e & 63).to_u64()
-                    s.count -= (e & 63).to_u64()
-                    let f = two[s.held & 255]
-                    s.held >>= (f & 63).to_u64()
-                    s.count -= (f & 63).to_u64()
-                    let p = (e >> 8) | ((f >> 8) & 255) | ((f << 8) & 0xff000000)
-                    if f & OTHER != 0 {
-                        fill(mut s, data)
-                        let b = symbol(mut s, t, g.first[2], g.wide[2])
-                        p = (e >> 8) | b.to_u32() | (symbol(mut s, t, g.first[3], g.wide[3]) << 24).to_u32()
-                    }
-                    set_pixel(mut out, i, p)
-                    if cached { cache_pixel(mut cache, shift, p) }
-                    i += 1
-                }
+                if read_halves(mut s, data, t, g, one, two, mask, mut out, mut i, stop, mut cache, shift, cached, mut e) { break }
+                if i < stop && read_halves(mut s, data, t, g, one, two, mask, mut out, mut i, stop, mut cache, shift, cached, mut e) { break }
             }
         } else {
             // Lending copies keeps the others in registers.
@@ -836,11 +867,11 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
             }
         }
         if v < 256 {
-            let r = symbol(mut s, t, g.first[1], g.wide[1])
+            let red = symbol(mut s, t, g.first[1], g.wide[1])
             fill(mut s, data)
             let b = symbol(mut s, t, g.first[2], g.wide[2])
             let a = symbol(mut s, t, g.first[3], g.wide[3])
-            let p = ((a << 24) | (r << 16) | (v << 8) | b).to_u32()
+            let p = ((a << 24) | (red << 16) | (v << 8) | b).to_u32()
             set_pixel(mut out, i, p)
             if cached { cache_pixel(mut cache, shift, p) }
             i += 1
@@ -869,7 +900,11 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
         if ran_out(s) { fail Broken { at: s.at } }
     }
     if ran_out(s) { fail Broken { at: s.at } }
-    from = s
+    r.s = s
+    r.i = i
+    r.row = row
+    r.y = y
+    r.behind = behind
 }
 
 @inline(always)
@@ -1107,10 +1142,14 @@ const ROWS: u64 = 8
 
 /// Undo `changes`, the first one first, on the `w` x `h` pixels of `out`.
 @overflow(wrap)
-priv fn undo_changes(changes: Vec<Change>, from: u64, to: u64, mut out: [u8], w: u64, h: u64) {
-    let y: u64 = 0
+priv fn undo_changes(changes: Vec<Change>, from: u64, to: u64, mut out: [u8], w: u64, h: u64) { undo_part(changes, from, to, mut out, w, h, 0, h) }
+
+/// The same for the rows from `start` to `stop`, both multiples of `ROWS` or the end. Those before were done already.
+@overflow(wrap)
+priv fn undo_part(changes: Vec<Change>, from: u64, to: u64, mut out: [u8], w: u64, h: u64, start: u64, stop: u64) {
+    let y = start
     let flat = true
-    while y < h {
+    while y < stop {
         // Predictors look at the row above as they left it, so what comes after stays one row behind.
         let late: u64 = 0
         for k in from..to {
@@ -1380,10 +1419,13 @@ priv fn unpack(colours: [u8], bits: u64, mut out: [u8], from: u64, w: u64, h: u6
     }
 }
 
-/// Decode the payload of a `VP8L` chunk, from its transforms on, to pixels: RGBA if `swap` is set, and else
-/// with alpha in the top byte, then red, green and blue.
+/// A `VP8L` stream up to its pixels: how wide they are packed, what to undo, first things first, and the codes.
+priv struct Opened { w: u64, changes: Vec<Change>, desk: Desk, reader: PixelReader }
+
+/// Read the transforms and codes of a `VP8L` stream. The pixels become RGBA if `swap` is set, and else have
+/// alpha in the top byte, then red, green and blue.
 @overflow(wrap)
-priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool) -> Vec<u8> fails { Broken } {
+priv fn open_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool) -> Opened fails { Broken } {
     let changes: Vec<Change> = []
     let desk = Desk { tables: Vec.filled(2048, 0u32), used: 0, main: Vec.filled(1024, 0u32), found: Vec.filled(2328, 0u32), order: Vec.filled(2328, 0u32), mean: 0, other: 0, hits: 0 }
     let seen: u32 = 0
@@ -1417,30 +1459,104 @@ priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool) -> Ve
     }
     // The last one written is the first to undo.
     changes.reverse()
+    let reader = open_pixels(mut s, data, now, h, true, mut desk)?
+    Opened { w: now, changes: move changes, desk: move desk, reader: move reader }
+}
+
+/// Decode the payload of a `VP8L` chunk, from its transforms on.
+@overflow(wrap)
+priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool) -> Vec<u8> fails { Broken } {
+    let o = open_stream(mut s, data, w, h, swap)?
+    finish_stream(mut o, data, w, h)?
+}
+
+@overflow(wrap)
+priv fn finish_stream(mut o: Opened, data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+    let now = o.w
     let px: Vec<u8> = Vec.filled(w * h * 4, 0u8)
     // Packed pixels go to the end, where unpacking doesn't run into them.
     let start = (w - now) * h * 4
     let out = px.view_of_mut()
-    read_pixels(mut s, data, now, h, true, mut desk, mut out[start..w * h * 4])?
+    read_part(mut o.reader, data, o.desk, mut out[start..w * h * 4], now * h)?
     let k: u64 = 0
-    while k < changes.len() && (changes[k].kind != 3 || changes[k].bits == 0) { k += 1 }
-    if k < changes.len() {
-        undo_changes(changes, 0, k, mut out[start..w * h * 4], now, h)
-        unpack(changes[k].data.view_of(), changes[k].bits, mut px.view_of_mut(), now, w, h)
+    while k < o.changes.len() && (o.changes[k].kind != 3 || o.changes[k].bits == 0) { k += 1 }
+    if k < o.changes.len() {
+        undo_changes(o.changes, 0, k, mut out[start..w * h * 4], now, h)
+        unpack(o.changes[k].data.view_of(), o.changes[k].bits, mut px.view_of_mut(), now, w, h)
         k += 1
-        if k < changes.len() { undo_changes(changes, k, changes.len(), mut px.view_of_mut(), w, h) }
-    } else { undo_changes(changes, 0, k, mut px.view_of_mut(), w, h) }
+        if k < o.changes.len() { undo_changes(o.changes, k, o.changes.len(), mut px.view_of_mut(), w, h) }
+    } else { undo_changes(o.changes, 0, k, mut px.view_of_mut(), w, h) }
     px
 }
 
-/// Decode a whole `VP8L` payload to RGBA.
+/// Check the start of a `VP8L` payload.
 @overflow(wrap)
-priv fn read_lossless(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+priv fn open_lossless(data: [u8], w: u64, h: u64) -> Source fails { Broken } {
     let s = Source { at: 0, held: 0, count: 0, missing: 0 }
     if take(mut s, data, 8) != 0x2f { fail Broken { at: 0 } }
     if take(mut s, data, 14).to_u64() + 1 != w || take(mut s, data, 14).to_u64() + 1 != h { fail Broken { at: 1 } }
     // Whether there's any transparency; the pixels say so themselves.
     let _ = take(mut s, data, 1)
     if take(mut s, data, 3) != 0 { fail Broken { at: 4 } }
+    s
+}
+
+/// Decode a whole `VP8L` payload to RGBA.
+priv fn read_lossless(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+    let s = open_lossless(data, w, h)?
     read_stream(mut s, data, w, h, true)?
+}
+
+/// Read all pixels, `rows` rows at a time, and send those on. Copies go by the pixels as they were, so they stay here too.
+@overflow(wrap)
+priv fn send_rows(mut r: PixelReader, data: [u8], d: Desk, w: u64, h: u64, rows: u64, jobs: std.sync.Channel<Vec<u8>>) needs { std.tasks.Tasks } fails { Broken } {
+    let raw: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let y: u64 = 0
+    while y < h {
+        let end = if y + rows < h { y + rows } else { h }
+        read_part(mut r, data, d, mut raw.view_of_mut(), end * w)?
+        let part: Vec<u8> = Vec.with_capacity((end - y) * w * 4)
+        part.push_bytes(raw.view_of()[y * w * 4..end * w * 4])
+        let _ = jobs.send(move part)
+        y = end
+    }
+}
+
+/// Undo the changes to the rows that come in.
+@overflow(wrap)
+priv fn undo_rows(jobs: std.sync.Channel<Vec<u8>>, changes: Vec<Change>, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let px: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let at: u64 = 0
+    while at < px.len() {
+        let part = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => [] }
+        // The other thread gave up.
+        if part.len() == 0 { return px }
+        let to = px.view_of_mut()
+        let from = part.view_of()
+        let i: u64 = 0
+        while i + 32 <= from.len() { std.simd.u8x32.store(std.simd.u8x32.load(from, i), mut to, at + i); i += 32 }
+        while i < from.len() { to[at + i] = from[i]; i += 1 }
+        undo_part(changes, 0, changes.len(), mut to, w, h, at / (w * 4), (at + from.len()) / (w * 4))
+        at += from.len()
+    }
+    px
+}
+
+/// The same with another thread that undoes the changes to the rows that are there. Not worth it for small pictures.
+@overflow(wrap)
+priv fn read_lossless_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Broken } {
+    let s = open_lossless(data, w, h)?
+    let o = open_stream(mut s, data, w, h, true)?
+    if o.w != w || w * h < 100000 || h < 64 || std.tasks.Tasks.width() < 2 { return finish_stream(mut o, data, w, h)? }
+    let changes = std.mem.take(mut o.changes)
+    let jobs = std.sync.Channel.new<Vec<u8>>(0)
+    let (px, read) = scope {
+        let task = fork { undo_rows(jobs, changes, w, h) }
+        let read = try send_rows(mut o.reader, data, o.desk, w, h, ((h >> 5) + ROWS) & (0 - ROWS), jobs)
+        std.sync.Channel.close(jobs)
+        (std.tasks.Task.join_ok(move task), read)
+    }
+    std.sync.Channel.release(move jobs)
+    read?
+    px
 }

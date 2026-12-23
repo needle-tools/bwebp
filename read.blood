@@ -50,9 +50,13 @@ priv fn read_alpha(data: [u8], w: u64, h: u64, mut rgba: [u8]) fails { Broken } 
     }
 }
 
-/// Decode the picture chunks in `data`.
+/// The chunks of a picture, from and to where they go: which kind it is, the picture itself, and its alpha if
+/// that's on its own.
+priv struct Chunks { lossless: bool, at: u64, end: u64, alpha: u64, alpha_end: u64 }
+
+/// Find the picture chunks in `data`.
 @overflow(wrap)
-priv fn read_picture(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+priv fn chunks_of(data: [u8]) -> Chunks fails { Broken } {
     let at: u64 = 0
     let alpha = [0u64; 2]
     while at + 8 <= data.len() {
@@ -61,17 +65,22 @@ priv fn read_picture(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
         // The last chunk may be cut short; its decoder finds out.
         let to = if from + size > data.len() { data.len() } else { from + size }
         let name = std.bytes.load_u32_le(data, at)
-        if name == 0x4c385056 { return read_lossless(data[from..to], w, h)? }
-        if name == 0x20385056 {
-            let planes = read_planes(data[from..to], w, h)?
-            let out = colours_of(planes, w, h)
-            if alpha[1] > 0 { read_alpha(data[alpha[0]..alpha[1]], w, h, mut out.view_of_mut())? }
-            return out
-        }
+        if name == 0x4c385056 || name == 0x20385056 { return Chunks { lossless: name == 0x4c385056, at: from, end: to, alpha: alpha[0], alpha_end: alpha[1] } }
         if name == 0x48504c41 && alpha[1] == 0 { alpha = [from, to] }
         at = from + size + (size & 1)
     }
     fail Broken { at }
+}
+
+/// Decode the picture chunks in `data`.
+@overflow(wrap)
+priv fn read_picture(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+    let c = chunks_of(data)?
+    if c.lossless { return read_lossless(data[c.at..c.end], w, h)? }
+    let planes = read_planes(data[c.at..c.end], w, h)?
+    let out = colours_of(planes, w, h)
+    if c.alpha_end > 0 { read_alpha(data[c.alpha..c.alpha_end], w, h, mut out.view_of_mut())? }
+    out
 }
 
 /// Lay `top` over `below`, both RGBA.
@@ -88,9 +97,11 @@ priv fn lay(top: [u8], i: u64, mut below: [u8], k: u64) {
     below[k + 3] = all.to_u8()
 }
 
-/// Decode a WebP file.
+priv struct Head { w: u64, h: u64, animated: bool }
+
+/// Size and flags of a WebP file.
 @overflow(wrap)
-pub fn decode(data: [u8]) -> Film fails { Broken } {
+priv fn head_of(data: [u8]) -> Head fails { Broken } {
     if data.len() < 25 || std.bytes.load_u32_le(data, 0) != 0x46464952 || std.bytes.load_u32_le(data, 8) != 0x50424557 { fail Broken { at: 0 } }
     let name = std.bytes.load_u32_le(data, 12)
     let w: u64 = 0
@@ -110,12 +121,18 @@ pub fn decode(data: [u8]) -> Film fails { Broken } {
         h = u24(data, 27) + 1
     } else { fail Broken { at: 12 } }
     if w == 0 || h == 0 || w * h > 1 << 30 { fail Broken { at: 20 } }
-    if flags & 2 == 0 {
-        let px = read_picture(data[12..data.len()], w, h)?
-        return Film { w, h, loops: 0, pixels: move px, times: [0u32] }
-    }
-    let film = Film { w, h, loops: 0, pixels: [], times: [] }
-    let canvas: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    Head { w, h, animated: flags & 2 != 0 }
+}
+
+/// One frame of an animation: where its picture is, where that goes, how long it's shown, and whether it
+/// covers what's below and is cleared after.
+@derive(Copy)
+priv struct Shown { at: u64, end: u64, x: u64, y: u64, w: u64, h: u64, ms: u32, how: u32 }
+
+/// Find the frames of an animation.
+@overflow(wrap)
+priv fn frames_of(data: [u8], w: u64, h: u64, mut loops: u32) -> Vec<Shown> fails { Broken } {
+    let out: Vec<Shown> = []
     let at: u64 = 12
     while at + 8 <= data.len() {
         let size = std.bytes.load_u32_le(data, at + 4).to_u64()
@@ -123,26 +140,107 @@ pub fn decode(data: [u8]) -> Film fails { Broken } {
         let to = if from + size > data.len() { data.len() } else { from + size }
         let kind = std.bytes.load_u32_le(data, at)
         at = from + size + (size & 1)
-        if kind == 0x4d494e41 && to >= from + 6 { film.loops = data[from + 4].to_u32() | (data[from + 5].to_u32() << 8) }
+        if kind == 0x4d494e41 && to >= from + 6 { loops = data[from + 4].to_u32() | (data[from + 5].to_u32() << 8) }
         if kind != 0x464d4e41 { continue }
         if to < from + 16 { fail Broken { at: from } }
-        let x0 = u24(data, from) * 2
-        let y0 = u24(data, from + 3) * 2
-        let fw = u24(data, from + 6) + 1
-        let fh = u24(data, from + 9) + 1
-        if x0 + fw > w || y0 + fh > h { fail Broken { at: from } }
-        let px = read_picture(data[from + 16..to], fw, fh)?
-        let how = data[from + 15].to_u32()
-        for y in 0..fh { for x in 0..fw {
-            let i = (y * fw + x) * 4
-            let k = ((y0 + y) * w + x0 + x) * 4
-            if how & 2 != 0 { for c in 0..4u64 { canvas[k + c] = px[i + c] } }
-            else { lay(px.view_of(), i, mut canvas.view_of_mut(), k) }
-        } }
-        film.pixels.push_bytes(canvas.view_of())
-        film.times.push(u24(data, from + 12).to_u32())
-        if how & 1 != 0 { for y in 0..fh { for x in 0..fw { for c in 0..4u64 { canvas[((y0 + y) * w + x0 + x) * 4 + c] = 0u8 } } } }
+        let f = Shown { at: from + 16, end: to, x: u24(data, from) * 2, y: u24(data, from + 3) * 2, w: u24(data, from + 6) + 1, h: u24(data, from + 9) + 1, ms: u24(data, from + 12).to_u32(), how: data[from + 15].to_u32() }
+        if f.x + f.w > w || f.y + f.h > h { fail Broken { at: from } }
+        out.push(f)
     }
-    if film.times.len() == 0 { fail Broken { at } }
+    if out.len() == 0 { fail Broken { at } }
+    out
+}
+
+/// Have room for so many frames, as far as that's believable before they are read.
+@overflow(wrap)
+priv fn make_room(mut film: Film, frames: u64) {
+    let size = film.w * film.h * 4 * frames
+    film.pixels.reserve(if size < 1 << 28 { size } else { 1 << 28 })
+}
+
+/// Put the pixels of a frame on the canvas and add that to the film.
+@overflow(wrap)
+priv fn show_frame(f: Shown, px: [u8], mut canvas: Vec<u8>, mut film: Film) {
+    let to = canvas.view_of_mut()
+    for y in 0..f.h {
+        let i = y * f.w * 4
+        let k = ((f.y + y) * film.w + f.x) * 4
+        let c: u64 = 0
+        while c + 16 <= f.w * 4 {
+            let four = std.simd.u32x4.load(px, i + c)
+            // Most pixels are either opaque or not there.
+            if f.how & 2 != 0 || std.simd.boolx4.all(four >= std.simd.u32x4.splat(0xff000000)) { std.simd.u32x4.store(four, mut to, k + c) }
+            else if !std.simd.boolx4.all(four < std.simd.u32x4.splat(0x1000000)) { for j in 0..4u64 { lay(px, i + c + j * 4, mut to, k + c + j * 4) } }
+            c += 16
+        }
+        while c < f.w * 4 {
+            if f.how & 2 != 0 { for j in c..c + 4 { to[k + j] = px[i + j] } } else { lay(px, i + c, mut to, k + c) }
+            c += 4
+        }
+    }
+    film.pixels.push_bytes(canvas.view_of())
+    film.times.push(f.ms)
+    if f.how & 1 != 0 { for y in 0..f.h { for c in 0..f.w * 4 { canvas[((f.y + y) * film.w + f.x) * 4 + c] = 0u8 } } }
+}
+
+/// Decode a WebP file.
+@overflow(wrap)
+pub fn decode(data: [u8]) -> Film fails { Broken } {
+    let head = head_of(data)?
+    let w = head.w
+    let h = head.h
+    if !head.animated {
+        let px = read_picture(data[12..data.len()], w, h)?
+        return Film { w, h, loops: 0, pixels: move px, times: [0u32] }
+    }
+    let film = Film { w, h, loops: 0, pixels: [], times: [] }
+    let canvas: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let frames = frames_of(data, w, h, mut film.loops)?
+    make_room(mut film, frames.len())
+    for f in frames {
+        let px = read_picture(data[f.at..f.end], f.w, f.h)?
+        show_frame(f, px, mut canvas, mut film)
+    }
+    film
+}
+
+/// Decode a picture with help from other threads.
+@overflow(wrap)
+priv fn read_picture_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Broken } {
+    let c = chunks_of(data)?
+    if c.lossless { return read_lossless_wide(data[c.at..c.end], w, h)? }
+    read_picture(data, w, h)?
+}
+
+/// The same as `decode` on as many threads as the `Tasks` provided have, `std.tasks.PoolTasks` for example.
+/// Frames are decoded side by side, and large lossless pictures in two steps at once.
+@overflow(wrap)
+pub fn decode_wide(data: [u8]) -> Film needs { std.tasks.Tasks } fails { Broken } {
+    let head = head_of(data)?
+    let w = head.w
+    let h = head.h
+    if !head.animated {
+        let px = read_picture_wide(data[12..data.len()], w, h)?
+        return Film { w, h, loops: 0, pixels: move px, times: [0u32] }
+    }
+    let film = Film { w, h, loops: 0, pixels: [], times: [] }
+    let canvas: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let frames = frames_of(data, w, h, mut film.loops)?
+    make_room(mut film, frames.len())
+    // A few at a time, so that they don't all wait in memory.
+    let many = std.tasks.Tasks.width() * 4
+    let k: u64 = 0
+    while k < frames.len() {
+        let end = if k + many < frames.len() { k + many } else { frames.len() }
+        let some = frames.view_of()[k..end]
+        let made = std.tasks.par_map_dynamic(some, 1, |f: Shown| -> Result<Vec<u8>, Broken> { try read_picture(data[f.at..f.end], f.w, f.h) })
+        for i in 0..some.len() {
+            match made[i] {
+                .Ok(px) => show_frame(some[i], px, mut canvas, mut film)
+                .Err(e) => fail e
+            }
+        }
+        k = end
+    }
     film
 }
