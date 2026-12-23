@@ -142,14 +142,36 @@ priv fn remember(px: [u8], i: u64, length: u64, mut cache: [u32]) {
     }
 }
 
+/// Shorter copies cost more than they save, as their symbols make the codes of others longer.
+const SHORTEST: u32 = 3
+
+/// Which of the four pixels from `i` on start a copy of at least `SHORTEST` pixels from `d` before.
+@inline(always)
+@overflow(wrap)
+priv fn starts(px: [u8], i: u64, d: u64) -> u32 {
+    let a = (std.simd.u32x4.load(px, i * 4) == std.simd.u32x4.load(px, (i - d) * 4)).bitmask()
+    let b = (std.simd.u32x4.load(px, i * 4 + 16) == std.simd.u32x4.load(px, (i - d) * 4 + 16)).bitmask()
+    let m = (a & 15) | ((b & 15) << 4)
+    let two = m & (m >> 1)
+    let run = if SHORTEST == 2 { two } else if SHORTEST == 3 { two & (m >> 2) } else { two & (two >> 2) }
+    run & 15
+}
+
+/// Whether a copy of at least `SHORTEST` pixels from `d` before starts at `i`.
+@inline(always)
+@overflow(wrap)
+priv fn begins(px: [u8], i: u64, d: u64) -> bool {
+    if i < d || pair(px, i) != pair(px, i - d) { return false }
+    SHORTEST == 2 || pixel(px, i + SHORTEST.to_u64() - 1) == pixel(px, i - d + SHORTEST.to_u64() - 1) && (SHORTEST == 3 || pixel(px, i + 2) == pixel(px, i - d + 2))
+}
+
 /// The best copy for pixel `i` from the pixel to its left or from the row above.
 @inline(always)
 @overflow(wrap)
 priv fn beside(px: [u8], n: u64, w: u64, i: u64, price: [u32], cache: [u32]) -> Match {
     let best = Match { length: 0, code: 0, score: 0 }
-    let p = pixel(px, i)
-    let left = i > 0 && pixel(px, i - 1) == p
-    let above = i >= w && pixel(px, i - w) == p
+    let left = begins(px, i, 1)
+    let above = begins(px, i, w)
     if !left && !above { return best }
     let most = if n - i < MAX_LENGTH { n - i } else { MAX_LENGTH }
     let sums = Sums { at: [0u64; 33], known: 0 }
@@ -175,11 +197,10 @@ priv fn beside(px: [u8], n: u64, w: u64, i: u64, price: [u32], cache: [u32]) -> 
 @overflow(wrap)
 priv fn find(px: [u8], n: u64, w: u64, i: u64, head: u64, depth: u64, price: [u32], cache: [u32], links: [u32]) -> Match {
     let most = if n - i < MAX_LENGTH { n - i } else { MAX_LENGTH }
-    let p = pixel(px, i)
     let at = head
     let best = Match { length: 0, code: 0, score: 0 }
-    let like_left = i > 0 && pixel(px, i - 1) == p
-    let like_above = i >= w && pixel(px, i - w) == p
+    let like_left = begins(px, i, 1)
+    let like_above = begins(px, i, w)
     if !like_left && !like_above && at == 0 { return best }
     let sums = Sums { at: [0u64; 33], known: 0 }
     if like_left {
@@ -230,7 +251,7 @@ priv fn slots_for(n: u64) -> u64 {
 }
 
 /// Tokens in a row without a good copy after which the picture counts as noise.
-const NOISY: u64 = 128
+const NOISY: u64 = 32
 
 /// Whether the 16 bytes from pixel `i` on are one pixel repeated. Such stretches are found from the
 /// pixel to the left or above.
@@ -280,23 +301,21 @@ priv fn split_into(tb: u64, px: [u8], n: u64, w: u64, price: [u32], deepest: u64
             noise = 0
             continue
         }
-        if (dull || noise >= NOISY) && !have && i >= w && i + 4 <= n {
+        if (dull || noise >= NOISY) && !have && i >= w && i + 8 <= n {
             // Four pixels at a time, and only one of them is looked up.
-            let v = load(px, i * 4)
-            let near = (std.simd.u32x4.load(px, i * 4) == std.simd.u32x4.load(px, i * 4 - 4)) | (std.simd.u32x4.load(px, i * 4) == std.simd.u32x4.load(px, (i - w) * 4))
-            let hits = near.bitmask()
+            let hits = starts(px, i, 1) | starts(px, i, w)
+            let k = if hits == 0 { 4u64 } else { hits.trailing_zeros().to_u64() }
             let found = false
-            if !dull && i + 4 < n {
+            if !dull && k > 0 {
                 let slot = hash4(px, i) & mask
                 let at = heads[slot].to_u64()
-                if at > 0 && i - at < MAX_DISTANCE && (load(px, (at - 1) * 4) == v).bitmask() == 0xffff { found = true }
-                else if (hits & 1) == 0 {
+                if at > 0 && i - at < MAX_DISTANCE && (load(px, (at - 1) * 4) == load(px, i * 4)).bitmask() == 0xffff { found = true }
+                else {
                     links[i & WINDOW] = at.to_u32()
                     heads[slot] = (i + 1).to_u32()
                 }
             }
             if !found {
-                let k = if hits == 0 { 4u64 } else { hits.trailing_zeros().to_u64() }
                 for j in i..i + k { tokens.push(single(pixel(px, j), mut cache)) }
                 i += k
                 noise += k
@@ -314,7 +333,7 @@ priv fn split_into(tb: u64, px: [u8], n: u64, w: u64, price: [u32], deepest: u64
                 noise = if m.length >= 8 { 0 } else { noise + 1 }
                 continue
             }
-            // Something longer may start here, perhaps even a little earlier.
+            // Something longer may start here.
             noise = 0
         }
         let depth: u64 = if dull { 0 } else if noise < 32 { deepest } else if deepest < 4 { deepest } else { 4 }
