@@ -188,7 +188,7 @@ priv fn cluster(logs: [u32], hists: [u32], tiles: u64, mut group: [u8], mut merg
     let groups = if used / 8 + 1 < MAX_GROUPS { used / 8 + 1 } else { MAX_GROUPS }
     for i in 0..used { group[order[i] & 0xffffffff] = (i * groups / used).to_u8() }
     let sums: Vec<u32> = Vec.filled(TABLE * groups, 0u32)
-    for round in 0..3u32 {
+    for round in 0..5u32 {
         let all = sums.view_of_mut()
         for i in 0..all.len() { all[i] = 0 }
         for o in order {
@@ -196,7 +196,7 @@ priv fn cluster(logs: [u32], hists: [u32], tiles: u64, mut group: [u8], mut merg
             let g = group[t].to_u64()
             add_table(hists[t * TABLE..(t + 1) * TABLE], mut all[g * TABLE..(g + 1) * TABLE])
         }
-        if round == 2 { break }
+        if round == 4 { break }
         for g in 0..groups { prices(logs, all[g * TABLE..(g + 1) * TABLE], mut costs[g * TABLE..(g + 1) * TABLE]) }
         for o in order {
             let t = o & 0xffffffff
@@ -384,14 +384,13 @@ priv fn guess_prices(logs: [u32], px: [u8], w: u64, h: u64, mut price: [u32]) {
 
 /// Improve guessed prices by splitting a few bands of the picture and counting what comes out.
 @overflow(wrap)
-priv fn sample_prices(logs: [u32], px: [u8], w: u64, h: u64, mut price: [u32], mut cache: [u32], mut tokens: Vec<u64>) {
-    let bands: u64 = 6
-    let rows: u64 = 16
+priv fn sample_prices(logs: [u32], px: [u8], w: u64, h: u64, bands: u64, rows: u64, split: bool, mut price: [u32], mut cache: [u32], mut tokens: Vec<u64>) {
     if h < bands * rows * 4 { return }
     let counts = [0u32; 2112]
     for b in 0..bands {
         let from = (h - rows) * (b * 2 + 1) / (bands * 2) * w * 4
-        matches(px[from..px.len()], rows * w, w, price, 4, 256, mut cache, mut tokens)
+        if split { best_matches(px[from..px.len()], rows * w, w, price, 8, mut cache, mut tokens) }
+        else { matches(px[from..px.len()], rows * w, w, price, 4, 256, mut cache, mut tokens) }
         for t in tokens { count_token(t, mut counts) }
     }
     prices(logs, counts, mut price)
@@ -424,15 +423,19 @@ pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8>
     let raw = tile_prices(logs, tokens.view_of(), w, h, mut price)
     let modes: Vec<u8> = Vec.filled(raw.len(), 0u8)
     if choose_modes(px, w, h, raw.view_of(), mut modes.view_of_mut()) == 0 {
-        if tokens.len() < n / 16 { best_matches(px, n, w, price, DEPTH, mut cache, mut tokens) }
+        if tokens.len() < n / 16 {
+            sample_prices(logs, px, w, h, 4, 96, true, mut price, mut cache, mut tokens)
+            best_matches(px, n, w, price, DEPTH, mut cache, mut tokens)
+        }
     } else {
         let rest: Vec<u8> = Vec.filled(n * 4 + PAD, 0u8)
         residuals(px, w, h, modes.view_of(), mut rest.view_of_mut())
         if tokens.len() < n / 16 {
+            sample_prices(logs, rest.view_of(), w, h, 4, 96, true, mut price, mut cache, mut tokens)
             best_matches(rest.view_of(), n, w, price, DEPTH, mut cache, mut tokens)
         } else {
             guess_prices(logs, rest.view_of(), w, h, mut price)
-            sample_prices(logs, rest.view_of(), w, h, mut price, mut cache, mut tokens)
+            sample_prices(logs, rest.view_of(), w, h, 6, 16, false, mut price, mut cache, mut tokens)
             matches(rest.view_of(), n, w, price, DEPTH, 256, mut cache, mut tokens)
         }
         let side: u64 = 1 << TILE_BITS

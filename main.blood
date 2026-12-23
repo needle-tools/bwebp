@@ -16,8 +16,10 @@ pub fn file(stream: [u8]) -> Vec<u8> {
 
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
+    let exact = !(args.len() > 0 && args[0] == "--blend")
+    if !exact { let _ = try args.remove(0) }
     if args.len() < 4 {
-        std.sys.Stdio.eprintln("usage: bwebp WIDTH HEIGHT IN.rgba OUT.webp [RUNS]")
+        std.sys.Stdio.eprintln("usage: bwebp [--blend] WIDTH HEIGHT IN.rgba OUT.webp [RUNS]")
         return
     }
     let w = std.num.parse_u64(args[0])?
@@ -32,7 +34,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
     let out: Vec<u8> = []
     for _ in 0..runs {
         let start = std.perf.now_ns()
-        out = encode(rgba.view_of(), w, h, true)
+        out = encode(rgba.view_of(), w, h, exact)
         let took = std.perf.now_ns() - start
         if took < best { best = took }
     }
