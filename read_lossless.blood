@@ -302,6 +302,8 @@ const HALVES: u64 = 2
 /// Entries have as many colours as fit, up to three, whichever comes first: there's a table for green, one
 /// for red and one for blue. Alpha is always the same.
 const COLOURS: u64 = 3
+/// How many colours an entry has, for each to start with, 8 bits, and each that's next, 2 bits.
+const COLOURS_TO: u64 = 0x391e27
 
 /// Bits of an entry in a main table. The low six say how many bits it takes, and what it has starts at bit 8.
 /// `OTHER` is anything but a plain pixel, `FROM_CACHE` with it is one from the cache, and `LONGER` one that
@@ -352,8 +354,8 @@ priv fn build_main(t: [u32], mut g: Group, cache: bool, mut to: [u32]) {
                     turn = if turn == 2 { 0 } else { turn + 1 }
                 }
             }
-            // The low four bits are how many bits it takes, then come how many colours there are and which is next.
-            to[(c << k) + bits] = (p << 8) | (turn.to_u32() << 6) | (many << 4) | used.to_u32()
+            // Bits 6 and 7 are the colour that's next, or 3 for none at all.
+            to[(c << k) + bits] = (p << 8) | ((if many == 0 { 3 } else { turn.to_u32() }) << 6) | used.to_u32()
         } }
         return
     }
@@ -491,17 +493,16 @@ priv fn find_pixel(mut cache: [u32], shift: u32, out: [u8], mut behind: u64, i: 
 }
 
 /// Read pixels `i` to `stop` of a group of kind `COLOURS`, or up to a symbol that isn't a colour, which this gives.
+/// The colours gather in `raw`, and are put in order later.
 @inline(never)
 @overflow(wrap)
-priv fn read_colours(mut from: Source, data: [u8], t: [u32], g: Group, one: [u32], mut out: [u8], mut i: u64, stop: u64) -> u64 {
+priv fn read_colours(mut from: Source, data: [u8], t: [u32], g: Group, one: [u32], mut raw: [u8], mut out: [u8], mut i: u64, stop: u64) -> u64 {
     let s = from
     let v = NO_SYMBOL
     let mask = g.mask
     let by = (mask + 1).trailing_zeros()
     let order = std.simd.u8x16.from_array([2u8, 0u8, 1u8, 255u8, 5u8, 3u8, 4u8, 255u8, 8u8, 6u8, 7u8, 255u8, 11u8, 9u8, 10u8, 255u8])
     let alpha = bytes_of(std.simd.u32x4.splat(g.fixed))
-    // They gather here, and are put in order later.
-    let raw = [0u8; 1024]
     while i < stop && v == NO_SYMBOL {
         let all = if stop - i < 320 { (stop - i) * 3 } else { 960 }
         let at: u64 = 0
@@ -512,25 +513,26 @@ priv fn read_colours(mut from: Source, data: [u8], t: [u32], g: Group, one: [u32
                 fill(mut s, data)
                 for _ in 0..4u64 {
                     let e = one[(turn << by) + (s.held & mask)].to_u64()
-                    s.held >>= e & 15
-                    s.count -= e & 15
-                    many = (e >> 4) & 3
-                    turn = (e >> 6) & 3
+                    let next = (e >> 6) & 3
+                    if next == 3 { many = 0; break }
+                    s.held >>= e & 63
+                    s.count -= e & 63
                     std.bytes.store_u32_le_slice(mut raw, at, (e >> 8).to_u32())
-                    at += many
-                    if many == 0 { break }
+                    at += (COLOURS_TO >> (turn * 8 + next * 2)) & 3
+                    turn = next
                 }
                 if many == 0 { break }
             }
             while many > 0 && at + 3 <= all {
                 fill(mut s, data)
                 let e = one[(turn << by) + (s.held & mask)].to_u64()
-                s.held >>= e & 15
-                s.count -= e & 15
-                many = (e >> 4) & 3
-                turn = (e >> 6) & 3
+                let next = (e >> 6) & 3
+                if next == 3 { break }
+                s.held >>= e & 63
+                s.count -= e & 63
                 std.bytes.store_u32_le_slice(mut raw, at, (e >> 8).to_u32())
-                at += many
+                at += (COLOURS_TO >> (turn * 8 + next * 2)) & 3
+                turn = next
             }
             if at == all { break }
             // A long code, or the last ones, which don't always need all of an entry.
@@ -743,6 +745,7 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
     if g.kind == HALVES { two = d.main.view_of()[g.main + mask + 1..g.main + mask + 257] }
     if g.kind == COLOURS { one = d.main.view_of()[g.main..g.main + 3 * mask + 3] }
     let behind: u64 = 0
+    let raw = [0u8; 1024]
     let stop: u64 = if many > 1 { 0 } else { n }
     while i < n {
         if i >= stop {
@@ -768,7 +771,7 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
         if g.kind == COLOURS {
             let lent = s
             let at = i
-            v = read_colours(mut lent, data, t, g, one, mut out, mut at, stop)
+            v = read_colours(mut lent, data, t, g, one, mut raw, mut out, mut at, stop)
             if cached { cache_pixels(mut cache, shift, out, i, at) }
             s = lent
             i = at
