@@ -74,14 +74,17 @@ const NEAR: [u8; 120] = [
     48, 115, 125, 81, 95, 64, 114, 126, 97, 111, 80, 113, 127, 96, 112
 ]
 
+/// How often the cache is read, in 32768ths of all pixels, for it to be kept up to date all the time.
+const RARE: u64 = 1000
+
 /// What the pictures inside a file share, so that small ones don't need memory of their own.
 ///
 /// `tables` has the tables of single codes: the symbol from bit 8, the bits it takes below. Codes longer
 /// than a table is wide have bit 7 set, how many more bits to look at, and how far the table for those is.
 /// `main` has the tables that give whole pixels, or most of one. `mean` is how many bits a symbol of the last
 /// code takes on average, times 32768, and `other` how often one isn't a colour, in 32768ths.
-/// `last` is its last symbol.
-priv struct Desk { tables: Vec<u32>, used: u64, main: Vec<u32>, found: Vec<u32>, order: Vec<u32>, mean: u64, other: u64, last: u64 }
+/// `hits` counts only those from the cache.
+priv struct Desk { tables: Vec<u32>, used: u64, main: Vec<u32>, found: Vec<u32>, order: Vec<u32>, mean: u64, other: u64, hits: u64 }
 
 /// Make room for `n` items.
 @overflow(wrap)
@@ -209,6 +212,7 @@ priv fn read_code(mut s: Source, data: [u8], size: u64, most: u64, mut d: Desk) 
     let n: u64 = 0
     let mean: u64 = 0
     let other: u64 = 0
+    let hits: u64 = 0
     if take(mut s, data, 1) == 1 {
         let two = take(mut s, data, 1) == 1
         let big = take(mut s, data, 1) == 1
@@ -252,7 +256,7 @@ priv fn read_code(mut s: Source, data: [u8], size: u64, most: u64, mut d: Desk) 
                     found[n] = (v << 16 | i).to_u32()
                     n += 1
                     mean += v << (15 - v)
-                    if i >= 256 { other += 32768 >> v }
+                    if i >= 256 { other += 32768 >> v; if i >= 280 { hits += 32768 >> v } }
                 }
                 i += 1
                 continue
@@ -260,7 +264,7 @@ priv fn read_code(mut s: Source, data: [u8], size: u64, most: u64, mut d: Desk) 
             let times = (if v == 16 { 3 + take(mut s, data, 2) } else if v == 17 { 3 + take(mut s, data, 3) } else { 11 + take(mut s, data, 7) }).to_u64()
             if i + times > size { return NO_CODE }
             if v == 16 {
-                for k in i..i + times { found[n] = (before << 16 | k).to_u32(); n += 1; if k >= 256 { other += 32768 >> before } }
+                for k in i..i + times { found[n] = (before << 16 | k).to_u32(); n += 1; if k >= 256 { other += 32768 >> before; if k >= 280 { hits += 32768 >> before } } }
                 mean += times * (before << (15 - before))
             }
             i += times
@@ -268,8 +272,7 @@ priv fn read_code(mut s: Source, data: [u8], size: u64, most: u64, mut d: Desk) 
     }
     d.mean = mean
     d.other = other
-    // Whether the last symbols, those of the cache, are there at all.
-    d.last = if n > 0 { (d.found[n - 1] & 0xffff).to_u64() } else { 0 }
+    d.hits = hits
     build_code(d.found.view_of()[0..n], most, mut d.order.view_of_mut(), mut d.tables, mut d.used)
 }
 
@@ -321,7 +324,7 @@ priv fn build_main(t: [u32], mut g: Group, cache: bool, mut to: [u32]) {
             let l = (e & 15).to_u64()
             let made = e | ((e & 15) << 24)
             if e & 128 != 0 || l > k { made = long }
-            else if e >= 280 << 8 { made = (e - (280 << 8)) | OTHER | FROM_CACHE }
+            else if cache && e >= 280 << 8 { made = (e - (280 << 8)) | OTHER | FROM_CACHE }
             else if e >= 256 << 8 { made = e | OTHER }
             else if !cache {
                 let f = green[(bits >> l) & ((1 << wide) - 1)]
@@ -374,7 +377,7 @@ priv fn build_main(t: [u32], mut g: Group, cache: bool, mut to: [u32]) {
         let l = e & 15
         let made = long
         if e & 128 == 0 {
-            if e >= 280 << 8 {
+            if cache && e >= 280 << 8 {
                 made = (e - (280 << 8)) | OTHER | FROM_CACHE
                 let f = green[(bits >> l.to_u64()) & ((1 << wide) - 1)]
                 if f & 128 == 0 && f >= 280 << 8 && l + (f & 15) <= most { made = made + (f & 15) | (((f >> 8) - 280) << 19) | LONGER }
@@ -451,20 +454,40 @@ priv fn cached_pixel(mut cache: [u32], k: u32) -> u32 {
 @inline(always)
 @overflow(wrap)
 priv fn cache_pixels(mut cache: [u32], shift: u32, out: [u8], i: u64, end: u64) {
-    let k = i
-    let last = get_pixel(out, k)
-    cache_pixel(mut cache, shift, last)
-    k += 1
-    let all = std.simd.u32x8.splat(last)
-    while k + 8 <= end {
+    if i >= end { return }
+    let k = i + 1
+    cache_pixel(mut cache, shift, get_pixel(out, i))
+    while k + 16 <= end {
         // Runs of one colour are common, and storing it once is enough.
-        if std.simd.boolx8.all(std.simd.u32x8.load(out, k * 4) == all) { k += 8; continue }
-        for j in k..k + 8 { cache_pixel(mut cache, shift, get_pixel(out, j)) }
-        k += 8
-        last = get_pixel(out, k - 1)
-        all = std.simd.u32x8.splat(last)
+        let same = std.simd.boolx8.bitmask(std.simd.u32x8.load(out, k * 4) == std.simd.u32x8.load(out, (k - 1) * 4))
+        same |= std.simd.boolx8.bitmask(std.simd.u32x8.load(out, (k + 8) * 4) == std.simd.u32x8.load(out, (k + 7) * 4)) << 8
+        let new = same ^ 0xffff
+        while new != 0 {
+            cache_pixel(mut cache, shift, get_pixel(out, k + new.trailing_zeros().to_u64()))
+            new = new & (new - 1)
+        }
+        k += 16
     }
     while k < end { cache_pixel(mut cache, shift, get_pixel(out, k)); k += 1 }
+}
+
+/// Pixel `k` of the cache, where the pixels from `behind` to `i` aren't in it yet. Usually one of the last
+/// few is it. If not, they're all put in.
+@inline(always)
+@overflow(wrap)
+priv fn find_pixel(mut cache: [u32], shift: u32, out: [u8], mut behind: u64, i: u64, k: u32) -> u32 {
+    let j = i
+    let by = std.simd.u32x8.splat(shift)
+    let times = std.simd.u32x8.splat(0x1e35a7bd)
+    let all = std.simd.u32x8.splat(k)
+    while j >= behind + 8 && j + 64 > i {
+        j -= 8
+        let there = std.simd.boolx8.bitmask((std.simd.u32x8.load(out, j * 4) * times) >> by == all)
+        if there != 0 { return get_pixel(out, j + 31 - there.leading_zeros().to_u64()) }
+    }
+    cache_pixels(mut cache, shift, out, behind, i)
+    behind = i
+    cache[k.to_u64()]
 }
 
 /// Read `w` x `h` pixels to `out`. `main` is set for the picture itself, which may use several groups of codes.
@@ -497,7 +520,7 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
     let k: u64 = if look < 3000 { 7 } else if look < 12000 { 8 } else if look < 40000 { 9 } else if look < 160000 { 10 } else { 12 }
     // They should fit in the first cache.
     while k > 9 && many << k > 12000 { k -= 1 }
-    let cached = false
+    let hits: u64 = 0
     let green = 280 + (if cache_bits > 0 { 1u64 << cache_bits } else { 0 })
     let groups: Vec<Group> = Vec.with_capacity(many)
     d.used = 0
@@ -512,7 +535,7 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
             if wide == NO_CODE || ran_out(from) { fail Broken { at: from.at } }
             g.wide[c] = wide
             if c < 4 { mean += d.mean }
-            if c == 0 { other = d.other; if d.last >= 280 { cached = true } }
+            if c == 0 { other = d.other; hits += d.hits }
         }
         if g.wide[1] + g.wide[2] + g.wide[3] == 0 {
             g.kind = FIXED
@@ -528,6 +551,8 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
         groups.push(g)
     }
     widen_to(mut d.main, room)
+    // The cache only has to be up to date when it's read. If that's rare, looking back is quicker.
+    let cached = hits > many * (if cache_bits < 2 { 8 * RARE } else { RARE })
     let to = d.main.view_of_mut()
     for k in 0..many { build_main(d.tables.view_of(), mut groups[k], cached, mut to[groups[k].main..room]) }
     // A copy stays in registers.
@@ -546,6 +571,7 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
     if g.kind == HALVES { two = d.main.view_of()[g.main + mask + 1..g.main + mask + 257] }
     if g.kind == COLOURS { one = d.main.view_of()[g.main..g.main + 3 * mask + 3] }
     let raw = [0u8; 1024]
+    let behind: u64 = 0
     let stop: u64 = if many > 1 { 0 } else { n }
     while i < n {
         if i >= stop {
@@ -743,9 +769,11 @@ priv fn read_pixels(mut from: Source, data: [u8], w: u64, h: u64, main: bool, mu
             continue
         }
         if v >= 280 {
-            let p = cache[v - 280]
-            set_pixel(mut out, i, p)
-            cache_pixel(mut cache, shift, p)
+            if cached {
+                let p = cache[v - 280]
+                set_pixel(mut out, i, p)
+                cache_pixel(mut cache, shift, p)
+            } else { set_pixel(mut out, i, find_pixel(mut cache, shift, out, mut behind, i, (v - 280).to_u32())) }
             i += 1
             continue
         }
@@ -1239,7 +1267,7 @@ priv fn unpack(colours: [u8], bits: u64, mut out: [u8], from: u64, w: u64, h: u6
 @overflow(wrap)
 priv fn read_stream(mut s: Source, data: [u8], w: u64, h: u64, swap: bool) -> Vec<u8> fails { Broken } {
     let changes: Vec<Change> = []
-    let desk = Desk { tables: Vec.filled(2048, 0u32), used: 0, main: Vec.filled(1024, 0u32), found: Vec.filled(2328, 0u32), order: Vec.filled(2328, 0u32), mean: 0, other: 0, last: 0 }
+    let desk = Desk { tables: Vec.filled(2048, 0u32), used: 0, main: Vec.filled(1024, 0u32), found: Vec.filled(2328, 0u32), order: Vec.filled(2328, 0u32), mean: 0, other: 0, hits: 0 }
     let seen: u32 = 0
     let now = w
     if swap { changes.push(Change { kind: SWAP, bits: 0, w, data: [] }) }
