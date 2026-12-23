@@ -284,8 +284,8 @@ pub fn animation(frames: [u8], w: u64, h: u64, loops: u32) -> Vec<u8> {
 
 priv fn rapid(rgba: [u8], w: u64, h: u64) -> Vec<u8> {
     let p = paints_of(rgba, w * h, w)
-    if p.colours.len() > 0 { return rapid_paints(p, w, h) }
+    if p.colours.len() > 0 { return rapid_paints(mut p, w, h) }
     let opaque = !see_through(rgba)
     let way = means_of(rgba, w, h)
-    if way.rare { rapid_photo(rgba, w, h, opaque) } else { rapid_flat(rgba, w, h, opaque, way) }
+    if way.rare { rapid_photo(rgba, w, h, opaque, way) } else { rapid_flat(rgba, w, h, opaque, way) }
 }

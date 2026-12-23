@@ -155,32 +155,15 @@ priv fn rest_as(mode: u32, green: bool, now: [u8], up: [u8], w: u64, mut line: [
     }
 }
 
-/// How often every value of the four channels comes up.
-priv struct Tally { red: [u32; 256], green: [u32; 256], blue: [u32; 256], alpha: [u32; 256] }
-
-priv fn tally_new() -> Tally { Tally { red: [0; 256], green: [0; 256], blue: [0; 256], alpha: [0; 256] } }
-
-@inline(always)
-@overflow(wrap)
-priv fn tally(mut t: Tally, line: [u8], from: u64, to: u64) {
-    for x in from..to {
-        let p = pixel(line, x)
-        t.red[(p & 255).to_u64()] += 1
-        t.green[((p >> 8) & 255).to_u64()] += 1
-        t.blue[((p >> 16) & 255).to_u64()] += 1
-        t.alpha[(p >> 24).to_u64()] += 1
-    }
-}
-
 /// The bits an ideal code takes for `counts`, in 1/256.
 @overflow(wrap)
-priv fn ideal(counts: [u32; 256]) -> u64 {
+priv fn ideal(counts: [u32]) -> u64 {
     let sum: u32 = 0
     let own: u64 = 0
     let i: u64 = 0
-    while i < 256 {
+    while i < counts.len() {
         // Most are zero in small pictures.
-        if (i & 7) == 0 && nothing(counts, i) { i += 8; continue }
+        if (i & 7) == 0 && i + 8 <= counts.len() && nothing(counts, i) { i += 8; continue }
         let c = counts[i]
         if c > 0 { sum += c; own += c.to_u64() * lg(c).to_u64() }
         i += 1
@@ -357,8 +340,12 @@ priv fn draw_opaque(given: Pen, line: [u8], from: u64, to: u64, kit: view Kit, m
         let (c, j) = code3((p >> 32).to_u32(), kit.red, kit.green, kit.blue)
         let (d, k) = code3((q & 0xffffffff).to_u32(), kit.red, kit.green, kit.blue)
         let (e, l) = code3((q >> 32).to_u32(), kit.red, kit.green, kit.blue)
-        if i + j + k + l <= 56 {
-            pen = draw(pen, a | (c << i) | ((d | (e << k)) << (i + j)), i + j + k + l, mut out)
+        let front = i + j
+        let back = k + l
+        if front + back <= 56 { pen = draw(pen, a | (c << i) | ((d | (e << k)) << front), front + back, mut out) }
+        else if front <= 56 && back <= 56 {
+            pen = draw(pen, a | (c << i), front, mut out)
+            pen = draw(pen, d | (e << k), back, mut out)
         } else {
             pen = draw(pen, a, i, mut out)
             pen = draw(pen, c, j, mut out)
@@ -393,8 +380,12 @@ priv fn draw_clear(given: Pen, line: [u8], from: u64, to: u64, t: view Kit, mut 
     while x + 2 <= to {
         let (a, i, c, j) = code4(pixel(line, x), t)
         let (d, k, e, l) = code4(pixel(line, x + 1), t)
-        if i + j + k + l <= 56 {
-            pen = draw(pen, a | (c << i) | ((d | (e << k)) << (i + j)), i + j + k + l, mut out)
+        let front = i + j
+        let back = k + l
+        if front + back <= 56 { pen = draw(pen, a | (c << i) | ((d | (e << k)) << front), front + back, mut out) }
+        else if front <= 56 && back <= 56 {
+            pen = draw(pen, a | (c << i), front, mut out)
+            pen = draw(pen, d | (e << k), back, mut out)
         } else {
             pen = draw(pen, a, i, mut out)
             pen = draw(pen, c, j, mut out)
@@ -410,9 +401,6 @@ priv fn draw_clear(given: Pen, line: [u8], from: u64, to: u64, t: view Kit, mut 
     }
     pen
 }
-
-/// The predictors that a whole picture may get.
-const GUESSES: [u32; 6] = [7, 11, 12, 13, 1, 2]
 
 /// Tiles that share codes are squares of 32 pixels.
 const QUILT: u64 = 5
@@ -457,26 +445,12 @@ priv fn put_guess(mut b: Bits, mode: u32, green: bool) {
 /// Encode a picture whose pixels hardly repeat: predict all of it the same way and send every pixel.
 @inline(never)
 @overflow(wrap)
-priv fn rapid_photo(rgba: [u8], w: u64, h: u64, opaque: bool) -> Vec<u8> {
+priv fn rapid_photo(rgba: [u8], w: u64, h: u64, opaque: bool, way: Means) -> Vec<u8> {
     let n = w * h
     let stride = w * 4
     let room: Vec<u8> = Vec.filled(stride + PAD, 0u8)
     let line = room.view_of_mut()
-    // Some rows tell which predictor suits the picture.
-    let mode: u32 = 7
-    if h > 8 && w > 8 {
-        let rows = 12000 / w + 1
-        let step = h / rows + 1
-        let least: u64 = 1 << 62
-        for m in GUESSES {
-            let t = tally_new()
-            let y = step / 2 + 1
-            while y < h { rest_row(m, true, rgba, w, y, mut line); tally(mut t, line, 0, w); y += step }
-            let bits = ideal(t.red) + ideal(t.green) + ideal(t.blue) + ideal(t.alpha)
-            if bits < least { least = bits; mode = m }
-        }
-    }
-    // More rows tell how lively each tile is, and what the codes should be.
+    // Some rows tell how lively each tile is, and what the codes should be.
     let skip: u64 = if n < 60000 { 1 } else if n < 250000 { 4 } else { 8 }
     let across = (w + 31) >> QUILT
     let tiles = across * ((h + 31) >> QUILT)
@@ -489,7 +463,7 @@ priv fn rapid_photo(rgba: [u8], w: u64, h: u64, opaque: bool) -> Vec<u8> {
     let y = skip / 2
     let k: u64 = 0
     while y < h {
-        rest_row(mode, true, rgba, w, y, mut some[k * stride..size])
+        rest_row(way.mode, way.green, rgba, w, y, mut some[k * stride..size])
         let row = (y >> QUILT) * across
         if kits > 1 { liveliness(some[k * stride..size], w, mut sums[row..row + across]) }
         k += 1
@@ -533,7 +507,7 @@ priv fn rapid_photo(rgba: [u8], w: u64, h: u64, opaque: bool) -> Vec<u8> {
         y += skip
     }
     let b = begin_file(n * 2 + 65536, w, h, opaque)
-    put_guess(mut b, mode, true)
+    put_guess(mut b, way.mode, way.green)
     bits_put(mut b, 0, 2)
     if kits > 1 {
         bits_put(mut b, 1, 1)
@@ -551,12 +525,12 @@ priv fn rapid_photo(rgba: [u8], w: u64, h: u64, opaque: bool) -> Vec<u8> {
                 if !opaque { counts[g].alpha[i] = counts[g].alpha[i] * 8 + 1 }
             }
         }
-        if opaque { counts[g].alpha[0] = 1 }
+        if opaque { counts[g].alpha[if way.mode == 0 { 255 } else { 0u64 }] = 1 }
         put_kit(mut b, counts[g], mut tables[g])
     }
     let pen = Pen { at: b.at, acc: b.acc, used: b.used }
     for y in 0..h {
-        rest_row(mode, true, rgba, w, y, mut line)
+        rest_row(way.mode, way.green, rgba, w, y, mut line)
         b.at = pen.at
         bits_reserve(mut b, w * 8)
         let out = b.out.view_of_mut()

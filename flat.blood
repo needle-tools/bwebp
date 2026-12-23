@@ -434,58 +434,59 @@ const COPIES: u64 = 2800
 @inline(never)
 @overflow(wrap)
 priv fn means_of(rgba: [u8], w: u64, h: u64) -> Means {
-    let n = w * h
-    let some = n / 12 + 64
-    let rows = (if some > 5000 { 5000 } else { some }) / w + 1
-    let step = h / rows
-    if step == 0 { step = 1 }
-    let above: Vec<u8> = Vec.filled(w * 4 + PAD, 0u8)
-    let below: Vec<u8> = Vec.filled(w * 4 + PAD, 0u8)
+    if w < 9 || h < 3 { return Means { mode: 7, green: true, rare: false, each: 8 } }
+    let some = w * h / 16 + 64
+    // Patches of three rows, scattered over the picture.
+    let wide: u64 = if w < 65 { w } else { 65 }
+    let count = (if some > 4000 { 4000 } else { some }) / wide + 1
+    let stride = wide * 4
+    let held: Vec<u8> = Vec.with_capacity(count * stride * 3)
+    for k in 0..count {
+        let x = if count == 1 { 0 } else { (w - wide) * k / (count - 1) }
+        let y = (((k * 0x9e3779b9 + 0x40000000) & 0xffffffff) * (h - 2)) >> 32
+        for r in 0..3u64 { held.push_bytes(rgba[((y + r) * w + x) * 4..((y + r) * w + x) * 4 + stride]) }
+    }
+    let patches = held.view_of()
+    let up = [0u8; 384]
+    let now = [0u8; 384]
     let best = Means { mode: 0, green: false, rare: false, each: 0 }
     let least: u64 = 1 << 62
     for turn in 0..8u32 {
-        let way = Means { mode: WAYS[(turn & 7).to_u64()], green: turn > 0, rare: false, each: 0 }
+        let way = Means { mode: WAYS[turn.to_u64()], green: turn > 0, rare: false, each: 0 }
+        // Without repeats predicting by average is always better.
+        if (turn == 1 || turn == 6) && best.rare { continue }
         // At last the best one without that.
         if turn == 7 { way = best; if !way.green || way.mode == 0 { break }; way.green = false }
-        let t = tally_new()
+        let t = kit_new()
         let copies: u64 = 0
         let alone: u64 = 0
-        let seen: u64 = 0
-        let y = step / 2 + 1
-        while y < h {
-            rest_row(way.mode, way.green, rgba, w, y - 1, mut above.view_of_mut())
-            rest_row(way.mode, way.green, rgba, w, y, mut below.view_of_mut())
-            let up = above.view_of()
-            let now = below.view_of()
+        for k in 0..count {
+            let patch = patches[k * stride * 3..(k + 1) * stride * 3]
+            rest_row(way.mode, way.green, patch, wide, 1, mut up)
+            rest_row(way.mode, way.green, patch, wide, 2, mut now)
             // Those like the one before or above are copied.
             let last: u32 = 0
-            let x: u64 = 0
-            while x < w {
+            let x: u64 = 1
+            while x < wide {
                 let v = std.simd.u32x8.load(now, x * 4)
-                let like = (v == std.simd.u32x8.load(up, x * 4)).bitmask()
-                if x > 0 { like |= (v == std.simd.u32x8.load(now, x * 4 - 4)).bitmask() }
-                let end = if x + 8 > w { (1u32 << (w - x).to_u32()) - 1 } else { 255 }
+                let like = (v == std.simd.u32x8.load(up, x * 4)).bitmask() | (v == std.simd.u32x8.load(now, x * 4 - 4)).bitmask()
+                let end = if x + 8 > wide { (1u32 << (wide - x).to_u32()) - 1 } else { 255 }
                 like &= end
                 copies += (like & ~((like << 1) | last)).popcount().to_u64()
                 last = like >> 7
                 let new = ~like & end
                 alone += new.popcount().to_u64()
                 while new != 0 {
-                    let p = pixel(now, x + new.trailing_zeros().to_u64())
+                    count1(pixel(now, x + new.trailing_zeros().to_u64()), false, mut t)
                     new &= new - 1
-                    t.red[(p & 255).to_u64()] += 1
-                    t.green[((p >> 8) & 255).to_u64()] += 1
-                    t.blue[((p >> 16) & 255).to_u64()] += 1
-                    t.alpha[(p >> 24).to_u64()] += 1
                 }
                 x += 8
             }
-            seen += w
-            y += step
         }
-        let own = ideal(t.red) + ideal(t.green) + ideal(t.blue) + ideal(t.alpha)
+        let seen = count * (wide - 1)
+        let own = ideal(t.red) + ideal(t.green[0..256]) + ideal(t.blue) + ideal(t.alpha)
         let size = own + copies * COPIES
-        if size < least { least = size; best = way; best.rare = alone * 10 > seen * 9; best.each = own / (alone + 1) / 256 }
+        if size < least { least = size; best = way; best.rare = alone * 10 > seen * 7; best.each = own / (alone + 1) / 256 }
     }
     best
 }
@@ -625,22 +626,139 @@ priv fn begin_file(capacity: u64, w: u64, h: u64, opaque: bool) -> Bits {
     b
 }
 
+/// What a predictor gets wrong about 32 places in the palette.
+@inline(always)
+@overflow(wrap)
+priv fn rest32(mode: u32, now: [u8], up: [u8], at: u64) -> simd<u8, 32> {
+    let p = load32(now, at)
+    if mode == 0 { return p }
+    let l = load32(now, at - 1)
+    let t = load32(up, at)
+    if mode == 7 { return p - average32(l, t) }
+    let tl = load32(up, at - 1)
+    let more = std.simd.u8x32.sat_sub(t, tl)
+    let less = std.simd.u8x32.sat_sub(tl, t)
+    if mode == 12 { return p - std.simd.u8x32.sat_sub(std.simd.u8x32.sat_add(l, more), less) }
+    let b = std.simd.u8x32.sat_sub(l, tl) | std.simd.u8x32.sat_sub(tl, l)
+    p - std.simd.u8x32.select((more | less) < b, l, t)
+}
+
+/// The same for the whole row `y`, of which there are `w` places. `to` may be written a bit further.
+@inline(always)
+@overflow(wrap)
+priv fn rest_places(mode: u32, px: [u8], w: u64, y: u64, mut to: [u8]) {
+    let now = px[y * w..px.len()]
+    if mode == 0 { let x: u64 = 0; while x < w { std.simd.u8x32.store(load32(now, x), mut to, x); x += 32 }; return }
+    if y == 0 {
+        to[0] = now[0]
+        for x in 1..w { to[x] = now[x] - now[x - 1] }
+        return
+    }
+    let up = px[(y - 1) * w..px.len()]
+    to[0] = now[0] - up[0]
+    let x: u64 = 1
+    while x < w { std.simd.u8x32.store(rest32(mode, now, up, x), mut to, x); x += 32 }
+}
+
+@inline(always)
+priv fn rest_places_as(mode: u32, px: [u8], w: u64, y: u64, mut to: [u8]) {
+    match mode {
+        0 => rest_places(0, px, w, y, mut to),
+        7 => rest_places(7, px, w, y, mut to),
+        11 => rest_places(11, px, w, y, mut to),
+        _ => rest_places(12, px, w, y, mut to),
+    }
+}
+
+/// Weigh predictors for the places in a palette like `means_of` does.
+@inline(never)
+@overflow(wrap)
+priv fn means_of_places(px: [u8], w: u64, h: u64) -> Means {
+    let best = Means { mode: 0, green: false, rare: false, each: 5 }
+    if w < 9 || h < 3 { return best }
+    let some = w * h / 16 + 64
+    let wide: u64 = if w < 65 { w } else { 65 }
+    let count = (if some > 4000 { 4000 } else { some }) / wide + 1
+    let held: Vec<u8> = Vec.with_capacity(count * wide * 3 + PAD)
+    for k in 0..count {
+        let x = if count == 1 { 0 } else { (w - wide) * k / (count - 1) }
+        let y = (((k * 0x9e3779b9 + 0x40000000) & 0xffffffff) * (h - 2)) >> 32
+        for r in 0..3u64 { held.push_bytes(px[(y + r) * w + x..(y + r) * w + x + wide]) }
+    }
+    for _ in 0..PAD { held.push(0u8) }
+    let patches = held.view_of()
+    let up = [0u8; 128]
+    let now = [0u8; 128]
+    let least: u64 = 1 << 62
+    for mode in [0u32, 7, 11, 12] {
+        let counts = [0u32; 256]
+        let copies: u64 = 0
+        let alone: u64 = 0
+        for k in 0..count {
+            let patch = patches[k * wide * 3..patches.len()]
+            rest_places_as(mode, patch, wide, 1, mut up)
+            rest_places_as(mode, patch, wide, 2, mut now)
+            let last: u64 = 0
+            let like = (load32(now, 1) == load32(up, 1)).bitmask().to_u64() | ((load32(now, 33) == load32(up, 33)).bitmask().to_u64() << 32)
+            like |= (load32(now, 1) == load32(now, 0)).bitmask().to_u64() | ((load32(now, 33) == load32(now, 32)).bitmask().to_u64() << 32)
+            let end = if wide == 65 { 0xffffffffffffffffu64 } else { (1 << (wide - 1)) - 1 }
+            like &= end
+            copies += (like & ~(like << 1)).popcount()
+            let new = ~like & end
+            alone += new.popcount()
+            while new != 0 { counts[now[new.trailing_zeros() + 1].to_u64()] += 1; new &= new - 1 }
+        }
+        let own = ideal(counts)
+        let size = own + copies * COPIES
+        if size < least { least = size; best = Means { mode, green: false, rare: alone * 10 > count * (wide - 1) * 7, each: own / (alone + 1) / 256 } }
+    }
+    best
+}
+
+/// Sort the colours and name every pixel's place in that order.
+@inline(never)
+@overflow(wrap)
+priv fn sort_paints(mut list: Vec<u32>, mut found: [u8]) {
+    let keys: Vec<u64> = []
+    for i in 0..list.len() { keys.push((list[i].to_u64() << 32) | i) }
+    keys.sort()
+    let place = [0u8; 256]
+    for i in 0..keys.len() { place[keys[i] & 255] = i.to_u8(); list[i] = (keys[i] >> 32).to_u32() }
+    for i in 0..found.len() { found[i] = place[found[i].to_u64()] }
+}
+
 /// Encode a picture with few colours.
 @inline(never)
 @overflow(wrap)
-priv fn rapid_paints(p: Paints, w: u64, h: u64) -> Vec<u8> {
+priv fn rapid_paints(mut p: Paints, w: u64, h: u64) -> Vec<u8> {
     let opaque = true
     let list: Vec<u32> = []
-    for c in p.colours { if c >> 24 != 255 { opaque = false }; list.push(minus(c & 0xff00ff00, 0) | ((c & 255) << 16) | ((c >> 16) & 255)) }
+    for c in p.colours { if c >> 24 != 255 { opaque = false }; list.push((c & 0xff00ff00) | ((c & 255) << 16) | ((c >> 16) & 255)) }
     let b = begin_file(w * h / 4 + 8192, w, h, opaque)
-    write_palette(mut b, list.view_of())
     let pack = packing(list.len())
     let across = (w + (1 << pack) - 1) >> pack
+    let n = across * h
+    if pack == 0 {
+        let found = p.found.view_of_mut()
+        sort_paints(mut list, mut found)
+        let way = means_of_places(p.found.view_of(), w, h)
+        if way.mode > 0 {
+            write_palette(mut b, list.view_of())
+            put_guess(mut b, way.mode, false)
+            bits_put(mut b, 0, 3)
+            let rest: Vec<u8> = Vec.filled(n + PAD, 0u8)
+            let to = rest.view_of_mut()
+            for y in 0..h { rest_places_as(way.mode, p.found.view_of(), w, y, mut to[y * w..n + PAD]) }
+            let px = rest.view_of()
+            let c = if way.rare { Cuts { list: [], count: [0; 280], far: [0; 40] } } else { cuts_of(px, Echoes { left: repeats_of(px, n, 1, 1), up: repeats_of(px, n, across, 1) }, n, across, 1, way.each, 3) }
+            put_bytes(mut b, px, n, c)
+            return finish_file(move b)
+        }
+    }
+    write_palette(mut b, list.view_of())
     bits_put(mut b, 0, 3)
     let made: Vec<u8> = if pack > 0 { packed(p.found.view_of(), w, h, pack) } else { [] }
     let px = if pack > 0 { made.view_of() } else { p.found.view_of() }
-    let n = across * h
-    // A single colour takes no bits as long as nothing else comes up.
     let c = if list.len() == 1 { Cuts { list: [], count: [0; 280], far: [0; 40] } } else { cuts_of(px, Echoes { left: repeats_of(px, n, 1, 1), up: repeats_of(px, n, across, 1) }, n, across, 1, 5, 3) }
     put_bytes(mut b, px, n, c)
     finish_file(move b)
