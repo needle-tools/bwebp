@@ -1,11 +1,12 @@
 // WebP encoding with bwebp.wasm. Pixels are RGBA bytes, as in ImageData.
 
-/** Load the encoder from the bytes of bwebp.wasm, a URL or a Response. */
+/** Load the encoder from the bytes of bwebp.wasm, a URL, a Response or a compiled `WebAssembly.Module`,
+ *  which several workers can share. */
 export async function load(source = new URL('bwebp.wasm', import.meta.url)) {
   if (typeof source === 'string' || source instanceof URL) source = await fetch(source);
   if (source instanceof Response) source = await source.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(source, {});
-  const wasm = instance.exports;
+  const made = await WebAssembly.instantiate(source, {});
+  const wasm = (made.instance ?? made).exports;
   wasm.__wasm_call_ctors();
 
   // Copy `parts` into the module's memory, let `work` replace them with its result and return that.
